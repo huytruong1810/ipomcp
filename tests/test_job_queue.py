@@ -176,6 +176,56 @@ def test_with_count_growth_the_available_memory_must_cover_the_growth_still_owed
     assert overlap(tmp_path / "owing.jsonl") == 1
 
 
+def test_count_growth_gives_no_credit_for_a_job_above_its_peak_and_admits_at_exactly_the_reserve(tmp_path):
+    def overlap(log):
+        spans = []
+        for row in records(log):
+            end = (tmp_path / row["out"]).stat().st_mtime
+            spans.append((end - row["wall_seconds"], end))
+        return max(sum(1 for s, e in spans if s <= start < e - 0.02) for start, _ in spans)
+
+    # The first job declares 1,000 and is measured at 3,000; the other three declare 2,500 and have not grown.
+    # A job above its declared peak owes nothing, and it must not count as memory given back: with 10,000
+    # available and 4,000 to remain, the second and third job leave 7,500 and 5,000, the fourth would leave 2,500.
+    # (Crediting the first job's 2,000 excess would let the fourth start.)
+    first = []
+
+    def measured(pid):
+        if not first:
+            first.append(pid)
+        return 3000.0 if pid == first[0] else 0.0
+
+    jobs = [Job("a", str(tmp_path / f"c{k}.json"), writer(tmp_path / f"c{k}.json", 0.3), 1000.0 if k == 0 else 2500.0)
+            for k in range(4)]
+    run_queue(jobs, workers=4, log_path=tmp_path / "clamp.jsonl", stop_file=tmp_path / "STOP", count_growth=True,
+              **{**LIMITS, "rss_cap_mb": 1e9, "min_available_mb": 4000, "available_mb": lambda: 10_000.0,
+                 "tree_rss_mb": measured})
+    assert overlap(tmp_path / "clamp.jsonl") == 3
+    # Exactly the reserve left is enough: with 5,000 to remain, the second job (10,000 - 2,500 - 2,500) starts.
+    jobs = [Job("a", str(tmp_path / f"e{k}.json"), writer(tmp_path / f"e{k}.json", 0.15), 2500.0) for k in range(3)]
+    run_queue(jobs, workers=4, log_path=tmp_path / "edge.jsonl", stop_file=tmp_path / "STOP", count_growth=True,
+              **{**LIMITS, "min_available_mb": 5000, "available_mb": lambda: 10_000.0})
+    assert overlap(tmp_path / "edge.jsonl") == 2
+
+
+def test_the_command_line_passes_count_growth_to_the_queue(tmp_path, monkeypatch):
+    import ipomdp.infra.job_queue as job_queue
+
+    seen = []
+
+    def recording(jobs, **options):
+        seen.append(options)
+        return {"done": 0, "ran": 0, "failed": [], "blocked": [], "stopped": 0}
+
+    monkeypatch.setattr(job_queue, "run_queue", recording)
+    queue = tmp_path / "queue.tsv"
+    queue.write_text(f"a\t{tmp_path / 'row.json'}\ttrue\n")
+    common = [str(queue), "--workers", "1", "--log", str(tmp_path / "log.jsonl"), "--stop-file", str(tmp_path / "STOP"),
+              "--rss-cap-mb", "1000", "--min-available-mb", "0"]
+    assert main(common) == 0 and main(common + ["--count-growth"]) == 0
+    assert [options["count_growth"] for options in seen] == [False, True]
+
+
 def test_jobs_wait_for_their_inputs_and_are_reported_blocked_when_those_never_appear(tmp_path):
     reference, arm, orphan = tmp_path / "ref.json", tmp_path / "arm.json", tmp_path / "orphan.json"
     jobs = [
