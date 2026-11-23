@@ -48,6 +48,8 @@ A pending job starts only when all of these hold:
    most ``rss_cap_mb``. A job whose own expected peak exceeds the cap may
    start only when nothing else is running: it runs alone.
 
+With the memory guard (below), a fifth: no job is suspended.
+
 Rules 3 and 4 are applied in queue order: while the first job whose inputs
 exist does not fit, no later job starts, so a large job is never starved by
 a stream of small ones. A job that only waits for its inputs does not hold
@@ -64,6 +66,36 @@ within one queue only. With it, rule 3 already counts the growth this
 queue's running jobs owe, and ``MemAvailable`` shows what every other
 process, of this project or another, takes now. ``rss_cap_mb`` then remains
 as a fixed ceiling on this queue's own jobs.
+
+Memory guard
+------------
+Rules 3 and 4 decide at admission, on declared peaks. Jobs that grow slowly
+spend most of their time far below their peak, so a queue that reserves
+every peak from a job's first second leaves much of the machine idle; a
+queue that does not can be overtaken by growth. The guard is the brake that
+makes the second choice safe. With ``suspend_below_mb`` and
+``resume_above_mb`` set:
+
+- while ``MemAvailable`` is below ``suspend_below_mb``, the youngest running
+  job is suspended (``SIGSTOP`` to its process group): it keeps the memory
+  it has and takes no more. The oldest running job is never suspended, so
+  some job always advances and frees its memory when it ends;
+- while ``MemAvailable`` is above ``resume_above_mb``, the oldest suspended
+  job is resumed (``SIGCONT``);
+- one such step is taken per ``settle_seconds``, so that its effect on the
+  machine's memory is seen before the next;
+- no job is admitted while any job is suspended: memory that returns goes
+  to the suspended jobs first;
+- if no job is running and some are suspended, the oldest is resumed
+  whatever the memory, so the queue cannot stand still.
+
+A suspended job computes nothing and loses nothing: its CPU time, its
+result and its output are those of an uninterrupted run; only its wall time
+is longer, by the ``suspended_seconds`` its record carries. Commands whose
+result depends on wall-clock time must not run under the guard. If the
+queue process is killed while jobs are suspended they stay stopped: resume
+them by hand (``kill -CONT -<pid>``, one per job, the pids of
+``ps -eo pid,stat,args | awk '$2 ~ /T/'``).
 
 Record
 ------
@@ -83,9 +115,11 @@ name>.out``.
 import argparse
 import json
 import os
+import signal
 import subprocess
 import sys
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -110,6 +144,16 @@ class Job:
             raise ValueError("A job needs a tag, an output path and a command")
         if self.peak_mb is not None and not self.peak_mb > 0:
             raise ValueError("A job's expected peak must be positive")
+
+
+@contextmanager
+def _resumed_on_exit(suspended, signal_job):
+    """Whatever ends the queue's loop, no job the guard stopped is left stopped."""
+    try:
+        yield
+    finally:
+        for pid in list(suspended):
+            signal_job(pid, signal.SIGCONT)
 
 
 def read_queue(path):
@@ -140,6 +184,9 @@ def run_queue(
     rss_cap_mb,
     min_available_mb,
     count_growth=False,
+    suspend_below_mb=None,
+    resume_above_mb=None,
+    settle_seconds=10.0,
     default_peak_mb=DEFAULT_PEAK_MB,
     niceness=10,
     poll_seconds=1.0,
@@ -157,12 +204,19 @@ def run_queue(
         raise ValueError("workers must be a positive integer")
     if not rss_cap_mb > 0 or not min_available_mb >= 0 or not default_peak_mb > 0 or not poll_seconds > 0:
         raise ValueError("Memory limits and the poll interval must be positive")
+    guarded = suspend_below_mb is not None or resume_above_mb is not None
+    if guarded and not (suspend_below_mb is not None and resume_above_mb is not None
+                        and 0 < suspend_below_mb < resume_above_mb and settle_seconds >= 0):
+        raise ValueError("The memory guard needs 0 < suspend_below_mb < resume_above_mb and settle_seconds >= 0")
     log_path, stop_file = Path(log_path), Path(stop_file)
     console = log_path.with_suffix(".out")
     console.mkdir(parents=True, exist_ok=True)
     pending = [job for job in jobs if not Path(job.out).exists()]
     summary = {"done": len(jobs) - len(pending), "ran": 0, "failed": [], "blocked": [], "stopped": 0}
-    running = {}  # pid -> (job, process, started wall, started monotonic)
+    running = {}  # pid -> (job, process, started wall, started monotonic), in the order the jobs started
+    suspended = {}  # pid -> monotonic time at which the guard stopped it
+    stopped_seconds = {}  # pid -> seconds spent suspended so far
+    last_step = [float("-inf")]  # monotonic time of the guard's last suspension or resumption
 
     def expected(job):
         return default_peak_mb if job.peak_mb is None else job.peak_mb
@@ -185,7 +239,36 @@ def run_queue(
             return not running
         return committed() + expected(job) <= rss_cap_mb
 
-    with log_path.open("a") as log:
+    def signal_job(pid, signum):
+        try:
+            os.killpg(pid, signum)  # each job is the leader of its own session and process group
+        except ProcessLookupError:
+            pass  # it ended between the poll and the signal; the next poll records it
+
+    def resume(pid, now):
+        signal_job(pid, signal.SIGCONT)
+        stopped_seconds[pid] = stopped_seconds.get(pid, 0.0) + now - suspended.pop(pid)
+        last_step[0] = now
+
+    def guard():
+        """One step of the memory guard (see the module docstring)."""
+        now = time.monotonic()
+        active = [pid for pid in running if pid not in suspended]
+        waiting = [pid for pid in running if pid in suspended]
+        if waiting and not active:
+            resume(waiting[0], now)
+            return
+        if now - last_step[0] < settle_seconds:
+            return
+        free = available_mb()
+        if free < suspend_below_mb and len(active) > 1:
+            signal_job(active[-1], signal.SIGSTOP)
+            suspended[active[-1]] = now
+            last_step[0] = now
+        elif free > resume_above_mb and waiting:
+            resume(waiting[0], now)
+
+    with log_path.open("a") as log, _resumed_on_exit(suspended, signal_job):
         while pending or running:
             for pid in list(running):
                 finished, status, usage = os.wait4(pid, os.WNOHANG)
@@ -201,18 +284,25 @@ def run_queue(
                     peak_rss_mb=round(usage.ru_maxrss / 1024, 1),
                     started=time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(started)),
                 )
+                held = stopped_seconds.pop(pid, 0.0)
+                if pid in suspended:  # it ended while stopped, so something else ended it
+                    held += time.monotonic() - suspended.pop(pid)
+                if held:
+                    record["suspended_seconds"] = round(held, 3)
                 log.write(json.dumps(record) + "\n")
                 log.flush()
                 if ok:
                     summary["ran"] += 1
                 else:
                     summary["failed"].append((job.out, process.returncode))
+            if guarded and running:
+                guard()
             stopping = stop_file.exists()
             if stopping and not running:
                 summary["stopped"] = len(pending)
                 break
             started_one = False
-            if pending and not stopping and len(running) < workers:
+            if pending and not stopping and len(running) < workers and not suspended:
                 for index, job in enumerate(pending):
                     if not has_inputs(job):
                         continue  # a later job may be ready; this one waits for its inputs
@@ -255,6 +345,12 @@ def main(argv=None):
     parser.add_argument("--count-growth", action="store_true",
                         help="require --min-available-mb to remain after the new job and the running jobs "
                              "have reached their expected peaks (rule 3 of the module docstring)")
+    parser.add_argument("--suspend-below-mb", type=float, default=None,
+                        help="memory guard: suspend the youngest running job while less than this is available")
+    parser.add_argument("--resume-above-mb", type=float, default=None,
+                        help="memory guard: resume the oldest suspended job while more than this is available")
+    parser.add_argument("--settle-seconds", type=float, default=10.0,
+                        help="memory guard: seconds between two suspensions or resumptions")
     parser.add_argument("--default-peak-mb", type=float, default=DEFAULT_PEAK_MB)
     parser.add_argument("--tags", default="", help="comma-separated tags (or tag prefixes before ':') to run")
     parser.add_argument("--first", type=int, default=0, help="only the first N jobs of each tag (a pilot)")
@@ -273,7 +369,8 @@ def main(argv=None):
     summary = run_queue(
         jobs, workers=args.workers, log_path=args.log, stop_file=args.stop_file, rss_cap_mb=args.rss_cap_mb,
         min_available_mb=args.min_available_mb, count_growth=args.count_growth,
-        default_peak_mb=args.default_peak_mb,
+        suspend_below_mb=args.suspend_below_mb, resume_above_mb=args.resume_above_mb,
+        settle_seconds=args.settle_seconds, default_peak_mb=args.default_peak_mb,
     )
     print(json.dumps(summary))
     return 0 if not summary["failed"] and not summary["blocked"] else 1
