@@ -37,7 +37,12 @@ A pending job starts only when all of these hold:
 2. the stop file does not exist (creating it stops new starts; running jobs
    finish, and the next invocation resumes);
 3. the machine has at least ``min_available_mb`` of available memory
-   (``MemAvailable``), so other projects' jobs are not pushed into swap;
+   (``MemAvailable``), so other projects' jobs are not pushed into swap.
+   With ``count_growth``, that much must still be available once the new
+   job and every running job have reached their expected peaks: the test
+   is on ``MemAvailable`` minus the growth the running jobs still owe
+   (expected peak minus measured memory, where positive) minus the new
+   job's expected peak;
 4. the budget holds: the sum over running jobs of max(expected peak,
    measured process-tree memory), plus the new job's expected peak, is at
    most ``rss_cap_mb``. A job whose own expected peak exceeds the cap may
@@ -50,6 +55,15 @@ the others back.
 
 Rule 4 uses the larger of the declared and the measured figure, so an
 under-declared job reserves what it really takes as soon as it is seen to.
+
+Why ``count_growth``. A job is admitted on the memory available at that
+moment and grows afterwards. Without the option, several jobs admitted while
+memory is plentiful can together grow past ``min_available_mb``, and queues
+that run side by side cannot see each other's budget at all: rule 4 holds
+within one queue only. With it, rule 3 already counts the growth this
+queue's running jobs owe, and ``MemAvailable`` shows what every other
+process, of this project or another, takes now. ``rss_cap_mb`` then remains
+as a fixed ceiling on this queue's own jobs.
 
 Record
 ------
@@ -125,6 +139,7 @@ def run_queue(
     stop_file,
     rss_cap_mb,
     min_available_mb,
+    count_growth=False,
     default_peak_mb=DEFAULT_PEAK_MB,
     niceness=10,
     poll_seconds=1.0,
@@ -155,11 +170,16 @@ def run_queue(
     def committed():
         return sum(max(expected(job), tree_rss_mb(pid)) for pid, (job, *_rest) in running.items())
 
+    def owed():
+        """Memory the running jobs have not taken yet: expected peak minus measured, where positive."""
+        return sum(max(0.0, expected(job) - tree_rss_mb(pid)) for pid, (job, *_rest) in running.items())
+
     def has_inputs(job):
         return all(Path(need).exists() for need in job.needs)
 
     def fits(job):
-        if available_mb() < min_available_mb:
+        still_to_come = owed() + expected(job) if count_growth else 0.0
+        if available_mb() - still_to_come < min_available_mb:
             return False
         if expected(job) > rss_cap_mb:
             return not running
@@ -232,6 +252,9 @@ def main(argv=None):
     parser.add_argument("--rss-cap-mb", type=float, required=True, help="budget for the total memory of running jobs")
     parser.add_argument("--min-available-mb", type=float, required=True,
                         help="start no job below this much available memory on the machine")
+    parser.add_argument("--count-growth", action="store_true",
+                        help="require --min-available-mb to remain after the new job and the running jobs "
+                             "have reached their expected peaks (rule 3 of the module docstring)")
     parser.add_argument("--default-peak-mb", type=float, default=DEFAULT_PEAK_MB)
     parser.add_argument("--tags", default="", help="comma-separated tags (or tag prefixes before ':') to run")
     parser.add_argument("--first", type=int, default=0, help="only the first N jobs of each tag (a pilot)")
@@ -249,7 +272,8 @@ def main(argv=None):
         jobs = kept
     summary = run_queue(
         jobs, workers=args.workers, log_path=args.log, stop_file=args.stop_file, rss_cap_mb=args.rss_cap_mb,
-        min_available_mb=args.min_available_mb, default_peak_mb=args.default_peak_mb,
+        min_available_mb=args.min_available_mb, count_growth=args.count_growth,
+        default_peak_mb=args.default_peak_mb,
     )
     print(json.dumps(summary))
     return 0 if not summary["failed"] and not summary["blocked"] else 1

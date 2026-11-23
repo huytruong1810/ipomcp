@@ -143,6 +143,39 @@ def test_nothing_starts_while_the_machine_is_short_of_memory(tmp_path):
     assert summary["ran"] == 1 and time.monotonic() - started >= 8 * 0.02
 
 
+def test_with_count_growth_the_available_memory_must_cover_the_growth_still_owed(tmp_path):
+    def overlap(log):
+        spans = []
+        for row in records(log):
+            end = (tmp_path / row["out"]).stat().st_mtime
+            spans.append((end - row["wall_seconds"], end))
+        return max(sum(1 for s, e in spans if s <= start < e - 0.02) for start, _ in spans)
+
+    def jobs(prefix):
+        return [Job("a", str(tmp_path / f"{prefix}{k}.json"), writer(tmp_path / f"{prefix}{k}.json", 0.15), 2500.0)
+                for k in range(4)]
+
+    limits = {**LIMITS, "min_available_mb": 4000, "available_mb": lambda: 10_000.0}
+    # The machine shows 10,000 available and no job has grown yet (measured 0). Counting growth: the first job
+    # leaves 7,500 and the second 5,000, a third would leave 2,500, under the 4,000 that must remain. Two at once.
+    run_queue(jobs("g"), workers=4, log_path=tmp_path / "growth.jsonl", stop_file=tmp_path / "STOP",
+              count_growth=True, **limits)
+    assert overlap(tmp_path / "growth.jsonl") == 2
+    # Without the option the test is on what is available now, so all four start together.
+    run_queue(jobs("n"), workers=4, log_path=tmp_path / "now.jsonl", stop_file=tmp_path / "STOP", **limits)
+    assert overlap(tmp_path / "now.jsonl") == 4
+    # Jobs measured at their expected peak owe nothing: what they take is already in the machine's figure. With
+    # 7,000 available, each new job leaves 4,500, so all four run together; were they still to grow, the second
+    # would leave 2,000 and the jobs would run one at a time.
+    grown = {**limits, "available_mb": lambda: 7000.0}
+    run_queue(jobs("p"), workers=4, log_path=tmp_path / "grown.jsonl", stop_file=tmp_path / "STOP",
+              count_growth=True, **{**grown, "tree_rss_mb": lambda pid: 2500.0})
+    assert overlap(tmp_path / "grown.jsonl") == 4
+    run_queue(jobs("q"), workers=4, log_path=tmp_path / "owing.jsonl", stop_file=tmp_path / "STOP",
+              count_growth=True, **grown)
+    assert overlap(tmp_path / "owing.jsonl") == 1
+
+
 def test_jobs_wait_for_their_inputs_and_are_reported_blocked_when_those_never_appear(tmp_path):
     reference, arm, orphan = tmp_path / "ref.json", tmp_path / "arm.json", tmp_path / "orphan.json"
     jobs = [
