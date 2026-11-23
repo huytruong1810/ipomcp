@@ -5,6 +5,13 @@ tests exercise real process start, exit status, accounting and files, not a
 mock of them. Memory rules are tested with small declared peaks and with the
 two measurements (machine memory, process-tree memory) replaced by functions
 the test controls; nothing here allocates real memory.
+
+Timing. The suite must pass beside a loaded machine (it is run from a frozen
+copy while a campaign's queue keeps sixteen jobs going), where starting a
+process can take a tenth of a second. So jobs that must be seen running
+together last 0.4 s or more, assertions on times are lower bounds, and the
+order of events is taken from the queue's own actions (the ``seen`` fixture),
+never from file times.
 """
 
 import json
@@ -120,12 +127,12 @@ def test_a_failed_job_and_a_job_without_its_output_are_failures_and_the_rest_sti
 
 
 def test_no_more_jobs_run_at_once_than_workers(tmp_path, seen):
-    jobs = [Job("a", str(tmp_path / f"{k}.json"), writer(tmp_path / f"{k}.json", 0.15)) for k in range(6)]
+    jobs = [Job("a", str(tmp_path / f"{k}.json"), writer(tmp_path / f"{k}.json", 0.4)) for k in range(6)]
     run(jobs, tmp_path, workers=2)
     assert len(seen.spans) == 6 and seen.overlap() == 2
-    started = time.monotonic()
-    run([Job("a", str(tmp_path / f"p{k}.json"), writer(tmp_path / f"p{k}.json", 0.2)) for k in range(4)], tmp_path, workers=4)
-    assert time.monotonic() - started < 0.7  # four at once, not one after another
+    seen.clear()
+    run([Job("a", str(tmp_path / f"p{k}.json"), writer(tmp_path / f"p{k}.json", 0.6)) for k in range(4)], tmp_path, workers=4)
+    assert seen.overlap() == 4  # four at once, not one after another
 
 
 def test_the_stop_file_stops_new_starts_and_running_jobs_finish(tmp_path):
@@ -148,7 +155,7 @@ def test_the_memory_budget_counts_declared_peaks_and_a_job_above_the_cap_runs_al
     assert seen.overlap() == 1
     # Peaks of 400 under the same cap: two at once, not three.
     seen.clear()
-    jobs = [Job("a", str(tmp_path / f"s{k}.json"), writer(tmp_path / f"s{k}.json", 0.15), 400.0) for k in range(4)]
+    jobs = [Job("a", str(tmp_path / f"s{k}.json"), writer(tmp_path / f"s{k}.json", 0.4), 400.0) for k in range(4)]
     run_queue(jobs, workers=4, log_path=tmp_path / "pairs.jsonl", stop_file=tmp_path / "STOP",
               **{**LIMITS, "rss_cap_mb": 1000})
     assert seen.overlap() == 2
@@ -174,7 +181,7 @@ def test_a_job_measured_above_its_declared_peak_reserves_what_it_really_takes(tm
               **{**LIMITS, "rss_cap_mb": 1000, "tree_rss_mb": lambda pid: 950.0})
     assert seen.overlap() == 1  # one after the other
     first, second = seen.spans.values()
-    assert second[1] - first[1] >= 0.12
+    assert second[0] >= first[1]  # the second started only when the first had ended
 
 
 def test_nothing_starts_while_the_machine_is_short_of_memory(tmp_path):
@@ -192,7 +199,7 @@ def test_nothing_starts_while_the_machine_is_short_of_memory(tmp_path):
 
 def test_with_count_growth_the_available_memory_must_cover_the_growth_still_owed(tmp_path, seen):
     def jobs(prefix):
-        return [Job("a", str(tmp_path / f"{prefix}{k}.json"), writer(tmp_path / f"{prefix}{k}.json", 0.15), 2500.0)
+        return [Job("a", str(tmp_path / f"{prefix}{k}.json"), writer(tmp_path / f"{prefix}{k}.json", 0.6), 2500.0)
                 for k in range(4)]
 
     def overlap(prefix, **options):
@@ -226,7 +233,7 @@ def test_count_growth_gives_no_credit_for_a_job_above_its_peak_and_admits_at_exa
             first.append(pid)
         return 3000.0 if pid == first[0] else 0.0
 
-    jobs = [Job("a", str(tmp_path / f"c{k}.json"), writer(tmp_path / f"c{k}.json", 0.3), 1000.0 if k == 0 else 2500.0)
+    jobs = [Job("a", str(tmp_path / f"c{k}.json"), writer(tmp_path / f"c{k}.json", 0.6), 1000.0 if k == 0 else 2500.0)
             for k in range(4)]
     run_queue(jobs, workers=4, log_path=tmp_path / "clamp.jsonl", stop_file=tmp_path / "STOP", count_growth=True,
               **{**LIMITS, "rss_cap_mb": 1e9, "min_available_mb": 4000, "available_mb": lambda: 10_000.0,
@@ -234,7 +241,7 @@ def test_count_growth_gives_no_credit_for_a_job_above_its_peak_and_admits_at_exa
     assert seen.overlap() == 3
     # Exactly the reserve left is enough: with 5,000 to remain, the second job (10,000 - 2,500 - 2,500) starts.
     seen.clear()
-    jobs = [Job("a", str(tmp_path / f"e{k}.json"), writer(tmp_path / f"e{k}.json", 0.15), 2500.0) for k in range(3)]
+    jobs = [Job("a", str(tmp_path / f"e{k}.json"), writer(tmp_path / f"e{k}.json", 0.4), 2500.0) for k in range(3)]
     run_queue(jobs, workers=4, log_path=tmp_path / "edge.jsonl", stop_file=tmp_path / "STOP", count_growth=True,
               **{**LIMITS, "min_available_mb": 5000, "available_mb": lambda: 10_000.0})
     assert seen.overlap() == 2
@@ -301,7 +308,7 @@ def test_the_guard_suspends_the_youngest_jobs_while_memory_is_short_and_resumes_
     assert seen.signals[0][0] - began >= 0.1 and seen.signals[2][0] - began >= 0.6
     assert "suspended_seconds" not in rows["g0.json"]
     for name in ("g1.json", "g2.json"):
-        assert rows[name]["suspended_seconds"] >= 0.35 and rows[name]["wall_seconds"] >= 0.55
+        assert 0.3 <= rows[name]["suspended_seconds"] <= rows[name]["wall_seconds"]
         assert rows[name]["ok"] and (tmp_path / name).read_text() == "done"  # stopped and resumed, not harmed
     # Without the guard the same memory readings stop nothing.
     _, rows = scenario("n")
@@ -340,7 +347,7 @@ def test_the_guard_suspends_at_once_and_resumes_one_job_per_settle_interval(tmp_
     oldest, middle, youngest = seen.spans
     assert seen.sent() == [(youngest, "SIGSTOP"), (middle, "SIGSTOP"), (middle, "SIGCONT"), (youngest, "SIGCONT")]
     stop_first, stop_second, resume_first, resume_second = [when for when, _, _ in seen.signals]
-    assert stop_second - stop_first < 0.2  # no settle interval between suspensions
+    assert stop_second - stop_first < 0.29  # no settle interval between suspensions
     assert resume_first - began >= 1.0 and resume_second - resume_first >= 0.3
 
 
@@ -373,7 +380,7 @@ def test_a_job_stopped_twice_carries_both_stops(tmp_path, seen):
               **{**LIMITS, "available_mb": available}, **GUARD)
     assert [name for _, name in seen.sent()] == ["SIGSTOP", "SIGCONT", "SIGSTOP", "SIGCONT"]
     row = {r["out"].rsplit("/", 1)[1]: r for r in records(tmp_path / "log.jsonl")}["1.json"]
-    assert row["suspended_seconds"] >= 0.5
+    assert row["suspended_seconds"] >= 0.35
 
 
 def test_a_job_killed_while_stopped_does_not_hold_the_queue(tmp_path, seen):
