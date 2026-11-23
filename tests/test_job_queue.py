@@ -13,6 +13,7 @@ import signal
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 import pytest
 
@@ -263,6 +264,23 @@ def test_the_command_line_passes_count_growth_to_the_queue(tmp_path, monkeypatch
 GUARD = dict(suspend_below_mb=2000, resume_above_mb=4000, settle_seconds=0.0)
 
 
+@pytest.fixture(autouse=True)
+def bounded():
+    """A test that runs past 30 s fails with TimeoutError instead of hanging: a queue that stands still is a failure.
+
+    The alarm counts real time on a clock that is not set back, and the exception leaves through the queue's exit
+    path, so jobs the guard stopped are resumed.
+    """
+    def expire(*_):
+        raise TimeoutError("the test ran past 30 s: the queue stood still")
+
+    previous = signal.signal(signal.SIGALRM, expire)
+    signal.setitimer(signal.ITIMER_REAL, 30.0)
+    yield
+    signal.setitimer(signal.ITIMER_REAL, 0)
+    signal.signal(signal.SIGALRM, previous)
+
+
 def test_the_guard_suspends_the_youngest_jobs_while_memory_is_short_and_resumes_them_when_it_is_back(tmp_path, seen):
     # Memory is short from 0.1 s to 0.6 s after the start. The oldest job (1.2 s) is never stopped. The two younger
     # (0.4 s) are stopped, the youngest first, and resumed when memory is back, the older of the two first.
@@ -294,7 +312,7 @@ def test_the_guard_keeps_the_oldest_job_running_and_admits_nothing_while_a_job_i
     # Memory is short throughout. Of two running jobs the younger is stopped and the older runs on; the third job
     # is not admitted while one is stopped, although a third worker is free. When the older ends, the stopped one
     # is resumed although memory is still short, so the queue cannot stand still. Every job ends, in queue order.
-    jobs = [Job("a", str(tmp_path / f"{k}.json"), writer(tmp_path / f"{k}.json", 0.3)) for k in range(3)]
+    jobs = [Job("a", str(tmp_path / f"{k}.json"), writer(tmp_path / f"{k}.json", 0.6)) for k in range(3)]
     summary = run_queue(jobs, workers=3, log_path=tmp_path / "log.jsonl", stop_file=tmp_path / "STOP",
                         **{**LIMITS, "available_mb": lambda: 1000.0}, **GUARD)
     assert summary["ran"] == 3 and not summary["failed"]
@@ -310,9 +328,10 @@ def test_the_guard_keeps_the_oldest_job_running_and_admits_nothing_while_a_job_i
     assert rows[1]["suspended_seconds"] >= 0.2 and rows[2]["suspended_seconds"] > 0
 
 
-def test_the_guard_takes_one_step_per_settle_interval(tmp_path, seen):
-    # Three jobs start together, and memory is short from 0.1 s to 1.0 s. With 0.3 s between steps, the two younger
-    # jobs are stopped 0.3 s apart and, once memory is back, resumed 0.3 s apart.
+def test_the_guard_suspends_at_once_and_resumes_one_job_per_settle_interval(tmp_path, seen):
+    # Three jobs start together, and memory is short from 0.1 s to 1.0 s. The two younger jobs are stopped at
+    # successive polls. Once memory is back they are resumed 0.3 s apart, the first not sooner than 0.3 s after the
+    # last stop.
     began = time.monotonic()
     jobs = [Job("a", str(tmp_path / f"{k}.json"), writer(tmp_path / f"{k}.json", 2.0 if k == 0 else 1.0)) for k in range(3)]
     run_queue(jobs, workers=3, log_path=tmp_path / "log.jsonl", stop_file=tmp_path / "STOP",
@@ -320,8 +339,103 @@ def test_the_guard_takes_one_step_per_settle_interval(tmp_path, seen):
               **{**GUARD, "settle_seconds": 0.3})
     oldest, middle, youngest = seen.spans
     assert seen.sent() == [(youngest, "SIGSTOP"), (middle, "SIGSTOP"), (middle, "SIGCONT"), (youngest, "SIGCONT")]
-    times = [when for when, _, _ in seen.signals]
-    assert all(later - earlier >= 0.3 for earlier, later in zip(times, times[1:]))
+    stop_first, stop_second, resume_first, resume_second = [when for when, _, _ in seen.signals]
+    assert stop_second - stop_first < 0.2  # no settle interval between suspensions
+    assert resume_first - began >= 1.0 and resume_second - resume_first >= 0.3
+
+
+def test_between_the_marks_nothing_is_suspended_or_resumed(tmp_path, seen):
+    # Short (1,000) from 0.1 s to 0.4 s, then 3,000, between the marks of 2,000 and 4,000, until 1.0 s, then plenty.
+    began = time.monotonic()
+
+    def available():
+        elapsed = time.monotonic() - began
+        return 1000.0 if 0.1 <= elapsed < 0.4 else 3000.0 if 0.4 <= elapsed < 1.0 else 50_000.0
+
+    jobs = [Job("a", str(tmp_path / f"{k}.json"), writer(tmp_path / f"{k}.json", 1.6 if k == 0 else 0.5)) for k in range(2)]
+    run_queue(jobs, workers=2, log_path=tmp_path / "log.jsonl", stop_file=tmp_path / "STOP",
+              **{**LIMITS, "available_mb": available}, **GUARD)
+    assert [name for _, name in seen.sent()] == ["SIGSTOP", "SIGCONT"]
+    assert seen.signals[1][0] - began >= 1.0  # resumed only above the high mark, not in the band
+
+
+def test_a_job_stopped_twice_carries_both_stops(tmp_path, seen):
+    # Short from 0.1 s to 0.4 s and from 0.7 s to 1.0 s: the younger job is stopped twice, and its record carries
+    # the sum of both stops.
+    began = time.monotonic()
+
+    def available():
+        elapsed = time.monotonic() - began
+        return 1000.0 if (0.1 <= elapsed < 0.4 or 0.7 <= elapsed < 1.0) else 50_000.0
+
+    jobs = [Job("a", str(tmp_path / f"{k}.json"), writer(tmp_path / f"{k}.json", 2.0 if k == 0 else 0.8)) for k in range(2)]
+    run_queue(jobs, workers=2, log_path=tmp_path / "log.jsonl", stop_file=tmp_path / "STOP",
+              **{**LIMITS, "available_mb": available}, **GUARD)
+    assert [name for _, name in seen.sent()] == ["SIGSTOP", "SIGCONT", "SIGSTOP", "SIGCONT"]
+    row = {r["out"].rsplit("/", 1)[1]: r for r in records(tmp_path / "log.jsonl")}["1.json"]
+    assert row["suspended_seconds"] >= 0.5
+
+
+def test_a_job_killed_while_stopped_does_not_hold_the_queue(tmp_path, seen):
+    # Memory is short throughout. The younger job is stopped; then something else (the kernel's memory killer, a
+    # person) kills it. The queue records it as failed, with the time it spent stopped, and goes on to the third job.
+    jobs = [Job("a", str(tmp_path / f"{k}.json"), writer(tmp_path / f"{k}.json", 0.6 if k == 0 else 0.2)) for k in range(3)]
+    killed = []
+
+    def available():
+        stopped = [pid for _, pid, name in seen.signals if name == "SIGSTOP"]
+        if stopped and not killed:
+            os.killpg(stopped[0], signal.SIGKILL)
+            killed.append(stopped[0])
+        return 1000.0
+
+    summary = run_queue(jobs, workers=3, log_path=tmp_path / "log.jsonl", stop_file=tmp_path / "STOP",
+                        **{**LIMITS, "available_mb": available}, **GUARD)
+    assert summary["ran"] == 2 and [out.rsplit("/", 1)[1] for out, _ in summary["failed"]] == ["1.json"]
+    row = {r["out"].rsplit("/", 1)[1]: r for r in records(tmp_path / "log.jsonl")}["1.json"]
+    assert row["rc"] == -9 and row["suspended_seconds"] >= 0
+
+
+def test_a_queue_ended_by_sigterm_resumes_the_jobs_it_stopped(tmp_path):
+    # The command line, with real memory readings: a suspend mark above any machine's memory stops the younger job
+    # at once. SIGTERM then ends the queue with status 143, and the stopped job runs on and writes its output.
+    import ipomdp.infra.job_queue as job_queue
+
+    queue = tmp_path / "queue.tsv"
+    queue.write_text("".join(f"a\t{tmp_path / name}\t{writer(tmp_path / name, 1.0)}\n" for name in ("0.json", "1.json")))
+    source = str(Path(job_queue.__file__).resolve().parents[2])
+    process = subprocess.Popen(
+        [sys.executable, "-m", "ipomdp.infra.job_queue", str(queue), "--workers", "2", "--log", str(tmp_path / "log.jsonl"),
+         "--stop-file", str(tmp_path / "STOP"), "--rss-cap-mb", "100000", "--min-available-mb", "0",
+         "--suspend-below-mb", "1e12", "--resume-above-mb", "2e12", "--settle-seconds", "0"],
+        env={**os.environ, "PYTHONPATH": source + os.pathsep + os.environ.get("PYTHONPATH", "")})
+
+    def states():
+        """The states of every process in the job groups of the queue. A job is a shell and the command it runs:
+        when the stop arrives while the shell is starting its command, only the command shows as stopped."""
+        groups = set(subprocess.run(["pgrep", "-P", str(process.pid)], capture_output=True, text=True).stdout.split())
+        found = []
+        for entry in os.listdir("/proc"):
+            if entry.isdigit():
+                try:
+                    state, _parent, group = Path(f"/proc/{entry}/stat").read_text().rsplit(")", 1)[1].split()[:3]
+                except (FileNotFoundError, ProcessLookupError):
+                    continue
+                if group in groups:
+                    found.append(state)
+        return found
+
+    deadline, stopped = time.monotonic() + 10.0, False
+    while time.monotonic() < deadline and not stopped:
+        stopped = "T" in states()
+        time.sleep(0.02)
+    assert stopped  # the younger job is stopped
+    process.send_signal(signal.SIGTERM)
+    assert process.wait(timeout=10) == 143
+    deadline = time.monotonic() + 10.0
+    while time.monotonic() < deadline and not all((tmp_path / name).exists() for name in ("0.json", "1.json")):
+        time.sleep(0.05)
+    assert all((tmp_path / name).exists() for name in ("0.json", "1.json"))
 
 
 def test_a_guarded_queue_that_stops_with_an_error_leaves_no_job_stopped(tmp_path, seen):

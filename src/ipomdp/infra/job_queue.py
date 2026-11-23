@@ -77,13 +77,17 @@ makes the second choice safe. With ``suspend_below_mb`` and
 ``resume_above_mb`` set:
 
 - while ``MemAvailable`` is below ``suspend_below_mb``, the youngest running
-  job is suspended (``SIGSTOP`` to its process group): it keeps the memory
-  it has and takes no more. The oldest running job is never suspended, so
-  some job always advances and frees its memory when it ends;
+  job is suspended (``SIGSTOP`` to its process group), one job at every
+  poll: it keeps the memory it has and takes no more. The oldest running job
+  is never suspended, so some job always advances and frees its memory when
+  it ends;
 - while ``MemAvailable`` is above ``resume_above_mb``, the oldest suspended
-  job is resumed (``SIGCONT``);
-- one such step is taken per ``settle_seconds``, so that its effect on the
-  machine's memory is seen before the next;
+  job is resumed (``SIGCONT``), but not sooner than ``settle_seconds`` after
+  the guard's last suspension or resumption. Suspending is immediate because
+  it only stops growth and can be undone; resuming adds load whose effect on
+  the machine's memory must be seen before the next job is resumed. (With one
+  suspension per ``settle_seconds`` of 5 s, three queues' jobs growing by
+  75 MB/s took the machine 2.5 GB below the mark before growth stopped.);
 - no job is admitted while any job is suspended: memory that returns goes
   to the suspended jobs first;
 - if no job is running and some are suspended, the oldest is resumed
@@ -92,10 +96,15 @@ makes the second choice safe. With ``suspend_below_mb`` and
 A suspended job computes nothing and loses nothing: its CPU time, its
 result and its output are those of an uninterrupted run; only its wall time
 is longer, by the ``suspended_seconds`` its record carries. Commands whose
-result depends on wall-clock time must not run under the guard. If the
-queue process is killed while jobs are suspended they stay stopped: resume
-them by hand (``kill -CONT -<pid>``, one per job, the pids of
-``ps -eo pid,stat,args | awk '$2 ~ /T/'``).
+result depends on wall-clock time must not run under the guard.
+
+Whatever ends the queue's loop (an error, the keyboard, ``SIGTERM``, and
+``SIGHUP`` unless it is ignored, as under ``nohup``), the jobs the guard
+stopped are resumed first. Only a queue killed outright (``SIGKILL``, the
+kernel's memory killer) leaves them stopped: resume those by hand
+(``kill -CONT -<pid>`` for each child of the dead queue), and never the
+stopped jobs of a queue that is alive, which would then run outside its
+guard.
 
 Record
 ------
@@ -258,14 +267,12 @@ def run_queue(
         if waiting and not active:
             resume(waiting[0], now)
             return
-        if now - last_step[0] < settle_seconds:
-            return
         free = available_mb()
         if free < suspend_below_mb and len(active) > 1:
             signal_job(active[-1], signal.SIGSTOP)
             suspended[active[-1]] = now
             last_step[0] = now
-        elif free > resume_above_mb and waiting:
+        elif free > resume_above_mb and waiting and now - last_step[0] >= settle_seconds:
             resume(waiting[0], now)
 
     with log_path.open("a") as log, _resumed_on_exit(suspended, signal_job):
@@ -366,6 +373,11 @@ def main(argv=None):
             if seen[job.tag] <= args.first:
                 kept.append(job)
         jobs = kept
+    # The default action of these signals ends the process without unwinding, which would leave the guard's stopped
+    # jobs stopped. As SystemExit they go through run_queue's exit path. An ignored SIGHUP (nohup) stays ignored.
+    for signum in (signal.SIGTERM, signal.SIGHUP):
+        if signal.getsignal(signum) is not signal.SIG_IGN:
+            signal.signal(signum, lambda received, _frame: sys.exit(128 + received))
     summary = run_queue(
         jobs, workers=args.workers, log_path=args.log, stop_file=args.stop_file, rss_cap_mb=args.rss_cap_mb,
         min_available_mb=args.min_available_mb, count_growth=args.count_growth,
