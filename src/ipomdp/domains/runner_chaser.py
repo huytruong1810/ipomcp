@@ -32,6 +32,14 @@ The authors' initial observation (start cell and surroundings, before the first
 action) is not represented: the adapter starts from I-NTMCP's null
 observation. With fixed start cells that are not adjacent, it carries no
 information.
+
+Agent names: ``runner_id`` and ``chaser_id`` (default ``"r"`` and ``"c"``), so
+that either agent can be the planning agent ``"i"`` of the experiment drivers.
+The defaults are class attributes, and an instance stores its ids only when they
+differ from them. A model's identity (``canonical.physics_identity``: its class
+and the values of its instance attributes) enters every belief digest and every
+seed derived from one, so a model with the default ids keeps the digests it had
+before the ids existed.
 """
 
 from typing import List, Tuple
@@ -57,13 +65,20 @@ LAYOUTS = {
 
 
 class RunnerChaserModel(POMDPModel):
-    def __init__(self, layout="cap4"):
+    runner_id, chaser_id = RUNNER, CHASER
+
+    def __init__(self, layout="cap4", *, runner_id=RUNNER, chaser_id=CHASER):
         if layout not in LAYOUTS:
             raise ValueError(f"layout must be one of {sorted(LAYOUTS)}")
+        if runner_id == chaser_id:
+            raise ValueError("The runner and the chaser need distinct agent ids")
         height, width, blocked, safe, runner, chaser = LAYOUTS[layout]
         self.layout, self.height, self.width = layout, height, width
         self.blocked, self.safe = frozenset(blocked), frozenset(safe)
         self.start = (runner, chaser)
+        if (runner_id, chaser_id) != (RUNNER, CHASER):
+            # Stored only when they differ from the class defaults (module docstring, "Agent names").
+            self.runner_id, self.chaser_id = runner_id, chaser_id
 
     def initial_distribution(self):
         return ((self.start, 1.0),)
@@ -97,8 +112,8 @@ class RunnerChaserModel(POMDPModel):
 
     def transition_distribution(self, state, joint_action):
         runner, chaser = state
-        chaser_next = self._move(chaser, joint_action[CHASER])
-        runner_next = runner if chaser_next == runner else self._move(runner, joint_action[RUNNER])
+        chaser_next = self._move(chaser, joint_action[self.chaser_id])
+        runner_next = runner if chaser_next == runner else self._move(runner, joint_action[self.runner_id])
         return (((runner_next, chaser_next), 1.0),)
 
     def _surroundings(self, loc, opponent):
@@ -116,7 +131,7 @@ class RunnerChaserModel(POMDPModel):
 
     def observation_distribution(self, state, joint_action, agent_id):
         runner, chaser = state
-        if agent_id == RUNNER:
+        if agent_id == self.runner_id:
             return ((self._surroundings(runner, chaser), 1.0),)
         return ((self._surroundings(chaser, runner), 1.0),)
 
@@ -134,7 +149,7 @@ class RunnerChaserModel(POMDPModel):
         if outcome == 0:
             return R_STEP
         runner_reward = R_SAFE if outcome == 1 else R_CAPTURE
-        return runner_reward if agent_id == RUNNER else -runner_reward
+        return runner_reward if agent_id == self.runner_id else -runner_reward
 
     def reward_bounds(self, agent_id: AgentID) -> Tuple[float, float]:
         return (R_CAPTURE, R_SAFE)

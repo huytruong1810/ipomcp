@@ -110,6 +110,27 @@ def make_physics(domain):
         from ipomdp.domains.wumpus.model import WumpusModel
 
         return WumpusModel(4, 4, 2)
+    if domain.startswith("pe-"):
+        # Pursuit-Evasion (Schwartz et al., IROS 2022) for one pair of start cells, "pe-r<runner>-c<chaser>": i is
+        # the chaser (the authors' planning agent in their PE experiments), j the runner, who learns its goal in the
+        # briefing step (the history's first step; see domains.pursuit_evasion).
+        from ipomdp.domains.pursuit_evasion import PursuitEvasionModel
+
+        parts = domain.split("-")
+        if (len(parts) != 3 or parts[1][:1] != "r" or parts[2][:1] != "c"
+                or not parts[1][1:].isdigit() or not parts[2][1:].isdigit()):
+            raise ValueError(f"Pursuit-Evasion domains are named pe-r<runner start>-c<chaser start>, not {domain!r}")
+        return PursuitEvasionModel(int(parts[1][1:]), int(parts[2][1:]), briefing=True, runner_id="j", chaser_id="i")
+    if domain.startswith("rc-"):
+        # Runner-Chaser (Schwartz, Zhou & Kurniawati, IROS 2022) on one of the authors' "choose a path" layouts,
+        # "rc-<layout>": i is the runner (the planning agent of our head-to-head), j the chaser.
+        from ipomdp.domains.runner_chaser import LAYOUTS, RunnerChaserModel
+
+        layout = domain[len("rc-"):]
+        if layout not in LAYOUTS:
+            raise ValueError(f"Runner-Chaser domains are named rc-<layout> with a layout in {sorted(LAYOUTS)}, "
+                             f"not {domain!r}")
+        return RunnerChaserModel(layout, runner_id="i", chaser_id="j")
     raise ValueError(f"Unknown domain {domain!r}")
 
 
