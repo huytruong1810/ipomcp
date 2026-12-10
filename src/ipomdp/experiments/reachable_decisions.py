@@ -364,7 +364,8 @@ def _loss(policy, q):
 def decide(problem, kind, budget, seed, modeled=0, particles=0, particle_filter="sampled",
            variant="published", modeled_exact=False, intmcp_opponent="search", ladder=None,
            cache_size=200_000, rts_published=False, certified=None, modeled_options=None,
-           compression="stratified", intmcp_uct_c=None, intmcp_record=False, count_work=False):
+           compression="stratified", intmcp_uct_c=None, intmcp_record=False, count_work=False,
+           intmcp_model="kernels", intmcp_rollouts="random"):
     """One decision of an arm on a stored problem, scored against its exact Q.
 
     ``ladder`` (I-POMCP only): budgets below ``budget`` at which the same tree is also scored, each stage
@@ -383,6 +384,11 @@ def decide(problem, kind, budget, seed, modeled=0, particles=0, particle_filter=
     (no modeled solve ended unresolved, so the searched model is the exact I-POMDP).
     ``compression="head-tail"`` (I-POMCP, with ``particles``): head-tail compression of every belief; the row
     carries the compression slack per root action and the intervals widened by it (THEORY.md, "Compression slack").
+
+    ``intmcp_model="authors"`` (I-NTMCP on Pursuit-Evasion only): the authors' planner on their own ``PEModel`` at
+    the problem's start cells, with the history translated (``baselines.intmcp_pe``), so that their published
+    rollout policy can run: ``intmcp_rollouts="published"`` (``PESPPolicy`` for the runner's nested searches).
+    ``variant`` is then "rejection" or "published"; both options are recorded in the row when not the default.
 
     A digest-only problem (no exact Q, beyond the exact solver's reach) gives an unscored row: its CPU and
     values, with ``scored`` false and no loss.
@@ -425,9 +431,23 @@ def decide(problem, kind, budget, seed, modeled=0, particles=0, particle_filter=
         stride = max(1, budget // 1000)  # about 20,000 recorded queries per decision at any budget
         if record is not None:
             row["intmcp_record_stride"] = stride
-        agent = INTMCPAgent(physics, level, budget, horizon, GAMMA, seed, variant=variant,
-                            opponent=opponent, uct_c=intmcp_uct_c, record_predictions=record,
-                            record_stride=stride)
+        if intmcp_model == "authors":
+            from ipomdp.baselines.intmcp_pe import pursuit_agent
+
+            if intmcp_opponent != "search" or record is not None:
+                raise ValueError("I-NTMCP on the authors' model runs the published opponent search, unlogged")
+            row["intmcp_model"] = intmcp_model
+            if intmcp_rollouts != "random":
+                row["intmcp_rollouts"] = intmcp_rollouts
+            agent = pursuit_agent(physics, level, budget, horizon, GAMMA, seed, variant=variant,
+                                  rollouts=intmcp_rollouts, uct_c=intmcp_uct_c)
+        elif intmcp_model != "kernels" or intmcp_rollouts != "random":
+            raise ValueError("intmcp_model is 'kernels' or 'authors', and the rollout policy is chosen on the authors' "
+                             "model only")
+        else:
+            agent = INTMCPAgent(physics, level, budget, horizon, GAMMA, seed, variant=variant,
+                                opponent=opponent, uct_c=intmcp_uct_c, record_predictions=record,
+                                record_stride=stride)
         agent.search()
         for action, observation in steps_taken:
             agent.update_root(action, observation)
@@ -679,6 +699,10 @@ def main():
     dec.add_argument("--intmcp-uct-c", type=float, help="I-NTMCP exploration constant (default: theirs)")
     dec.add_argument("--intmcp-record", action="store_true",
                      help="I-NTMCP: log the nested prediction against the exact law of j (search opponent only)")
+    dec.add_argument("--intmcp-model", choices=("kernels", "authors"), default="kernels",
+                     help="I-NTMCP on Pursuit-Evasion: run on the authors' PEModel (baselines.intmcp_pe)")
+    dec.add_argument("--intmcp-rollouts", choices=("random", "published"), default="random",
+                     help="I-NTMCP on the authors' model: the published shortest-path rollouts for the runner")
     dec.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
     if args.out.exists():
@@ -706,7 +730,8 @@ def main():
                      args.particle_filter, args.intmcp_variant, args.modeled_exact,
                      args.intmcp_opponent, args.ladder, args.reference_cache, args.rts_published,
                      certified_options(args), modeled_options(args), args.compression,
-                     args.intmcp_uct_c, args.intmcp_record, args.count_work)
+                     args.intmcp_uct_c, args.intmcp_record, args.count_work, args.intmcp_model,
+                     args.intmcp_rollouts)
         row["total_cpu_seconds"] = time.process_time() - started
     _write(args.out, row)
 
