@@ -21,24 +21,30 @@ history is translated:
   learns its goal, becomes the authors' initial observation. The kernels'
   briefing leads every joint action to the start state, and the observations
   there are the authors' initial ones. Its action has no effect and is dropped.
-- Every later step of the chaser becomes their ``PEAction`` (N, S, E, W are 0
-  to 3, the order of the kernels' ``ACTIONS``) and ``PEChaserObs`` (walls, seen,
-  heard).
+- Every later step of the planning agent becomes their ``PEAction`` (N, S, E, W
+  are 0 to 3, the order of the kernels' ``ACTIONS``) and its observation object:
+  ``PEChaserObs`` (walls, seen, heard) for the chaser, the authors' planning
+  agent in their PE experiments and ours by default, or ``PERunnerObs`` (walls,
+  seen, heard, goal) for the runner, their agent 0 (``ego=RUNNER``; the problems
+  ``pe-runner-r<runner>-c<chaser>`` of ``experiments.reachable_decisions``).
 
 The replay is ``INTMCPAgent``'s cycle, which is the authors' episode loop
 (``NestedSearchTree.step``): their initial update and a search after the
 briefing, then ``update`` and ``get_action`` at every later step. The authors
 build their policies without a step limit, so the tree's step counter limits no
-search. Before the briefing the chaser has nothing to decide: ``search()``
-returns None there and runs no simulation.
+search. Before the briefing the planning agent has nothing to decide:
+``search()`` returns None there and runs no simulation.
 
 Options
 -------
 - ``rollouts="random"``: the planner's default, uniformly random rollouts, as
   on every other domain. ``rollouts="published"``: ``PESPPolicy`` (r_hi 90,
-  r_lo -138) for the runner's nested searches and the random policy for the
-  chaser's own, as the published configuration's loader builds them
-  (``intmcp.run.exp._load_rollout_policies``).
+  r_lo -138) for every search of the runner and the random policy for every
+  search of the chaser, as the published configuration's loader builds them
+  (``intmcp.run.exp._load_rollout_policies``): with the chaser planning, its own
+  search is random and its nested runner searches use ``PESPPolicy``; with the
+  runner planning, its own search uses ``PESPPolicy`` and its nested chaser
+  searches are random.
 - ``variant="rejection"``: the paper's configuration, the authors' refill
   without a reinvigoration function (their own switch ``use_reinvigorate_fn``)
   and with ``intmcp.TUNED_REJECTIONS`` rejections per particle of the refill
@@ -55,7 +61,7 @@ import time
 
 from intmcp.envs.pe.action import ACTION_STRS, PEAction
 from intmcp.envs.pe.model import PEModel
-from intmcp.envs.pe.obs import PEChaserObs
+from intmcp.envs.pe.obs import PEChaserObs, PERunnerObs
 from intmcp.envs.pe.policies import PESPPolicy
 from intmcp.policy.random_policy import RandomPolicy
 from intmcp.tree.nst import NestedSearchTree
@@ -72,6 +78,7 @@ PUBLISHED_ROLLOUT = {"r_hi": 90, "r_lo": -138}
 ROLLOUTS = ("random", "published")
 VARIANTS = ("rejection", "published")
 CHASER = PEModel.CHASER_IDX
+RUNNER = PEModel.RUNNER_IDX
 
 
 class PursuitModel(PEModel):
@@ -95,13 +102,24 @@ def chaser_observation(observation):
     return PEChaserObs(tuple(walls), seen, heard)
 
 
+def runner_observation(observation):
+    """The kernels' runner observation (walls, seen, heard, goal) as the authors' ``PERunnerObs``."""
+    walls, seen, heard, goal = observation
+    return PERunnerObs(tuple(walls), seen, heard, goal)
+
+
 def chaser_action(action):
-    """The kernels' action ("N", "S", "E" or "W") as the authors' ``PEAction``."""
+    """The kernels' action ("N", "S", "E" or "W") as the authors' ``PEAction`` (the same for either agent)."""
     return PEAction(ACTIONS.index(action))
 
 
+TRANSLATE = {CHASER: chaser_observation, RUNNER: runner_observation}
+"""The planning agent's observation translation, by the authors' agent index."""
+
+
 class INTMCPPursuitAgent:
-    """I-NTMCP's chaser of this package's ``level`` (their nesting ``level - 1``) on an authors' PE model.
+    """I-NTMCP's planning agent of this package's ``level`` (their nesting ``level - 1``) on an authors' PE model:
+    the chaser (``ego=CHASER``, the default) or the runner (``ego=RUNNER``).
 
     The interface is ``intmcp.INTMCPAgent``'s: ``search()`` returns the chosen action as a kernels' value,
     ``update_root(action, observation)`` takes the kernels' values, ``values`` holds the root's action values after
@@ -112,7 +130,9 @@ class INTMCPPursuitAgent:
     """
 
     def __init__(self, model, level, simulations, gamma, horizon=None, epsilon=None, variant="rejection",
-                 rollouts="random", uct_c=None, **tree_kwargs):
+                 rollouts="random", uct_c=None, ego=CHASER, **tree_kwargs):
+        if ego not in TRANSLATE:
+            raise ValueError(f"ego must be the authors' chaser ({CHASER}) or runner ({RUNNER}) index")
         if variant not in VARIANTS:
             raise ValueError(f"variant must be one of {VARIANTS}")
         if rollouts not in ROLLOUTS:
@@ -131,10 +151,10 @@ class INTMCPPursuitAgent:
             }
         if variant == "rejection":
             tree_kwargs["use_reinvigorate_fn"] = False
-        self.model = model
+        self.model, self.ego, self._translate = model, ego, TRANSLATE[ego]
         self.tree = NestedSearchTree.initialize(
             model=model,
-            ego_agent=CHASER,
+            ego_agent=ego,
             gamma=gamma,
             nesting_level=level - 1,
             num_sims=simulations,
@@ -177,7 +197,7 @@ class INTMCPPursuitAgent:
         return ACTIONS[action.action_num]
 
     def update_root(self, action, observation):
-        obs = chaser_observation(observation)
+        obs = self._translate(observation)
         if self._initial is None:
             self._initial = obs  # the briefing: the authors' initial observation; its action is dropped
             return
@@ -186,18 +206,21 @@ class INTMCPPursuitAgent:
         self.tree.update(chaser_action(action), obs)
         particles = self.tree.traverse(self.tree.history).belief.particles
         own = self.tree.history
-        forced = sum(p.history.get_agent_history(CHASER) != own for p in particles)
+        forced = sum(p.history.get_agent_history(self.ego) != own for p in particles)
         self.forced_shares.append(forced / len(particles) if particles else 1.0)
 
 
 def pursuit_agent(physics, level, simulations, horizon, gamma, seed, variant="rejection", rollouts="random",
                   uct_c=None):
-    """The I-NTMCP chaser for a decision of ``domains.pursuit_evasion`` (with the briefing step, i the chaser), on
-    the authors' model at the same start cells. Seeds the process-global ``random`` before the model and the tree
-    are built (the authors' code draws from it and from nothing else)."""
-    if not (getattr(physics, "briefing", False) and getattr(physics, "chaser_id", None) == "i"):
-        raise ValueError("I-NTMCP on the authors' model plays the chaser i of a problem with the briefing step")
+    """The I-NTMCP agent i for a decision of ``domains.pursuit_evasion`` with the briefing step, on the authors'
+    model at the same start cells: their chaser when i is the chaser (``pe-r<runner>-c<chaser>``), their runner, agent
+    0, when i is the runner (``pe-runner-r<runner>-c<chaser>``). Seeds the process-global ``random`` before the model
+    and the tree are built (the authors' code draws from it and from nothing else)."""
+    roles = {getattr(physics, "chaser_id", None): CHASER, getattr(physics, "runner_id", None): RUNNER}
+    if not getattr(physics, "briefing", False) or "i" not in roles:
+        raise ValueError("I-NTMCP on the authors' model plays the chaser or the runner i of a Pursuit-Evasion problem "
+                         "with the briefing step")
     random.seed(seed)
     model = PursuitModel(physics.runner_start, physics.chaser_start)
     return INTMCPPursuitAgent(model, level, simulations, gamma, horizon=horizon, variant=variant,
-                              rollouts=rollouts, uct_c=uct_c)
+                              rollouts=rollouts, uct_c=uct_c, ego=roles["i"])

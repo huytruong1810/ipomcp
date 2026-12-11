@@ -317,3 +317,48 @@ def test_driver_builds_the_chaser_problem():
         steps = rd.history(physics, 3, seed, runner)
         assert len(steps) == 3 and steps[0][1] == expected
         assert runner.seen[0][3] in physics.goals and all(o[3] == runner.seen[0][3] for o in runner.seen)
+
+
+def test_driver_builds_the_runner_problem():
+    """reachable_decisions.make_physics("pe-runner-r<runner>-c<chaser>"): the same game with the roles exchanged, i
+    the runner and j the chaser, with the briefing. A history's first step is the briefing, in which i observes its
+    own goal (every later observation of i names the same goal) and after which j holds the chaser's initial
+    observation. The chaser role's spelling is unchanged, and the runner role's problem has another physics identity
+    (which enters every belief digest), so no runner-role digest equals a chaser-role digest."""
+    from ipomdp.belief import canonical
+    from ipomdp.experiments import reachable_decisions as rd
+
+    physics = rd.make_physics("pe-runner-r2-c26")
+    assert isinstance(physics, PursuitEvasionModel)
+    assert (physics.runner_start, physics.chaser_start, physics.briefing) == (2, 26, True)
+    assert (physics.runner_id, physics.chaser_id) == ("i", "j")
+    chaser_role = rd.make_physics("pe-r2-c26")
+    assert (chaser_role.runner_id, chaser_role.chaser_id) == ("j", "i")
+    assert repr(canonical.physics_identity(physics)) != repr(canonical.physics_identity(chaser_role))
+    for bad in ("pe-runner-2-26", "pe-runner-r2", "pe-runner-rx-c26", "pe-runner-r2-c", "pe-runner-r26-c2",
+                "pe-runner-r2-c26-x", "pe-chaser-r2-c26", "pe-runner--r2-c26", "pe-runners-r2-c26"):
+        with pytest.raises(ValueError):
+            rd.make_physics(bad)
+
+    class Uniform:
+        def __init__(self):
+            self.seen = []
+
+        def act(self, world):
+            return world.choice(ACTIONS)
+
+        def observe(self, action, observation):
+            self.seen.append(observation)
+
+    plain = PursuitEvasionModel(2, 26, briefing=False)
+    (start, _), *_ = plain.initial_distribution()
+    ((expected, _),) = plain.observation_distribution(start, None, CHASER)
+    goals = set()
+    for seed in range(8):
+        chaser = Uniform()
+        steps = rd.history(physics, 3, seed, chaser)
+        assert len(steps) == 3 and chaser.seen[0] == expected
+        goal = steps[0][1][3]
+        assert goal in physics.goals and all(observation[3] == goal for _, observation in steps)
+        goals.add(goal)
+    assert len(goals) > 1  # the goal is drawn from the prior, not fixed by the loader

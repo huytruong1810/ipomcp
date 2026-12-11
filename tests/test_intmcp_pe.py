@@ -54,24 +54,32 @@ def test_start_cells_are_checked():
         intmcp_pe.PursuitModel(26, 2)
 
 
-def _episode(runner_start, chaser_start, seed, steps, make_ours, **options):
-    """Plays ``steps`` chaser decisions against a uniformly random runner in the kernels (their own random
-    stream), with the chaser either the authors' tree stepped by their loop (``make_ours`` False) or the wrapper's
-    cycle; returns the chosen actions and root values."""
-    physics = PursuitEvasionModel(runner_start, chaser_start, briefing=True, runner_id="j", chaser_id="i")
+def _episode(runner_start, chaser_start, seed, steps, make_ours, role="chaser", **options):
+    """Plays ``steps`` decisions of i, the chaser (``role="chaser"``) or the runner (``role="runner"``), against a
+    uniformly random j in the kernels (their own random stream), with i either the authors' tree stepped by their loop
+    (``make_ours`` False) or the wrapper's cycle; returns the chosen actions and root values."""
+    if role == "chaser":
+        physics = PursuitEvasionModel(runner_start, chaser_start, briefing=True, runner_id="j", chaser_id="i")
+        ego = PEModel.CHASER_IDX
+    else:
+        physics = PursuitEvasionModel(runner_start, chaser_start, briefing=True, runner_id="i", chaser_id="j")
+        ego = PEModel.RUNNER_IDX
     world = random.Random(f"episode/{seed}")
     state = world.choices(*zip(*physics.initial_distribution()))[0]
     random.seed(seed)
     model = intmcp_pe.PursuitModel(runner_start, chaser_start)
     if make_ours:
-        agent = intmcp_pe.INTMCPPursuitAgent(model, 2, 32, GAMMA, horizon=4, **options)
+        if role == "chaser":
+            agent = intmcp_pe.INTMCPPursuitAgent(model, 2, 32, GAMMA, horizon=4, **options)
+        else:
+            agent = intmcp_pe.INTMCPPursuitAgent(model, 2, 32, GAMMA, horizon=4, ego=ego, **options)
         assert agent.search() is None and agent.values == {}
     else:
         rollouts = None
         if options.get("rollouts") == "published":
             rollouts = {0: (intmcp_pe.PESPPolicy, dict(intmcp_pe.PUBLISHED_ROLLOUT)), 1: (intmcp_pe.RandomPolicy, {})}
         kwargs = {"use_reinvigorate_fn": False} if options.get("variant", "rejection") == "rejection" else {}
-        tree = NestedSearchTree.initialize(model=model, ego_agent=PEModel.CHASER_IDX, gamma=GAMMA, nesting_level=1,
+        tree = NestedSearchTree.initialize(model=model, ego_agent=ego, gamma=GAMMA, nesting_level=1,
                                            num_sims=32, rollout_policies=rollouts, epsilon=GAMMA ** 2.5, **kwargs)
         if options.get("variant", "rejection") == "rejection":
             for nested in intmcp_pe._trees(tree):
@@ -88,7 +96,7 @@ def _episode(runner_start, chaser_start, seed, steps, make_ours, **options):
             action = agent.search()
             values.append(agent.values)
         else:
-            mine = tree.step(intmcp_pe.chaser_observation(observation))
+            mine = tree.step(intmcp_pe.TRANSLATE[ego](observation))
             action = ACTIONS[mine.action_num]
             root = tree.traverse(tree.history)
             values.append({ACTIONS[node.h.action_num]: node.v for node in root.children if node.n > 0})
@@ -112,6 +120,66 @@ def test_the_cycle_is_the_authors_episode_loop(variant, rollouts):
         ours = _episode(5, 35, seed, 4, True, variant=variant, rollouts=rollouts)
         assert len(theirs[0]) >= 2
         assert ours == theirs
+
+
+@pytest.mark.parametrize("variant", ["rejection", "published"])
+@pytest.mark.parametrize("rollouts", ["random", "published"])
+def test_the_runners_cycle_is_the_authors_episode_loop(variant, rollouts):
+    """The same for the runner role: the authors' agent 0 planning (under the published rollouts, PESPPolicy in its
+    own search and the random policy in its nested chaser searches) against a uniformly random chaser."""
+    for seed in (0, 1):
+        theirs = _episode(5, 35, seed, 4, False, role="runner", variant=variant, rollouts=rollouts)
+        ours = _episode(5, 35, seed, 4, True, role="runner", variant=variant, rollouts=rollouts)
+        assert len(theirs[0]) >= 2
+        assert ours == theirs
+
+
+def test_runner_observations_translate_to_the_authors_objects():
+    """Each runner observation becomes the authors' PERunnerObs with the same walls, seen, heard and goal, and in a
+    runner-role problem (pe-runner-r<runner>-c<chaser>) the briefing's observation of i is the authors' initial
+    observation of their runner at the start state with the same goal, for every pair and goal."""
+    from intmcp.envs.pe import state as pe_state
+    from intmcp.envs.pe.obs import PERunnerObs
+
+    ours = PursuitEvasionModel(2, 26, briefing=False, runner_id="i", chaser_id="j")
+    observations = ours.get_all_observations("i")
+    assert {observation[3] for observation in observations} == set(ours.goals)
+    for observation in observations:
+        theirs = intmcp_pe.runner_observation(observation)
+        assert isinstance(theirs, PERunnerObs)
+        assert (theirs.walls, theirs.seen, theirs.heard, theirs.goal) == (tuple(observation[0]), *observation[1:])
+    for runner_start in RUNNER_STARTS:
+        for chaser_start in CHASER_STARTS:
+            physics = rd.make_physics(f"pe-runner-r{runner_start}-c{chaser_start}")
+            model = intmcp_pe.PursuitModel(runner_start, chaser_start)
+            goals = set()
+            for state, _ in physics.initial_distribution():
+                joint = {"i": ACTIONS[0], "j": ACTIONS[0]}
+                ((start, _),) = physics.transition_distribution(state, joint)
+                ((observation, _),) = physics.observation_distribution(start, joint, "i")
+                runner, chaser, runner_dir, chaser_dir, goal = start
+                source = pe_state.PEState(runner, chaser, ACTIONS.index(runner_dir), ACTIONS.index(chaser_dir), goal,
+                                          model.grid)
+                initial = model.sample_initial_obs(source).get_agent_obs(PEModel.RUNNER_IDX)
+                assert intmcp_pe.runner_observation(observation) == initial and initial.goal == goal
+                goals.add(goal)
+            assert goals == set(physics.goals)
+
+
+def test_pursuit_agent_plays_either_role():
+    """pursuit_agent plays the authors' chaser when i is the chaser and their runner when i is the runner, and
+    refuses a problem without the briefing step; the agent refuses an index that is neither agent."""
+    chaser = intmcp_pe.pursuit_agent(rd.make_physics("pe-r2-c26"), 2, 16, 3, GAMMA, 0)
+    runner = intmcp_pe.pursuit_agent(rd.make_physics("pe-runner-r2-c26"), 2, 16, 3, GAMMA, 0)
+    assert (chaser.ego, runner.ego) == (PEModel.CHASER_IDX, PEModel.RUNNER_IDX)
+    assert (chaser.tree.ego_agent, runner.tree.ego_agent) == (PEModel.CHASER_IDX, PEModel.RUNNER_IDX)
+    for physics in (PursuitEvasionModel(2, 26, briefing=False, runner_id="i", chaser_id="j"),
+                    PursuitEvasionModel(2, 26, briefing=False, runner_id="j", chaser_id="i"),
+                    PursuitEvasionModel(2, 26, briefing=True)):
+        with pytest.raises(ValueError):
+            intmcp_pe.pursuit_agent(physics, 2, 16, 3, GAMMA, 0)
+    with pytest.raises(ValueError):
+        intmcp_pe.INTMCPPursuitAgent(intmcp_pe.PursuitModel(2, 26), 2, 16, GAMMA, horizon=3, ego=2)
 
 
 def test_options_are_checked():
@@ -157,3 +225,22 @@ def test_decide_checks_the_options(problem):
         rd.decide(problem, "intmcp", 16, 0, variant="rejection", intmcp_rollouts="published")
     with pytest.raises(ValueError):
         rd.decide(problem, "intmcp", 16, 0, variant="rejection", intmcp_model="authors", intmcp_opponent="greedy")
+
+
+@pytest.fixture(scope="module")
+def runner_problem():
+    return rd.reference("pe-runner-r23-c35", 2, 2, 0, 2)
+
+
+def test_decide_runs_the_runner_on_the_authors_model(runner_problem, problem):
+    """The driver's option on a runner-role problem: the row is scored like any other, the same seed gives the same
+    decision and values, and the problem's digest differs from the chaser role's at the same pair and history
+    length."""
+    assert runner_problem["digest"] != problem["digest"]
+    rows = [rd.decide(runner_problem, "intmcp", 64, 3, variant="rejection", intmcp_model="authors",
+                      intmcp_rollouts="published") for _ in range(2)]
+    for row in rows:
+        assert row["intmcp_model"] == "authors" and row["intmcp_rollouts"] == "published"
+        assert row["intmcp_variant"] == "rejection" and row["loss"] >= -1e-9
+        assert set(row["policy"]) <= set(ACTIONS) and set(row["values"]) <= set(ACTIONS)
+    assert all(rows[0][k] == rows[1][k] for k in ("policy", "values", "loss", "forced_share"))
