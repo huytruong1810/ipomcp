@@ -117,8 +117,10 @@ The record is keyed by the output path, never by a counter, so two runs of
 one queue can be compared line by line.
 
 Jobs run at ``niceness`` 10 with one thread per numerical library, each in
-its own session; its console output goes to ``<log stem>.out/<output file
-name>.out``.
+its own session; its console output goes to ``<log stem>.out/<output
+path>.out``, the output's whole path with each "/" written as "__"
+(``console_name``), so that jobs whose outputs share a file name in different
+folders keep separate console files.
 """
 
 import argparse
@@ -136,6 +138,11 @@ from ipomdp.infra.resources import mem_available_mb, process_tree_rss_mb
 
 DEFAULT_PEAK_MB = 1500.0
 THREAD_ENVIRONMENT = {"OPENBLAS_NUM_THREADS": "1", "OMP_NUM_THREADS": "1", "MKL_NUM_THREADS": "1"}
+
+
+def console_name(out):
+    """The console file name of the job that writes ``out``: the whole path with each "/" as "__"."""
+    return str(out).replace("/", "__").lstrip("_") + ".out"
 
 
 @dataclass(frozen=True)
@@ -319,7 +326,7 @@ def run_queue(
                         break
                     pending.pop(index)
                     Path(job.out).parent.mkdir(parents=True, exist_ok=True)
-                    with (console / (Path(job.out).name + ".out")).open("w") as stream:
+                    with (console / console_name(job.out)).open("w") as stream:
                         process = subprocess.Popen(
                             job.command, shell=True, stdin=subprocess.DEVNULL, stdout=stream,
                             stderr=subprocess.STDOUT, start_new_session=True,

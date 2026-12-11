@@ -24,7 +24,7 @@ from pathlib import Path
 
 import pytest
 
-from ipomdp.infra.job_queue import Job, main, read_queue, run_queue
+from ipomdp.infra.job_queue import Job, console_name, main, read_queue, run_queue
 
 LIMITS = dict(rss_cap_mb=10_000, min_available_mb=0, poll_seconds=0.02, available_mb=lambda: 1e9,
               tree_rss_mb=lambda pid: 0.0)
@@ -517,3 +517,14 @@ def test_jobs_run_niced_in_their_own_session_with_one_numerical_thread(tmp_path)
     run([Job("a", str(out), f'{sys.executable} -c "{probe}"')], tmp_path)
     seen = json.loads(out.read_text())
     assert seen["nice"] >= 10 and seen["session"] and seen["threads"] == "1"
+
+
+def test_jobs_whose_outputs_share_a_file_name_keep_separate_console_files(tmp_path):
+    first, second = tmp_path / "a/row.json", tmp_path / "b/row.json"
+    jobs = [Job("a", str(first), f"echo first && {writer(first)}"),
+            Job("b", str(second), f"echo second && {writer(second)}")]
+    run(jobs, tmp_path)
+    console = tmp_path / "log.out"
+    assert sorted(path.read_text() for path in console.iterdir()) == ["first\n", "second\n"]
+    assert (console / console_name(first)).read_text() == "first\n"
+    assert console_name("results/x/a/row.json") == "results__x__a__row.json.out"
