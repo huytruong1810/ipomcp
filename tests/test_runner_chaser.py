@@ -155,3 +155,33 @@ def test_draw_runs_on_the_smallest_layout():
     assert (row["domain"], row["level"], row["horizon"], row["steps"]) == ("rc-cap3", 2, 5, 1)
     assert len(row["history"]) == 1 and row["support"] >= 1 and row["digest"]
     assert "q" not in row
+
+
+def test_a_step_from_an_ended_episode_continues_like_any_other():
+    """The kernels, like the authors' RCModel (test_kernels_match_rcmodel covers terminal states too), do not freeze
+    an ended state: a capture steps on like any other state. I-NTMCP's search starts simulations from particles
+    stored in its trees without a terminal check, so its trees can hold histories that continue past an ended
+    episode, which j's exact model gives probability 0."""
+    m = RunnerChaserModel("cap3", runner_id="i", chaser_id="j")
+    ended = (6, 6)  # runner and chaser on one cell: a capture
+    assert m.is_terminal(ended)
+    joint = {"i": "N", "j": "E"}
+    [(following, p)] = m.transition_distribution(ended, joint)
+    assert (following, p) == ((3, 7), 1.0) and not m.is_terminal(following)
+    [(observation, q)] = m.observation_distribution(following, joint, "j")
+    assert (observation, q) == (("#", "#", "0", "0"), 1.0)
+
+
+def test_the_exact_law_of_the_chaser_returns_none_past_an_ended_episode():
+    """The history of the RC prediction-log failures of Dec 10 (cap3 k3_s0): after W, S, S the chaser's exact level-1
+    model is certain of a state from which E gives this observation only through an ended episode."""
+    from ipomdp.belief.finite_filter import UnsupportedObservation
+    from ipomdp.experiments.reachable_decisions import _exact_opponent_policy, make_physics
+
+    physics = make_physics("rc-cap3")
+    steps = (("W", ("#", "0", "0", "#")), ("S", ("0", "0", "#", "#")), ("S", ("0", "#", "0", "#")))
+    past_the_end = steps + (("E", ("#", "#", "0", "0")),)
+    law = _exact_opponent_policy(physics, 2, 5, unsupported=True)
+    assert law(steps) is not None and law(past_the_end) is None
+    with pytest.raises(UnsupportedObservation):
+        _exact_opponent_policy(physics, 2, 5)(past_the_end)

@@ -248,7 +248,9 @@ class INTMCPAgent:
     other agent) logs, without changing any draw, how the
     nested tree's prediction compares with that law at every query inside
     i's search, aggregated by lookahead depth ("root": the other agent's
-    current history; "deeper": below it): see ``prediction_summary``.
+    current history; "deeper": below it): see ``prediction_summary``. Where
+    the law returns None (a history of probability 0 under it), the query is
+    counted as unsupported and not compared.
     ``record_stride`` k records every k-th query only (a deterministic
     systematic subsample, so large budgets stay affordable; no random draw).
     """
@@ -297,7 +299,7 @@ class INTMCPAgent:
         self.values, self.search_cpu_seconds, self.forced_shares = {}, 0.0, []
         self._started = False
         self._root_steps = 0
-        self._log = {}
+        self._log, self._unsupported = {}, {}
         if record_predictions is not None:
             if opponent != "search":
                 raise ValueError("Predictions are recorded for the published softmax (opponent='search') only")
@@ -310,12 +312,17 @@ class INTMCPAgent:
     def prediction_summary(self):
         """Per depth bucket: queries, mean total variation from the exact law, share of queried nodes
         whose most-visited action is not a highest-value one, share with no visits, and mean mass on
-        the exact law's support (its optimal actions)."""
-        return {
+        the exact law's support (its optimal actions). Where some queried histories have probability 0
+        under the exact law (it returned None), ``unsupported`` counts them; they are not compared, so
+        they are not among ``queries``. The key is absent where there was none."""
+        summary = {
             bucket: dict(queries=n, tv=tv / n, argmax_n_not_v=mismatch / n, unvisited=unvisited / n,
                          optimal_mass=mass / n)
             for bucket, (n, tv, mismatch, unvisited, mass) in sorted(self._log.items())
         }
+        for bucket, count in sorted(self._unsupported.items()):
+            summary.setdefault(bucket, dict(queries=0))["unsupported"] = count
+        return summary
 
     def search(self):
         started = time.process_time()
@@ -407,8 +414,14 @@ def _record_by(agent, nested, exact, stride=1):
         node = nested.traverse(history)
         steps = tuple((a.value, o.value) for a, o in history.history if isinstance(a, _Action))
         if steps not in cache:
-            cache[steps] = dict(exact(steps))
+            found = exact(steps)
+            cache[steps] = None if found is None else dict(found)
         target = cache[steps]
+        bucket = "root" if len(steps) <= agent._root_steps else "deeper"
+        if target is None:
+            # The exact law gives this history probability 0: counted, not compared.
+            agent._unsupported[bucket] = agent._unsupported.get(bucket, 0) + 1
+            return original(history, deterministic, temperature)
         predicted, unvisited = law(node, temperature)
         tv = 0.5 * math.fsum(abs(predicted.get(a, 0.0) - target.get(a, 0.0)) for a in set(predicted) | set(target))
         visited = [child for child in node.children if child.n > 0]
@@ -418,7 +431,6 @@ def _record_by(agent, nested, exact, stride=1):
             top_v = max(child.v for child in visited)
             mismatch = not ({c.h for c in visited if c.n == top_n} & {c.h for c in visited if c.v == top_v})
         mass = math.fsum(predicted.get(a, 0.0) for a in target if target[a] > 0)
-        bucket = "root" if len(steps) <= agent._root_steps else "deeper"
         n, tv_sum, mismatches, unvisited_n, mass_sum = agent._log.get(bucket, (0, 0.0, 0, 0, 0.0))
         agent._log[bucket] = (n + 1, tv_sum + tv, mismatches + mismatch, unvisited_n + unvisited, mass_sum + mass)
         return original(history, deterministic, temperature)

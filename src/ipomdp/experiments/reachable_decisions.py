@@ -338,8 +338,15 @@ def _planner(physics, kind, seed, budget, horizon, level, modeled, particles, pa
     return planner
 
 
-def _exact_opponent_policy(physics, level, horizon):
-    """j's exact policy (the reference's own model of j) as a function of j's own history."""
+def _exact_opponent_policy(physics, level, horizon, unsupported=False):
+    """j's exact policy (the reference's own model of j) as a function of j's own history.
+
+    A history to which j's exact model gives probability 0 (a step whose observation no state of j's belief can
+    produce, as when the history continues past an ended episode) raises ``UnsupportedObservation``; with
+    ``unsupported=True`` it returns None instead, so that the prediction log can count such histories.
+    """
+    from ipomdp.belief.finite_filter import UnsupportedObservation
+
     agent = build_exact_agent("i", "j", level, physics, nested_levels(level), horizon, GAMMA)
     bank = agent.solver_bank
     start = _model_at(agent.belief, level - 1)
@@ -351,7 +358,15 @@ def _exact_opponent_policy(physics, level, horizon):
             models[steps] = bank.filter.advance(model(steps[:-1]), action, observation, terminal=False)
         return models[steps]
 
-    return lambda steps: bank.policy(model(steps))
+    def law(steps):
+        try:
+            return bank.policy(model(steps))
+        except UnsupportedObservation:
+            if unsupported:
+                return None
+            raise
+
+    return law
 
 
 def _loss(policy, q):
@@ -427,7 +442,7 @@ def decide(problem, kind, budget, seed, modeled=0, particles=0, particle_filter=
             row["intmcp_uct_c"] = intmcp_uct_c
         record = None
         if intmcp_record and intmcp_opponent == "search":
-            record = _exact_opponent_policy(physics, level, horizon)
+            record = _exact_opponent_policy(physics, level, horizon, unsupported=True)
         stride = max(1, budget // 1000)  # about 20,000 recorded queries per decision at any budget
         if record is not None:
             row["intmcp_record_stride"] = stride

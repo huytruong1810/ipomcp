@@ -218,3 +218,27 @@ def test_a_recording_stride_changes_no_draw_and_records_fewer_queries():
     total = sum(s["queries"] for s in full.prediction_summary().values())
     sampled = sum(s["queries"] for s in strided.prediction_summary().values())
     assert sampled == -(-total // 7)
+
+
+def test_histories_the_exact_law_cannot_follow_are_counted_and_change_no_draw():
+    from ipomdp.domains.tiger import JointTigerModel
+    from ipomdp.experiments.reachable_decisions import _exact_opponent_policy
+
+    physics = JointTigerModel(together_safe=40.0)
+    exact = _exact_opponent_policy(physics, 2, 2)
+
+    def partial(steps):
+        """A stand-in for a law that gives every history of one step or more probability 0."""
+        return None if steps else exact(steps)
+
+    # I-NTMCP draws from the process-global random module, seeded by each constructor: search first.
+    plain = INTMCPAgent(physics, 2, 300, 2, 0.95, 5)
+    plain_action = plain.search()
+    logged = INTMCPAgent(physics, 2, 300, 2, 0.95, 5, record_predictions=partial)
+    assert logged.search() == plain_action and logged.values == plain.values
+    summary = logged.prediction_summary()
+    assert summary["deeper"]["unsupported"] > 0 and summary["deeper"]["queries"] == 0
+    assert "unsupported" not in summary["root"] and summary["root"]["queries"] > 0
+    full = INTMCPAgent(physics, 2, 300, 2, 0.95, 5, record_predictions=exact)
+    full.search()
+    assert all("unsupported" not in s for s in full.prediction_summary().values())
