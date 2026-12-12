@@ -62,12 +62,17 @@ AGENTS = ("i", "j")
 
 @dataclass(frozen=True)
 class INTMCPConfig:
-    """I-NTMCP (``baselines.intmcp``): root ``simulations`` M, lookahead ``depth``, and its variant."""
+    """I-NTMCP (``baselines.intmcp``): root ``simulations`` M, lookahead ``depth``, and its variant.
+
+    ``end_token`` (an option, off by default): our adapter's end observation, ``POSGAdapter(end_token=True)``. A
+    planner entry states it only when on, so the recorded form of every specification written without it is unchanged.
+    """
 
     simulations: int
     depth: int
     gamma: float = 0.95
     variant: str = "tuned"
+    end_token: bool = False
 
     def __post_init__(self):
         for name in ("simulations", "depth"):
@@ -77,6 +82,8 @@ class INTMCPConfig:
             raise ValueError("I-NTMCP needs a discount strictly between 0 and 1")
         if self.variant not in ("published", "tuned", "rejection"):
             raise ValueError("variant must be 'published', 'tuned' or 'rejection'")
+        if type(self.end_token) is not bool:
+            raise ValueError("end_token must be True or False")
 
 
 @dataclass(frozen=True)
@@ -272,6 +279,7 @@ def build_agents(spec: StudySpec, seed: int):
                     bank_seed,
                     variant=config.variant,
                     agents=(agent, other),
+                    end_token=config.end_token,
                 )
             )
             continue

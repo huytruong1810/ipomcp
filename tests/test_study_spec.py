@@ -255,3 +255,12 @@ def test_a_profile_study_rejects_an_outcome_rule_stated_beside_the_profile():
             agents={"i": AgentSpec(level=2, planner=PROFILED | {"outcome": "gap"}, modeled="30", particles=16),
                     "j": AgentSpec(level=0)},
         )
+
+
+def test_intmcp_end_token_is_a_boolean_option_off_by_default():
+    from ipomdp.experiments.study import INTMCPConfig
+
+    assert INTMCPConfig(simulations=10, depth=2).end_token is False
+    assert INTMCPConfig(simulations=10, depth=2, end_token=True).end_token is True
+    with pytest.raises(ValueError):
+        INTMCPConfig(simulations=10, depth=2, end_token="yes")

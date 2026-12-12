@@ -209,3 +209,30 @@ def test_anytime_comparison_runs_every_planner_against_one_real_opponent():
     }
     for label in ("ipomcp-pm-100", "rts-smoothed-k2"):
         build_agents(spec.cells[label], 0)
+
+
+def test_anytime_comparison_end_token_reaches_every_intmcp_arm_and_no_other():
+    common = dict(
+        depth=3,
+        opponent_simulations=400,
+        ipomcp_simulations=(100,),
+        rts_samples=(2,),
+        intmcp_simulations=(500,),
+        intmcp_variants=("rejection",),
+    )
+    plain = anytime_comparison("uav", **common)
+    token = anytime_comparison("uav", intmcp_end_token=True, **common)
+    assert set(token.cells) == set(plain.cells)
+    for label, cell in plain.cells.items():
+        if label.startswith("intmcp-"):
+            assert "end_token" not in cell.agents["i"].planner
+            assert token.cells[label].agents["i"].planner == {**cell.agents["i"].planner, "end_token": True}
+            assert token.cells[label].agents["j"] == cell.agents["j"]
+        else:
+            assert token.cells[label].to_dict() == cell.to_dict()
+    # The built agent hands the option to our adapter, and only when it is on.
+    off = build_agents(plain.cells["intmcp-rejection-500"], 0)[1]["i"].agent.model
+    on = build_agents(token.cells["intmcp-rejection-500"], 0)[1]["i"].agent.model
+    assert (off._end_token, on._end_token) == (False, True)
+    with pytest.raises(ValueError):
+        anytime_comparison("uav", intmcp_end_token=1, **common)

@@ -323,6 +323,7 @@ def anytime_comparison(
     timeout_seconds=14400.0,
     max_rss_mb=3072.0,
     profile=None,
+    intmcp_end_token=False,
 ):
     """i at level 2 with every planner and budget against one real level-1 I-POMCP j.
 
@@ -339,7 +340,11 @@ def anytime_comparison(
     - ``intmcp-<variant>-<M>``: I-NTMCP, which models j with its own nested trees.
 
     ``profile``: the planner profile of the real j and of every I-POMCP arm (``ipomcp``).
+    ``intmcp_end_token``: every I-NTMCP arm with our adapter's end observation (``INTMCPConfig.end_token``); its
+    planner entry states the option only when on, and no other arm changes.
     """
+    if type(intmcp_end_token) is not bool:
+        raise ValueError("intmcp_end_token must be True or False")
     opponent = hierarchy_agent(1, ipomcp(opponent_simulations, depth, profile), None, particles)
     modeled = str(opponent_simulations)
     arms = {}
@@ -365,10 +370,10 @@ def anytime_comparison(
             )
     for variant in intmcp_variants:
         for m in intmcp_simulations:
-            arms[f"intmcp-{variant}-{m}"] = AgentSpec(
-                level=2,
-                planner={"kind": "intmcp", "simulations": m, "depth": depth, "variant": variant},
-            )
+            planner = {"kind": "intmcp", "simulations": m, "depth": depth, "variant": variant}
+            if intmcp_end_token:
+                planner["end_token"] = True
+            arms[f"intmcp-{variant}-{m}"] = AgentSpec(level=2, planner=planner)
     cells = {
         label: StudySpec(
             name=f"{domain}-anytime-{label}-h{depth}",
