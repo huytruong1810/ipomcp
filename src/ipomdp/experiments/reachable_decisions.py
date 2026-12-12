@@ -389,7 +389,7 @@ def decide(problem, kind, budget, seed, modeled=0, particles=0, particle_filter=
            variant="published", modeled_exact=False, intmcp_opponent="search", ladder=None,
            cache_size=200_000, rts_published=False, certified=None, modeled_options=None,
            compression="stratified", intmcp_uct_c=None, intmcp_record=False, count_work=False,
-           intmcp_model="kernels", intmcp_rollouts="random"):
+           intmcp_model="kernels", intmcp_rollouts="random", intmcp_end_token=False, intmcp_end_diag=False):
     """One decision of an arm on a stored problem, scored against its exact Q.
 
     ``ladder`` (I-POMCP only): budgets below ``budget`` at which the same tree is also scored, each stage
@@ -413,6 +413,12 @@ def decide(problem, kind, budget, seed, modeled=0, particles=0, particle_filter=
     the problem's start cells, with the history translated (``baselines.intmcp_pe``), so that their published
     rollout policy can run: ``intmcp_rollouts="published"`` (``PESPPolicy`` for the runner's nested searches).
     ``variant`` is then "rejection" or "published"; both options are recorded in the row when not the default.
+
+    ``intmcp_end_token`` (I-NTMCP on our adapter; registered Dec 11 for UAV, Wumpus and tiger only, so refused on
+    Runner-Chaser and Pursuit-Evasion, which keep the authors' observations): ``POSGAdapter(end_token=True)``,
+    recorded in the row as ``intmcp_end_token``. ``intmcp_end_diag`` (read-only): the row's ``intmcp_end_diag`` holds,
+    per real update of the replay, the root's particle count, the share of them whose trajectory reached an end, and
+    the forced share.
 
     A digest-only problem (no exact Q, beyond the exact solver's reach) gives an unscored row: its CPU and
     values, with ``scored`` false and no loss.
@@ -455,6 +461,13 @@ def decide(problem, kind, budget, seed, modeled=0, particles=0, particle_filter=
         stride = max(1, budget // 1000)  # about 20,000 recorded queries per decision at any budget
         if record is not None:
             row["intmcp_record_stride"] = stride
+        if (intmcp_end_token or intmcp_end_diag) and intmcp_model != "kernels":
+            raise ValueError("The end token and its diagnostic are options of our adapter (intmcp_model='kernels')")
+        if intmcp_end_token:
+            if str(problem["domain"]).startswith(("rc-", "pe-")):
+                raise ValueError("The end token is registered for UAV, Wumpus and tiger only: Runner-Chaser and "
+                                 "Pursuit-Evasion keep the authors' observations")
+            row["intmcp_end_token"] = True
         if intmcp_model == "authors":
             from ipomdp.baselines.intmcp_pe import pursuit_agent
 
@@ -471,7 +484,7 @@ def decide(problem, kind, budget, seed, modeled=0, particles=0, particle_filter=
         else:
             agent = INTMCPAgent(physics, level, budget, horizon, GAMMA, seed, variant=variant,
                                 opponent=opponent, uct_c=intmcp_uct_c, record_predictions=record,
-                                record_stride=stride)
+                                record_stride=stride, end_token=intmcp_end_token, end_diag=intmcp_end_diag)
         agent.search()
         for action, observation in steps_taken:
             agent.update_root(action, observation)
@@ -480,6 +493,10 @@ def decide(problem, kind, budget, seed, modeled=0, particles=0, particle_filter=
         policy = greedy_policy(agent.values)
         if record is not None:
             row["intmcp_predictions"] = agent.prediction_summary()
+        if intmcp_end_diag:
+            row["intmcp_end_diag"] = dict(root_particles=agent.root_particle_counts,
+                                          flagged_shares=agent.root_flagged_shares,
+                                          forced_shares=agent.forced_shares)
         if "q_shared" in problem:
             row["loss_shared"] = _loss(policy, problem["q_shared"])
         return row | dict(
@@ -727,6 +744,10 @@ def main():
                      help="I-NTMCP on Pursuit-Evasion: run on the authors' PEModel (baselines.intmcp_pe)")
     dec.add_argument("--intmcp-rollouts", choices=("random", "published"), default="random",
                      help="I-NTMCP on the authors' model: the published shortest-path rollouts for the runner")
+    dec.add_argument("--intmcp-end-token", action="store_true",
+                     help="I-NTMCP on our adapter: an ended step's observations become one token (UAV, Wumpus, tiger)")
+    dec.add_argument("--intmcp-end-diag", action="store_true",
+                     help="I-NTMCP on our adapter: record, per real update, the root's share of particles past an end")
     dec.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
     if args.out.exists():
@@ -755,7 +776,8 @@ def main():
                      args.intmcp_opponent, args.ladder, args.reference_cache, args.rts_published,
                      certified_options(args), modeled_options(args), args.compression,
                      args.intmcp_uct_c, args.intmcp_record, args.count_work, args.intmcp_model,
-                     args.intmcp_rollouts)
+                     args.intmcp_rollouts, intmcp_end_token=args.intmcp_end_token,
+                     intmcp_end_diag=args.intmcp_end_diag)
         row["total_cpu_seconds"] = time.process_time() - started
     _write(args.out, row)
 

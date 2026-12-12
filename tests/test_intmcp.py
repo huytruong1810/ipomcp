@@ -242,3 +242,107 @@ def test_histories_the_exact_law_cannot_follow_are_counted_and_change_no_draw():
     full = INTMCPAgent(physics, 2, 300, 2, 0.95, 5, record_predictions=exact)
     full.search()
     assert all("unsupported" not in s for s in full.prediction_summary().values())
+
+
+def _joint(model, action_i, action_j):
+    return next(a for a in model.action_space
+                if a.get_agent_action(0).value == action_i and a.get_agent_action(1).value == action_j)
+
+
+def test_the_end_token_replaces_the_observations_of_an_ending_step_only():
+    from ipomdp.baselines.intmcp import ENDED, _State
+    from ipomdp.domains.uav import UAVModel
+
+    physics = UAVModel()
+    plain = POSGAdapter(physics, ("i", "j"), seed=3)
+    token = POSGAdapter(physics, ("i", "j"), seed=3, end_token=True)
+    start = ((0, 0), (0, 1))  # the UAV moving E meets the target, which listens
+    for action_i, ends in (("E", True), ("S", False), ("E", True)):
+        s1, o1, r1, d1 = plain.step(_State(start), _joint(plain, action_i, "listen"))
+        s2, o2, r2, d2 = token.step(_State(start), _joint(token, action_i, "listen"))
+        assert s1 == s2 and r1 == r2 and d1 == d2 == ends
+        assert plain.rng.getstate() == token.rng.getstate()  # the same draws
+        observed = [o2.get_agent_obs(n).value for n in range(2)]
+        if ends:
+            assert observed == [ENDED, ENDED]
+        else:
+            assert observed == [o1.get_agent_obs(n).value for n in range(2)]
+    assert all(token.get_agent_obs_space(n)[-1].value is ENDED for n in range(2))
+    assert not any(o.value is ENDED for n in range(2) for o in plain.get_agent_obs_space(n))
+    assert [len(token.get_agent_obs_space(n)) for n in range(2)] == [len(plain.get_agent_obs_space(n)) + 1
+                                                                       for n in range(2)]
+
+
+def test_the_end_diagnostic_flags_a_trajectory_from_its_end_on():
+    from ipomdp.baselines.intmcp import _State
+    from ipomdp.domains.uav import UAVModel
+
+    physics = UAVModel()
+    model = POSGAdapter(physics, ("i", "j"), seed=3, end_diag=True)
+    met, _, _, done = model.step(_State(((0, 0), (0, 1))), _joint(model, "E", "listen"))
+    assert done and met.ended
+    apart, _, _, done = model.step(met, _joint(model, "S", "listen"))  # UAV moves on, not absorbing
+    assert not done and apart.ended  # inherited
+    fresh, _, _, _ = model.step(_State(((2, 2), (0, 0))), _joint(model, "N", "listen"))
+    assert not fresh.ended
+    assert met == _State(met.value) and hash(met) == hash(_State(met.value))  # kept out of equality and hashing
+
+
+def test_the_end_token_changes_nothing_where_episodes_do_not_end():
+    from ipomdp.domains.tiger import JointTigerModel
+
+    physics = JointTigerModel(together_safe=40.0)
+    observation = physics.get_all_observations("i")[0]
+
+    def run(**options):
+        agent = INTMCPAgent(physics, 2, 300, 2, 0.95, 5, variant="rejection", **options)  # seeds the global draws
+        agent.search()
+        agent.update_root(LISTEN, observation)
+        agent.search()
+        return agent
+
+    plain, token = run(), run(end_token=True)
+    assert plain.values == token.values and plain.forced_shares == token.forced_shares
+
+
+def test_with_the_end_token_no_root_particle_has_reached_an_end():
+    from ipomdp.domains.uav import UAVModel
+
+    physics = UAVModel()
+    history = [("N", 0), ("W", 0), ("listen", 1)]
+    runs = {}
+    for token, diag in ((False, False), (False, True), (True, True)):
+        agent = INTMCPAgent(physics, 2, 400, 3, 0.95, 7, variant="rejection", end_token=token, end_diag=diag)
+        agent.search()
+        for action, observation in history:
+            agent.update_root(action, observation)
+            agent.search()
+        runs[token, diag] = agent
+    plain, diagnosed, token = runs[False, False], runs[False, True], runs[True, True]
+    assert diagnosed.values == plain.values and diagnosed.forced_shares == plain.forced_shares  # changes no draw
+    assert plain.root_particle_counts == [] and len(diagnosed.root_particle_counts) == len(history)
+    assert all(0 <= share <= 1 for share in diagnosed.root_flagged_shares)
+    # With the token, a flagged root particle can only come from the authors' forced fill.
+    assert all(flagged <= forced for flagged, forced in zip(token.root_flagged_shares, token.forced_shares))
+
+
+@pytest.mark.parametrize("domain", ["rc-cap3", "pe-r2-c26"])
+def test_the_driver_refuses_the_end_token_where_the_authors_observations_are_kept(domain):
+    from ipomdp.experiments.reachable_decisions import decide
+
+    problem = dict(domain=domain, level=2, horizon=2, history=[], seed=0, steps=0, digest="none")
+    with pytest.raises(ValueError, match="registered for UAV, Wumpus and tiger only"):
+        decide(problem, "intmcp", 10, 0, variant="rejection", intmcp_end_token=True)
+
+
+def test_the_driver_records_the_end_token_and_the_diagnostic_only_when_asked():
+    from ipomdp.experiments.reachable_decisions import decide
+
+    problem = dict(domain="uav", level=2, horizon=2, history=[["listen", 1]], seed=0, steps=1, digest="none")
+    plain = decide(problem, "intmcp", 60, 0, variant="rejection")
+    assert "intmcp_end_token" not in plain and "intmcp_end_diag" not in plain
+    diagnosed = decide(problem, "intmcp", 60, 0, variant="rejection", intmcp_end_diag=True)
+    assert diagnosed["policy"] == plain["policy"] and diagnosed["values"] == plain["values"]
+    assert set(diagnosed["intmcp_end_diag"]) == {"root_particles", "flagged_shares", "forced_shares"}
+    token = decide(problem, "intmcp", 60, 0, variant="rejection", intmcp_end_token=True, intmcp_end_diag=True)
+    assert token["intmcp_end_token"] is True

@@ -90,7 +90,11 @@ class _Wrapped:
 
 
 class _State(_Wrapped, M.State):
-    __slots__ = ()
+    """``ended`` is set by the end diagnostic only (``POSGAdapter(end_diag=True)``): whether this particle's own
+    trajectory has reached a terminal state, the current one included. It is kept out of equality and hashing,
+    so no comparison and no draw depends on it."""
+
+    __slots__ = ("ended",)
 
 
 class _Action(_Wrapped, M.Action):
@@ -101,12 +105,38 @@ class _Observation(_Wrapped, M.Observation):
     __slots__ = ()
 
 
-class POSGAdapter(M.POSGModel):
-    """A two-agent kernel domain as an I-NTMCP POSG; agent index k is ``agents[k]``."""
+class _EpisodeEnded:
+    """The end token: with ``POSGAdapter(end_token=True)``, the one observation of every agent at a step that ends
+    the episode. A single object, equal only to itself, so no domain observation equals it."""
 
-    def __init__(self, physics, agents, seed, reinvigorate=False):
+    __slots__ = ()
+
+    def __repr__(self):
+        return "ENDED"
+
+    __str__ = __repr__
+
+
+ENDED = _EpisodeEnded()
+
+
+class POSGAdapter(M.POSGModel):
+    """A two-agent kernel domain as an I-NTMCP POSG; agent index k is ``agents[k]``.
+
+    ``end_token`` (an option, off by default; registered Dec 11 for a pilot on UAV): at a step whose next state ends
+    the episode, each agent's observation is first sampled as without the option (the same draws), then replaced
+    by the token ``ENDED``. A particle whose step ended the episode is then rejected by any real observation, so the
+    planner, like every other planner here and the exact reference, conditions on "the episode continues". Without
+    it the observation never shows an end on UAV, and particles past an end stay in the belief. The token joins each
+    agent's observation space only when the option is on.
+
+    ``end_diag`` (read-only): each state carries ``ended`` (see ``_State``), so that the share of the root's
+    particles whose trajectory reached an end can be counted (``INTMCPAgent.root_flagged_shares``)."""
+
+    def __init__(self, physics, agents, seed, reinvigorate=False, end_token=False, end_diag=False):
         super().__init__(num_agents=2)
         self._reinvigorates = reinvigorate
+        self._end_token, self._end_diag = bool(end_token), bool(end_diag)
         if type(seed) is not int:
             raise TypeError("The adapter needs an explicit integer seed")
         self.physics, self.agents = physics, tuple(agents)
@@ -115,7 +145,8 @@ class POSGAdapter(M.POSGModel):
             [_Action(a) for a in physics.get_all_actions(k)] for k in agents
         ]
         self.agent_obs_spaces = [
-            [_Observation(o) for o in physics.get_all_observations(k)] for k in agents
+            [_Observation(o) for o in physics.get_all_observations(k)] + ([_Observation(ENDED)] if end_token else [])
+            for k in agents
         ]
         # A sampler, as in the authors' own environments (``M.Belief.sample``
         # indexes its dict by position and fails).
@@ -126,6 +157,7 @@ class POSGAdapter(M.POSGModel):
         # reinvigoration function right after stepping a parent particle, with
         # only the resulting state, so the exact conditional needs this.
         self._last_source = None
+        self._last_state = None
 
     @property
     def state_space(self):
@@ -170,6 +202,23 @@ class POSGAdapter(M.POSGModel):
     def reinvigorate_fn(self):
         return self._reinvigorate if self._reinvigorates else None
 
+    def _observation_weight(self, value, following, joint, observer):
+        """O(value | s', a), with the end token when the option is on: an ended s' gives ENDED only."""
+        if self._end_token:
+            ended = self.physics.is_terminal(following)
+            if value is ENDED:
+                return 1.0 if ended else 0.0
+            if ended:
+                return 0.0
+        return self.physics.observation_probability(value, following, joint, observer)
+
+    def _state(self, following, parent):
+        """The wrapped next state; with the end diagnostic, it inherits the parent's flag or sets its own."""
+        wrapped = _State(following)
+        if self._end_diag:
+            wrapped.ended = getattr(parent, "ended", False) or self.physics.is_terminal(following)
+        return wrapped
+
     def _reinvigorate(self, agent_id, state, action, obs):
         """A successor of the parent particle consistent with ``obs``: s' ~ T(s' | s, a) O(obs | s', a)."""
         joint = {k: action.get_agent_action(n).value for n, k in enumerate(self.agents)}
@@ -177,7 +226,7 @@ class POSGAdapter(M.POSGModel):
         weighted = [
             (
                 following,
-                p * self.physics.observation_probability(obs.value, following, joint, observer),
+                p * self._observation_weight(obs.value, following, joint, observer),
             )
             for following, p in self.physics.transition_distribution(self._last_source, joint)
         ]
@@ -186,16 +235,21 @@ class POSGAdapter(M.POSGModel):
             raise IndexError("No successor of this particle explains the observation")
         states, weights = zip(*weighted)
         following = self.rng.choices(states, weights=weights, k=1)[0]
+        ended = self._end_token and self.physics.is_terminal(following)
         observations = tuple(
             obs
             if n == agent_id
-            else _Observation(self.physics.sample_observation(following, joint, k, self.rng))
+            else self._ended_or(_Observation(self.physics.sample_observation(following, joint, k, self.rng)), ended)
             for n, k in enumerate(self.agents)
         )
-        return _State(following), M.JointObservation(observations)
+        return self._state(following, self._last_state), M.JointObservation(observations)
+
+    @staticmethod
+    def _ended_or(observation, ended):
+        return _Observation(ENDED) if ended else observation
 
     def step(self, state, action):
-        self._last_source = state.value
+        self._last_source, self._last_state = state.value, state
         joint = {k: action.get_agent_action(n).value for n, k in enumerate(self.agents)}
         following = self.physics.sample_transition(state.value, joint, self.rng)
         observations = tuple(
@@ -203,11 +257,15 @@ class POSGAdapter(M.POSGModel):
             for k in self.agents
         )
         rewards = [self.physics.get_reward(state.value, joint, following, k) for k in self.agents]
+        done = self.physics.is_terminal(following)
+        if self._end_token and done:
+            # Sampled first (the same draws as without the option), then replaced.
+            observations = tuple(_Observation(ENDED) for _ in self.agents)
         return (
-            _State(following),
+            self._state(following, state),
             M.JointObservation(observations),
             rewards,
-            self.physics.is_terminal(following),
+            done,
         )
 
     def is_terminal(self, state):
@@ -269,6 +327,8 @@ class INTMCPAgent:
         opponent="search",
         record_predictions=None,
         record_stride=1,
+        end_token=False,
+        end_diag=False,
     ):
         if variant not in VARIANTS:
             raise ValueError(f"variant must be one of {VARIANTS}")
@@ -277,7 +337,11 @@ class INTMCPAgent:
         if horizon < 1:
             raise ValueError("horizon must be at least 1")
         random.seed(seed)
-        self.model = POSGAdapter(physics, agents, seed, reinvigorate=variant == "tuned")
+        self.model = POSGAdapter(physics, agents, seed, reinvigorate=variant == "tuned", end_token=end_token,
+                                 end_diag=end_diag)
+        self.end_diag = bool(end_diag)
+        # With end_diag, per real update: the root's particle count and the share whose trajectory reached an end.
+        self.root_particle_counts, self.root_flagged_shares = [], []
         self.tree = NestedSearchTree.initialize(
             model=self.model,
             ego_agent=0,
@@ -345,6 +409,10 @@ class INTMCPAgent:
         own = self.tree.history
         forced = sum(p.history.get_agent_history(0) != own for p in particles)
         self.forced_shares.append(forced / len(particles) if particles else 1.0)
+        if self.end_diag:
+            flagged = sum(getattr(p.state, "ended", False) for p in particles)
+            self.root_particle_counts.append(len(particles))
+            self.root_flagged_shares.append(flagged / len(particles) if particles else 0.0)
 
 
 class INTMCPPlanner(Planner):
