@@ -37,7 +37,8 @@ A pending job starts only when all of these hold:
 2. the stop file does not exist (creating it stops new starts; running jobs
    finish, and the next invocation resumes);
 3. the machine has at least ``min_available_mb`` of available memory
-   (``MemAvailable``), so other projects' jobs are not pushed into swap.
+   (``MemAvailable``, or the figure of "Host memory" below), so other
+   projects' jobs are not pushed into swap.
    With ``count_growth``, that much must still be available once the new
    job and every running job have reached their expected peaks: the test
    is on ``MemAvailable`` minus the growth the running jobs still owe
@@ -106,6 +107,22 @@ kernel's memory killer) leaves them stopped: resume those by hand
 stopped jobs of a queue that is alive, which would then run outside its
 guard.
 
+Host memory
+-----------
+Under WSL the Linux machine is a virtual machine inside Windows, and the
+memory it takes comes out of the Windows host's. A host that runs short
+fails on the Windows side, whatever ``MemAvailable`` says inside (on the
+machine these queues share, another project's GPU process needs host memory,
+and a short host has ended in a blue screen). With ``--host-memory-file``, a
+file to which a sampler appends lines "EPOCH_SECONDS AVAILABLE_MB" of the
+host's available memory, the figure that rule 3 and the guard read is the
+lesser of ``MemAvailable`` and the host's last reading less
+``--host-margin-mb``. While the file holds no reading taken within
+``--host-max-age-seconds`` of now, the figure is unknown: no job starts and
+the guard takes no step (it neither suspends nor resumes, except the
+resumption that keeps the queue from standing still). Only the last complete
+line is read, so a line being written is never taken for a reading.
+
 Record
 ------
 One JSON line per finished job is appended to the log: tag, output, exit
@@ -125,6 +142,7 @@ folders keep separate console files.
 
 import argparse
 import json
+import math
 import os
 import signal
 import subprocess
@@ -143,6 +161,55 @@ THREAD_ENVIRONMENT = {"OPENBLAS_NUM_THREADS": "1", "OMP_NUM_THREADS": "1", "MKL_
 def console_name(out):
     """The console file name of the job that writes ``out``: the whole path with each "/" as "__"."""
     return str(out).replace("/", "__").lstrip("_") + ".out"
+
+
+def host_available_mb(path, max_age_seconds, now=time.time):
+    """The host's available memory in MB: the last complete line "EPOCH_SECONDS AVAILABLE_MB" of ``path``.
+
+    None when the file is missing or unreadable, when that line is not two finite numbers, or when the reading was
+    taken more than ``max_age_seconds`` away from ``now()`` in either direction (a wall clock set back leaves a
+    reading fresh). A last line without its newline is still being written and is not read.
+    """
+    try:
+        with open(path, "rb") as stream:
+            stream.seek(0, os.SEEK_END)
+            offset = max(0, stream.tell() - 512)
+            stream.seek(offset)
+            tail = stream.read().decode("ascii", "replace")
+    except OSError:
+        return None
+    lines = tail[: tail.rfind("\n") + 1].splitlines()
+    if offset:
+        lines = lines[1:]  # the read may have begun inside a line
+    lines = [line for line in lines if line.strip()]
+    if not lines:
+        return None
+    fields = lines[-1].split()
+    if len(fields) != 2:
+        return None
+    try:
+        taken, mb = float(fields[0]), float(fields[1])
+    except ValueError:
+        return None
+    if not (math.isfinite(taken) and math.isfinite(mb)) or abs(now() - taken) > max_age_seconds:
+        return None
+    return mb
+
+
+def machine_available_mb(host_memory_file, host_margin_mb, host_max_age_seconds):
+    """The memory figure of rule 3 and the guard with a host sampler (module docstring, "Host memory").
+
+    A function returning the lesser of ``MemAvailable`` and the host's last reading less ``host_margin_mb``, or
+    None while the file holds no reading taken within ``host_max_age_seconds``.
+    """
+    if not host_margin_mb >= 0 or not host_max_age_seconds > 0:
+        raise ValueError("The host margin must be at least 0 and the age limit of a reading positive")
+
+    def available():
+        host = host_available_mb(host_memory_file, host_max_age_seconds)
+        return None if host is None else min(mem_available_mb(), host - host_margin_mb)
+
+    return available
 
 
 @dataclass(frozen=True)
@@ -214,7 +281,8 @@ def run_queue(
     Returns {"done": already finished before the call, "ran": started here and ok,
     "failed": [(out, exit status)], "blocked": [out of jobs whose needs never appeared],
     "stopped": pending jobs left because of the stop file}. ``available_mb`` and
-    ``tree_rss_mb`` are the two measurements, replaceable in tests.
+    ``tree_rss_mb`` are the two measurements, replaceable in tests; ``available_mb`` returns None when the
+    machine's memory is not known (no fresh host reading), and then nothing starts and the guard takes no step.
     """
     if type(workers) is not int or workers < 1:
         raise ValueError("workers must be a positive integer")
@@ -248,8 +316,11 @@ def run_queue(
         return all(Path(need).exists() for need in job.needs)
 
     def fits(job):
+        free = available_mb()
+        if free is None:
+            return False  # the machine's memory is not known: nothing starts (module docstring, "Host memory")
         still_to_come = owed() + expected(job) if count_growth else 0.0
-        if available_mb() - still_to_come < min_available_mb:
+        if free - still_to_come < min_available_mb:
             return False
         if expected(job) > rss_cap_mb:
             return not running
@@ -275,6 +346,8 @@ def run_queue(
             resume(waiting[0], now)
             return
         free = available_mb()
+        if free is None:
+            return  # not known: no step either way
         if free < suspend_below_mb and len(active) > 1:
             signal_job(active[-1], signal.SIGSTOP)
             suspended[active[-1]] = now
@@ -365,6 +438,15 @@ def main(argv=None):
                         help="memory guard: resume the oldest suspended job while more than this is available")
     parser.add_argument("--settle-seconds", type=float, default=10.0,
                         help="memory guard: seconds between two suspensions or resumptions")
+    parser.add_argument("--host-memory-file", type=Path, default=None,
+                        help='a file to which a sampler appends lines "EPOCH_SECONDS AVAILABLE_MB" of the host\'s '
+                             "available memory: rule 3 and the guard then read the lesser of MemAvailable and the "
+                             "host's last reading less --host-margin-mb, and while no reading is fresh nothing "
+                             "starts and the guard takes no step (module docstring, \"Host memory\")")
+    parser.add_argument("--host-margin-mb", type=float, default=0.0,
+                        help="subtracted from the host's reading before it is compared with MemAvailable")
+    parser.add_argument("--host-max-age-seconds", type=float, default=90.0,
+                        help="a host reading taken longer ago than this does not count")
     parser.add_argument("--default-peak-mb", type=float, default=DEFAULT_PEAK_MB)
     parser.add_argument("--tags", default="", help="comma-separated tags (or tag prefixes before ':') to run")
     parser.add_argument("--first", type=int, default=0, help="only the first N jobs of each tag (a pilot)")
@@ -385,11 +467,13 @@ def main(argv=None):
     for signum in (signal.SIGTERM, signal.SIGHUP):
         if signal.getsignal(signum) is not signal.SIG_IGN:
             signal.signal(signum, lambda received, _frame: sys.exit(128 + received))
+    available = (mem_available_mb if args.host_memory_file is None else
+                 machine_available_mb(args.host_memory_file, args.host_margin_mb, args.host_max_age_seconds))
     summary = run_queue(
         jobs, workers=args.workers, log_path=args.log, stop_file=args.stop_file, rss_cap_mb=args.rss_cap_mb,
         min_available_mb=args.min_available_mb, count_growth=args.count_growth,
         suspend_below_mb=args.suspend_below_mb, resume_above_mb=args.resume_above_mb,
-        settle_seconds=args.settle_seconds, default_peak_mb=args.default_peak_mb,
+        settle_seconds=args.settle_seconds, default_peak_mb=args.default_peak_mb, available_mb=available,
     )
     print(json.dumps(summary))
     return 0 if not summary["failed"] and not summary["blocked"] else 1

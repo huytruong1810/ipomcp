@@ -24,7 +24,15 @@ from pathlib import Path
 
 import pytest
 
-from ipomdp.infra.job_queue import Job, console_name, main, read_queue, run_queue
+from ipomdp.infra.job_queue import (
+    Job,
+    console_name,
+    host_available_mb,
+    machine_available_mb,
+    main,
+    read_queue,
+    run_queue,
+)
 
 LIMITS = dict(rss_cap_mb=10_000, min_available_mb=0, poll_seconds=0.02, available_mb=lambda: 1e9,
               tree_rss_mb=lambda pid: 0.0)
@@ -197,6 +205,61 @@ def test_nothing_starts_while_the_machine_is_short_of_memory(tmp_path):
     assert summary["ran"] == 1 and time.monotonic() - started >= 8 * 0.02
 
 
+def test_nothing_starts_while_the_memory_figure_is_unknown(tmp_path):
+    readings = iter([None] * 8)  # eight polls without a fresh host reading, then plenty
+
+    def available():
+        return next(readings, 50_000.0)
+
+    out = tmp_path / "row.json"
+    started = time.monotonic()
+    summary = run_queue([Job("a", str(out), writer(out))], workers=1, log_path=tmp_path / "log.jsonl",
+                        stop_file=tmp_path / "STOP", **{**LIMITS, "available_mb": available})
+    assert summary["ran"] == 1 and time.monotonic() - started >= 8 * 0.02
+
+
+def test_the_host_reading_is_the_last_complete_line_and_counts_only_while_fresh(tmp_path):
+    path = tmp_path / "host.txt"
+
+    def reading(now, max_age=90.0):
+        return host_available_mb(path, max_age, now=lambda: now)
+
+    assert reading(1000.0) is None  # no file yet
+    path.write_text("900 5000\n990 6200\n")
+    assert reading(1000.0) == 6200.0
+    assert reading(1080.0) == 6200.0 and reading(1081.0) is None  # 90 s old counts, 91 s old does not
+    assert reading(960.0) == 6200.0  # a wall clock set back 30 s leaves the reading fresh
+    path.write_text("990 6200\n1000 41")  # the last line is still being written
+    assert reading(1000.0) == 6200.0
+    for text in ("", "\n", "1000\n", "1000 6200 7\n", "1000 x\n", "nan 6200\n", "1000 inf\n"):
+        path.write_text(text)
+        assert reading(1000.0) is None, text
+    # A long file is read from its end; a line cut by the start of that read is never taken.
+    path.write_text("".join(f"{t} 7000\n" for t in range(100, 1000)) + "1000 6100\n")
+    assert reading(1000.0) == 6100.0
+    path.write_text("1" * 600 + " 7000\n")  # one line longer than the read: its cut end is not a reading
+    assert reading(1000.0) is None
+
+
+def test_with_a_host_file_the_figure_is_the_lesser_of_memavailable_and_the_host_reading_less_its_margin(
+        tmp_path, monkeypatch):
+    import ipomdp.infra.job_queue as job_queue
+
+    monkeypatch.setattr(job_queue, "mem_available_mb", lambda: 10_000.0)
+    path = tmp_path / "host.txt"
+    available = machine_available_mb(path, 2000.0, 90.0)
+    assert available() is None  # no reading yet: unknown
+    path.write_text(f"{time.time():.0f} 9000\n")
+    assert available() == 7000.0  # the host's 9,000 less the margin is the lesser
+    path.write_text(f"{time.time():.0f} 13000\n")
+    assert available() == 10_000.0  # MemAvailable is the lesser
+    path.write_text(f"{time.time() - 200:.0f} 13000\n")
+    assert available() is None  # stale
+    for margin, age in ((-1.0, 90.0), (0.0, 0.0)):
+        with pytest.raises(ValueError):
+            machine_available_mb(path, margin, age)
+
+
 def test_with_count_growth_the_available_memory_must_cover_the_growth_still_owed(tmp_path, seen):
     def jobs(prefix):
         return [Job("a", str(tmp_path / f"{prefix}{k}.json"), writer(tmp_path / f"{prefix}{k}.json", 0.6), 2500.0)
@@ -266,6 +329,30 @@ def test_the_command_line_passes_count_growth_to_the_queue(tmp_path, monkeypatch
     assert seen[0]["suspend_below_mb"] is None and seen[0]["resume_above_mb"] is None
     assert main(common + ["--suspend-below-mb", "3000", "--resume-above-mb", "5000", "--settle-seconds", "2"]) == 0
     assert (seen[2]["suspend_below_mb"], seen[2]["resume_above_mb"], seen[2]["settle_seconds"]) == (3000.0, 5000.0, 2.0)
+
+
+def test_the_command_line_reads_the_host_file_when_one_is_given(tmp_path, monkeypatch):
+    import ipomdp.infra.job_queue as job_queue
+
+    seen = []
+
+    def recording(jobs, **options):
+        seen.append(options)
+        return {"done": 0, "ran": 0, "failed": [], "blocked": [], "stopped": 0}
+
+    monkeypatch.setattr(job_queue, "run_queue", recording)
+    monkeypatch.setattr(job_queue, "mem_available_mb", lambda: 10_000.0)
+    queue, host = tmp_path / "queue.tsv", tmp_path / "host.txt"
+    queue.write_text(f"a\t{tmp_path / 'row.json'}\ttrue\n")
+    host.write_text(f"{time.time() - 100:.0f} 9000\n")
+    common = [str(queue), "--workers", "1", "--log", str(tmp_path / "log.jsonl"), "--stop-file", str(tmp_path / "STOP"),
+              "--rss-cap-mb", "1000", "--min-available-mb", "0"]
+    assert main(common) == 0 and seen[0]["available_mb"]() == 10_000.0  # without the file: MemAvailable alone
+    with_file = common + ["--host-memory-file", str(host)]
+    assert main(with_file) == 0 and seen[1]["available_mb"]() is None  # 100 s old: past the default of 90 s
+    assert main(with_file + ["--host-max-age-seconds", "120"]) == 0 and seen[2]["available_mb"]() == 9000.0
+    assert main(with_file + ["--host-max-age-seconds", "120", "--host-margin-mb", "2000"]) == 0
+    assert seen[3]["available_mb"]() == 7000.0
 
 
 GUARD = dict(suspend_below_mb=2000, resume_above_mb=4000, settle_seconds=0.0)
@@ -364,6 +451,25 @@ def test_between_the_marks_nothing_is_suspended_or_resumed(tmp_path, seen):
               **{**LIMITS, "available_mb": available}, **GUARD)
     assert [name for _, name in seen.sent()] == ["SIGSTOP", "SIGCONT"]
     assert seen.signals[1][0] - began >= 1.0  # resumed only above the high mark, not in the band
+
+
+def test_the_guard_takes_no_step_while_the_memory_figure_is_unknown(tmp_path, seen):
+    # Both jobs start on plenty; from 0.1 s on, the figure is unknown in one run and short in the other. The guard
+    # stops the younger job on the short figure only (and resumes it when the older has ended, so that the queue
+    # does not stand still); on the unknown figure it sends nothing.
+    def scenario(prefix, later):
+        seen.clear()
+        began = time.monotonic()
+        jobs = [Job("a", str(tmp_path / f"{prefix}{k}.json"), writer(tmp_path / f"{prefix}{k}.json", 0.8 if k == 0 else 0.5))
+                for k in range(2)]
+        summary = run_queue(
+            jobs, workers=2, log_path=tmp_path / f"{prefix}.jsonl", stop_file=tmp_path / "STOP", **GUARD,
+            **{**LIMITS, "available_mb": lambda: 50_000.0 if time.monotonic() - began < 0.1 else later})
+        assert summary["ran"] == 2 and not summary["failed"]
+        return [name for _, name in seen.sent()]
+
+    assert scenario("u", None) == []
+    assert scenario("s", 1000.0) == ["SIGSTOP", "SIGCONT"]
 
 
 def test_a_job_stopped_twice_carries_both_stops(tmp_path, seen):
