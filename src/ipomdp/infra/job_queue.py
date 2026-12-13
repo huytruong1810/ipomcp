@@ -202,8 +202,10 @@ def machine_available_mb(host_memory_file, host_margin_mb, host_max_age_seconds)
     A function returning the lesser of ``MemAvailable`` and the host's last reading less ``host_margin_mb``, or
     None while the file holds no reading taken within ``host_max_age_seconds``.
     """
-    if not host_margin_mb >= 0 or not host_max_age_seconds > 0:
-        raise ValueError("The host margin must be at least 0 and the age limit of a reading positive")
+    if not (math.isfinite(host_margin_mb) and host_margin_mb >= 0
+            and math.isfinite(host_max_age_seconds) and host_max_age_seconds > 0):
+        raise ValueError("The host margin must be finite and at least 0, and the age limit of a reading finite and "
+                         "positive")
 
     def available():
         host = host_available_mb(host_memory_file, host_max_age_seconds)

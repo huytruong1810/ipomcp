@@ -15,6 +15,7 @@ never from file times.
 """
 
 import json
+import math
 import os
 import signal
 import subprocess
@@ -255,7 +256,10 @@ def test_with_a_host_file_the_figure_is_the_lesser_of_memavailable_and_the_host_
     assert available() == 10_000.0  # MemAvailable is the lesser
     path.write_text(f"{time.time() - 200:.0f} 13000\n")
     assert available() is None  # stale
-    for margin, age in ((-1.0, 90.0), (0.0, 0.0)):
+    # An infinite margin would leave nothing available for ever, and an infinite age would let a reading count for
+    # ever (a stopped sampler unnoticed); NaN compares false both ways.
+    for margin, age in ((-1.0, 90.0), (0.0, 0.0), (math.inf, 90.0), (0.0, math.inf), (math.nan, 90.0),
+                        (0.0, math.nan)):
         with pytest.raises(ValueError):
             machine_available_mb(path, margin, age)
 
@@ -470,6 +474,40 @@ def test_the_guard_takes_no_step_while_the_memory_figure_is_unknown(tmp_path, se
 
     assert scenario("u", None) == []
     assert scenario("s", 1000.0) == ["SIGSTOP", "SIGCONT"]
+
+
+def test_a_job_suspended_before_the_figure_became_unknown_stays_suspended_while_it_is_unknown(tmp_path, seen):
+    # Both jobs start on plenty; the figure is short from 0.1 s to 0.3 s, so the younger job is stopped, and then
+    # unknown (no fresh host reading). While it is unknown the guard resumes nothing: in one run the figure stays
+    # unknown, and the stopped job is resumed only when the older has ended (so that the queue does not stand still);
+    # in the other it is plentiful again from 0.6 s, and the stopped job is resumed then, before the older ends.
+    def scenario(prefix, back_at):
+        seen.clear()
+        began = time.monotonic()
+
+        def available():
+            elapsed = time.monotonic() - began
+            if elapsed < 0.1:
+                return 50_000.0
+            if elapsed < 0.3:
+                return 1000.0
+            return 50_000.0 if back_at is not None and elapsed >= back_at else None
+
+        jobs = [Job("a", str(tmp_path / f"{prefix}{k}.json"), writer(tmp_path / f"{prefix}{k}.json", 1.2 if k == 0 else 0.4))
+                for k in range(2)]
+        summary = run_queue(jobs, workers=2, log_path=tmp_path / f"{prefix}.jsonl", stop_file=tmp_path / "STOP",
+                            **GUARD, **{**LIMITS, "available_mb": available})
+        assert summary["ran"] == 2 and not summary["failed"]
+        older, younger = seen.spans
+        assert seen.sent() == [(younger, "SIGSTOP"), (younger, "SIGCONT")]
+        stopped_at, resumed_at = seen.signals[0][0] - began, seen.signals[1][0] - began
+        assert 0.1 <= stopped_at < 0.3
+        return resumed_at, seen.spans[older][1] - began
+
+    resumed_at, older_ended = scenario("u", None)
+    assert resumed_at >= older_ended  # never while unknown; only once nothing else was running
+    resumed_at, older_ended = scenario("b", 0.6)
+    assert 0.6 <= resumed_at < older_ended
 
 
 def test_a_job_stopped_twice_carries_both_stops(tmp_path, seen):
