@@ -30,6 +30,14 @@ from the first step past the declared ``max_steps``, or the first step whose
 decision or belief update exceeds the enumeration budget, every row has
 status ``"Window"`` and NaN rewards, so an unplayed tail can never be read as
 reward.
+
+An IPF + RTS agent whose published filter has no particle consistent with its
+observation (``UnsupportedObservation``) cannot decide again; no fallback policy
+is put in its place. If the update after step t collapses, step t is recorded as
+played and every later row has status ``"Collapsed"`` and NaN rewards; if a
+decision at step t collapses, rows from step t on are ``"Collapsed"``. The row
+names the agent in ``collapsed``. Only an RTS agent's collapse is caught: any
+other agent's ``UnsupportedObservation`` is an error and is raised.
 """
 
 import json
@@ -38,7 +46,7 @@ import random
 import time
 
 from ipomdp.analysis.hierarchy import level_posterior, nested_hierarchy
-from ipomdp.belief.finite_filter import InferenceBudgetExceeded
+from ipomdp.belief.finite_filter import InferenceBudgetExceeded, UnsupportedObservation
 from ipomdp.experiments.study import AGENTS, build_agents, exact_window
 from ipomdp.infra.resources import process_rss_mb
 
@@ -48,13 +56,42 @@ def planner_seed(trial_id: int) -> int:
     return trial_id * 1_000_003 + 17
 
 
-def run_episode(spec, trial_id):
+def run_episode(spec, trial_id, progress=None):
+    """One trial's rows. With ``progress`` (a path), each row is also appended to it as one JSON line as soon as its
+    step is played, so a trial stopped by a limit keeps its completed steps there."""
+    rows = _Rows(progress)
+    _play(spec, trial_id, rows)
+    return list(rows)
+
+
+class _Rows(list):
+    """A list of rows that also appends each new row to a JSON-lines file, flushed per row."""
+
+    def __init__(self, path):
+        super().__init__()
+        self.path = path
+        if path is not None:
+            open(path, "w").close()
+
+    def append(self, row):
+        super().append(row)
+        if self.path is not None:
+            with open(self.path, "a") as stream:
+                stream.write(json.dumps(row, default=str) + "\n")
+
+    def __iadd__(self, more):
+        for row in more:
+            self.append(row)
+        return self
+
+
+def _play(spec, trial_id, rows):
     env_transition = random.Random(f"{trial_id}/environment/transition")
     env_observation = {a: random.Random(f"{trial_id}/environment/observation/{a}") for a in AGENTS}
     physics, planners = build_agents(spec, planner_seed(trial_id))
     state = physics.sample_initial_state(env_transition)
     cumulative = dict.fromkeys(AGENTS, 0.0)
-    rows = [_row(trial_id, 0, state, "Active", planners, spec, cumulative)]
+    rows.append(_row(trial_id, 0, state, "Active", planners, spec, cumulative))
     terminal = physics.is_terminal(state)
     window = exact_window(spec)
     for step in range(1, spec.steps + 1):
@@ -65,7 +102,7 @@ def run_episode(spec, trial_id):
             rows += [_window(trial_id, later) for later in range(step, spec.steps + 1)]
             break
         try:
-            row, state, terminal = _step(
+            row, state, terminal, collapsed = _step(
                 trial_id,
                 step,
                 state,
@@ -79,8 +116,34 @@ def run_episode(spec, trial_id):
         except InferenceBudgetExceeded:
             rows += [_window(trial_id, later) for later in range(step, spec.steps + 1)]
             break
+        except _Collapse as collapse:
+            rows += [_collapsed(trial_id, later, collapse.agent) for later in range(step, spec.steps + 1)]
+            break
         rows.append(row)
+        if collapsed is not None:
+            rows += [_collapsed(trial_id, later, collapsed) for later in range(step + 1, spec.steps + 1)]
+            break
     return rows
+
+
+class _Collapse(Exception):
+    """An RTS agent's decision found no particle consistent with its observations."""
+
+    def __init__(self, agent):
+        super().__init__(agent)
+        self.agent = agent
+
+
+def _is_rts(spec, agent):
+    planner = spec.agents[agent].planner or {}
+    return spec.agents[agent].level > 0 and planner.get("kind") == "rts"
+
+
+def _collapsed(trial_id, step, agent):
+    """A step after an RTS filter collapse: nothing was played, so nothing is recorded as reward."""
+    row = _window(trial_id, step)
+    row.update(status="Collapsed", collapsed=agent)
+    return row
 
 
 def _step(
@@ -89,7 +152,12 @@ def _step(
     """Play one joint step: (row, next state, whether it is terminal)."""
     timings, joint, decisions = {}, {}, {}
     for agent in AGENTS:
-        joint[agent] = _timed(planners[agent].get_action, timings, "planning", agent)
+        try:
+            joint[agent] = _timed(planners[agent].get_action, timings, "planning", agent)
+        except UnsupportedObservation:
+            if not _is_rts(spec, agent):
+                raise
+            raise _Collapse(agent)
         # Read before update_root, which clears the decision's statistics.
         stats = planners[agent].get_detailed_stats()
         decisions[f"action_values_{agent}"] = json.dumps(
@@ -110,6 +178,7 @@ def _step(
         cumulative[agent] += rewards[agent]
     terminal = physics.is_terminal(following)
     observations = dict.fromkeys(AGENTS)
+    collapsed = None
     for agent in AGENTS:
         if terminal:
             timings[f"update_cpu_{agent}"] = timings[f"update_wall_{agent}"] = 0.0
@@ -118,7 +187,13 @@ def _step(
             following, joint, agent, env_observation[agent]
         )
         update = planners[agent].update_root
-        _timed(lambda: update(joint[agent], observations[agent]), timings, "update", agent)
+        try:
+            _timed(lambda: update(joint[agent], observations[agent]), timings, "update", agent)
+        except UnsupportedObservation:
+            if not _is_rts(spec, agent):
+                raise
+            collapsed = agent if collapsed is None else f"{collapsed},{agent}"
+            timings[f"update_cpu_{agent}"] = timings[f"update_wall_{agent}"] = math.nan
     row = _row(
         trial_id,
         step,
@@ -136,7 +211,9 @@ def _step(
         row[f"reward_{agent}"] = rewards[agent]
     row.update(timings)
     row.update(decisions)
-    return row, following, terminal
+    if collapsed is not None:
+        row["collapsed"] = collapsed
+    return row, following, terminal, collapsed
 
 
 def predicted_opponent_action(planner):

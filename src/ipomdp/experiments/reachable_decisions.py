@@ -663,7 +663,8 @@ def _write(path, row):
     os.replace(tmp, path)
 
 
-def main():
+def build_parser():
+    """The command line of ``reference`` and ``decide`` (``online_episodes`` parses an arm's ``decide`` flags with it)."""
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = parser.add_subparsers(dest="command", required=True)
     ref = sub.add_parser("reference")
@@ -749,7 +750,11 @@ def main():
     dec.add_argument("--intmcp-end-diag", action="store_true",
                      help="I-NTMCP on our adapter: record, per real update, the root's share of particles past an end")
     dec.add_argument("--out", type=Path, required=True)
-    args = parser.parse_args()
+    return parser
+
+
+def main():
+    args = build_parser().parse_args()
     if args.out.exists():
         return
     if args.command == "reference":

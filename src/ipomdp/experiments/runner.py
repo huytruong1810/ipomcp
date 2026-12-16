@@ -71,7 +71,14 @@ def run_study(spec: StudySpec, output, workers=None, episode=run_episode) -> pd.
 
     failures = []
     attempt = root / "attempts" / uuid4().hex
-    jobs = {trial: partial(episode, spec, trial) for trial in pending}
+    if episode is run_episode:
+        (root / "progress").mkdir(parents=True, exist_ok=True)
+        jobs = {
+            trial: partial(episode, spec, trial, progress=root / "progress" / f"{trial:06}.jsonl")
+            for trial in pending
+        }
+    else:
+        jobs = {trial: partial(episode, spec, trial) for trial in pending}
     for trial, outcome in supervise_jobs(
         jobs,
         workers=min(workers or spec.workers, max(len(pending), 1)),
@@ -120,18 +127,31 @@ def is_complete(output, spec: StudySpec) -> bool:
     )
 
 
+UNPLAYED = ("Window", "Collapsed")
+
+
 def valid_panel(frame, trials, steps) -> bool:
-    """Every (trial, step) present exactly once, finite returns, known statuses."""
+    """Every (trial, step) present exactly once and known statuses; returns are finite on played rows, and the
+    unplayed rows (past the exact window, after an RTS filter collapse) are a tail of each trial with NaN returns."""
     if not {"trial", "step", "cum_reward_i", "cum_reward_j", "status"} <= set(frame.columns):
         return False
     expected = pd.MultiIndex.from_product([list(trials), range(steps + 1)])
     actual = pd.MultiIndex.from_frame(frame[["trial", "step"]])
-    return (
-        actual.is_unique
-        and set(actual) == set(expected)
-        and np.isfinite(frame[["cum_reward_i", "cum_reward_j"]].to_numpy(dtype=float)).all()
-        and frame["status"].isin(["Active", "Terminal"]).all()
-    )
+    if not (actual.is_unique and set(actual) == set(expected)):
+        return False
+    if not frame["status"].isin(["Active", "Terminal", *UNPLAYED]).all():
+        return False
+    returns = frame[["cum_reward_i", "cum_reward_j"]].to_numpy(dtype=float)
+    unplayed = frame["status"].isin(UNPLAYED).to_numpy()
+    if not np.isfinite(returns[~unplayed]).all() or np.isfinite(returns[unplayed]).any():
+        return False
+    for _, trial in frame.assign(_unplayed=unplayed).sort_values("step").groupby("trial"):
+        flags = trial["_unplayed"].to_numpy()
+        if flags.any() and not flags[flags.argmax():].all():
+            return False
+        if flags.any() and len(set(trial.loc[trial["_unplayed"], "status"])) > 1:
+            return False
+    return True
 
 
 def _read(path):
