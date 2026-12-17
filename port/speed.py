@@ -43,6 +43,9 @@ def measure(row, binary):
         python = run([*os.environ["PORT_PYTHON"].split(), "-m", "ipomdp.experiments.reachable_decisions", *flags.split(),
                       *extra, "--out", str(python_out)])
         port = run([binary, *flags.split(), *extra, "--out", str(port_out)])
+        if python[2] != 0 or port[2] != 0:
+            # A killed run (memory, the CPU limit) has no time to report: it is listed and left out of every sum.
+            return python, port, None, None, f"killed (exit Python {python[2]}, port {port[2]})"
         if not python_out.exists() or not port_out.exists():
             return python, port, None, None, "no row"
         a, b = json.loads(python_out.read_text()), json.loads(port_out.read_text())
@@ -74,6 +77,13 @@ def main():
             results = list(pool.map(lambda r: measure(r, args.binary), rows))
         for row, (python, port, own_python, own_port, result) in zip(rows, results):
             detail.append(f"{gate}\t{row[1]}\t{row[0]}\t{python[0]:.2f}\t{port[0]:.2f}\t{python[1]:.0f}\t{port[1]:.0f}\t{own_python}\t{own_port}\t{result}")
+        killed = sum(r[4].startswith("killed") for r in results)
+        results = [r for r in results if not r[4].startswith("killed")] or results[:0]
+        if not results:
+            lines.append(f"| {gate} | 0 | | | | | | | every row killed ({killed}) |")
+            out.write_text("\n".join(lines) + "\n")
+            continue
+        note = f", {killed} killed" if killed else ""
         cpu_python, cpu_port = sum(r[0][0] for r in results), sum(r[1][0] for r in results)
         ratio = statistics.median(r[0][0] / max(r[1][0], 1e-3) for r in results)
         mb_python, mb_port = [r[0][1] for r in results], [r[1][1] for r in results]
@@ -81,7 +91,7 @@ def main():
         equal = sum(r[4] == "equal" for r in results)
         lines.append(f"| {gate} | {len(results)} | {cpu_python:.0f} | {cpu_port:.1f} | {ratio:.1f} | {statistics.median(mb_python):.0f} / "
                      f"{max(mb_python):.0f} | {statistics.median(mb_port):.0f} / {max(mb_port):.0f} | {sum(a for a, _ in own):.0f} / "
-                     f"{sum(b for _, b in own):.1f} | {equal} of {len(results)} |")
+                     f"{sum(b for _, b in own):.1f} | {equal} of {len(results)}{note} |")
         print(lines[-1], flush=True)
         out.write_text("\n".join(lines) + "\n")
         out.with_suffix(".tsv").write_text("\n".join(detail) + "\n")
