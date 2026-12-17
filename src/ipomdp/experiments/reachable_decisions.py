@@ -191,7 +191,7 @@ def _wide_rows(bank, physics, prior):
 
 
 def reference(domain, level, horizon, seed, steps, solve=True, cache_size=200_000, prior=None,
-              given_history=None, opponent_horizon="fixed"):
+              given_history=None, opponent_horizon="fixed", cold=False):
     """The problem's history and the exact I-POMDP's Q after it (point-mass nesting, or ``prior``).
 
     ``given_history`` replays a stored history of i instead of generating one (the same history under
@@ -199,6 +199,9 @@ def reference(domain, level, horizon, seed, steps, solve=True, cache_size=200_00
 
     ``solve=False`` stops after the history: the row has the belief's digest and support but no Q, so a study
     can drop problems whose belief another problem already has before paying for their exact solves.
+
+    ``cold``: the stores are emptied after the history (``SolverBank.forget``), so that ``reference_cpu_seconds`` is the
+    cost of the exact decision from the belief alone; recorded in the row.
 
     ``opponent_horizon="shared"`` also stores ``q_shared``: the exact Q when the modeled agent plays, at r
     steps to go, its own r-step law (``reference.shared_horizon``; opponents of level <= 1).
@@ -233,6 +236,9 @@ def reference(domain, level, horizon, seed, steps, solve=True, cache_size=200_00
         return dict(domain=domain, level=level, horizon=horizon, seed=seed, steps=steps,
                     history=steps_taken, support=len(agent.belief.mass),
                     digest=canonical.belief_digest(agent.belief)) | extra
+    if cold:
+        agent.solver_bank.forget()
+        extra["cold"] = True
     started = time.process_time()
     q = agent.q_values(agent.model())
     if opponent_horizon == "shared":
@@ -392,7 +398,7 @@ def decide(problem, kind, budget, seed, modeled=0, particles=0, particle_filter=
            cache_size=200_000, rts_published=False, certified=None, modeled_options=None,
            compression="stratified", intmcp_uct_c=None, intmcp_record=False, count_work=False,
            intmcp_model="kernels", intmcp_rollouts="random", intmcp_end_token=False, intmcp_end_diag=False,
-           planner_cache=4096, intmcp_refill=None):
+           planner_cache=4096, intmcp_refill=None, cold=False):
     """One decision of an arm on a stored problem, scored against its exact Q.
 
     ``ladder`` (I-POMCP only): budgets below ``budget`` at which the same tree is also scored, each stage
@@ -403,7 +409,17 @@ def decide(problem, kind, budget, seed, modeled=0, particles=0, particle_filter=
     after it, so that each stage's ``updates`` and ``nested_solves`` (cache misses) count the belief updates
     and nested solves the search really needed; scored after a warm first search, as by default, they are
     zero. The decision and every score are unchanged; the row's ``cpu_seconds`` is then the warm repeat, and
-    the cost of the search is the last stage's ``cpu_seconds``. The row carries ``work_counted``.
+    the cost of the search is the last stage's ``cpu_seconds``. The row carries ``work_counted``. What the replay of
+    the history stored is used again and not counted, unless the decision is ``cold``.
+
+    ``cold`` (I-POMCP and IPF + RTS): empty every store after the replay (``SolverBank.forget``), so that the first search
+    after it, and with it ``cpu_seconds``, pays for all of its work; recorded in the row. No decision changes. I-NTMCP
+    stores no solutions: what its replay leaves behind is its belief and its tree, which its program keeps.
+
+    ``searches`` (rows of I-POMCP with certified or modeled options) says why the searches of each phase ended
+    (``IPOMCPPlanner.take_searches``): ``updates``, the replay; ``ladder``, if there is one; ``decision``. A belief that
+    explains no observation ends the row in the phase ``failed_in``, after ``failed_cpu_seconds`` in that phase, with the
+    searches that had ended by then.
 
     ``planner_cache`` (I-POMCP): entries of the planner's stores of exact posteriors and chance laws, recorded in
     the row when not the default; it changes memory and CPU only.
@@ -457,6 +473,8 @@ def decide(problem, kind, budget, seed, modeled=0, particles=0, particle_filter=
         from ipomdp.baselines.intmcp import INTMCPAgent
 
         row["intmcp_variant"] = variant
+        if cold:
+            raise ValueError("I-NTMCP stores no solutions that a cold decision could drop")
         opponent = intmcp_opponent
         if intmcp_opponent != "search":
             row["intmcp_opponent"] = intmcp_opponent
@@ -543,33 +561,51 @@ def decide(problem, kind, budget, seed, modeled=0, particles=0, particle_filter=
     planner = _planner(physics, kind, seed, budget, horizon, level, modeled or budget, particles,
                        particle_filter, modeled_exact, cache_size, wide, rts_published, certified,
                        modeled_options, compression, planner_cache)
-    searches = {}
+    if cold:
+        row["cold"] = True
+    if ladder and kind != "mcts":
+        raise ValueError("A budget ladder is an I-POMCP arm")
+    if count_work and not ladder:
+        raise ValueError("Counting work needs a ladder")
+    searches, phase, started = {}, None, None
 
-    def finished(phase):
+    def begin(name):
+        nonlocal phase, started
+        phase, started = name, time.process_time()
+
+    def end():
+        """CPU seconds of the phase; its searches are taken from the planner."""
+        elapsed = time.process_time() - started
         if kind == "mcts":
             searches[phase] = planner.take_searches()
+        return elapsed
+
+    def climb():
+        begin("ladder")
+        rows = planner.anytime_scores(planner.model(), sorted(set(ladder) | {budget}))
+        end()
+        return rows
 
     try:
+        begin("updates")
         for action, observation in steps_taken:
             planner.update_root(action, observation)
-        finished("updates")
-        if ladder and kind != "mcts":
-            raise ValueError("A budget ladder is an I-POMCP arm")
+        end()
+        if cold:
+            planner.solver_bank.forget()
         if count_work:
-            if not ladder:
-                raise ValueError("Counting work needs a ladder")
-            stages = planner.anytime_scores(planner.model(), sorted(set(ladder) | {budget}))
-            finished("ladder")
-        started = time.process_time()
+            stages = climb()
+        begin("decision")
         policy = planner.policy_for(planner.model())
-        cpu_seconds = time.process_time() - started
-        finished("decision")
+        cpu_seconds = end()
         if ladder and not count_work:
-            stages = planner.anytime_scores(planner.model(), sorted(set(ladder) | {budget}))
-            finished("ladder")
+            stages = climb()
     except UnsupportedObservation as error:
         # A sampled belief can lose every world that explains an observation (counted as not optimal).
-        return row | dict(failure=str(error), loss=None)
+        row |= dict(failure=str(error), loss=None)
+        if certified or modeled_options:
+            row |= dict(failed_in=phase, failed_cpu_seconds=end(), searches=searches)
+        return row
     if "q_shared" in problem:
         row["loss_shared"] = _loss(policy, problem["q_shared"])
     row |= dict(
@@ -717,6 +753,8 @@ def build_parser():
                      help="replay the history stored in this problem file instead of generating one")
     ref.add_argument("--opponent-horizon", choices=("fixed", "shared"), default="fixed",
                      help="shared: also store q_shared, the modeled agent planning its remaining steps only")
+    ref.add_argument("--cold", action="store_true",
+                     help="empty the stores after the history, so that the CPU is that of the decision from its belief alone")
     dec = sub.add_parser("decide")
     dec.add_argument("--problem", type=Path, required=True)
     dec.add_argument("--planner", choices=("mcts", "rts", "intmcp"), required=True)
@@ -754,7 +792,10 @@ def build_parser():
     dec.add_argument("--lazy", action="store_true", help="certified search: lazy frontier expansion")
     dec.add_argument("--count-work", action="store_true",
                      help="with --ladder: grow the ladder before the decision's search, so each stage's updates and "
-                          "nested_solves count the work from a cold start")
+                          "nested_solves count its work (on top of what the replay of the history stored, unless --cold)")
+    dec.add_argument("--cold", action="store_true",
+                     help="I-POMCP and IPF + RTS: empty every store after the replay of the history, so that the decision's "
+                          "CPU is its cost from the belief alone")
     dec.add_argument("--outcome", choices=OUTCOMES, default=None,
                      help="certified search without --profile: next observation sampled (default), or the open "
                           "branch with the largest probability-weighted gap (gap); the profile sets it")
@@ -803,7 +844,7 @@ def main():
                      else json.loads(args.history_from.read_text())["history"])
             row = reference(args.domain, args.level, args.horizon, args.seed, args.steps,
                             solve=not args.digest_only, cache_size=args.reference_cache, prior=prior,
-                            given_history=given, opponent_horizon=args.opponent_horizon)
+                            given_history=given, opponent_horizon=args.opponent_horizon, cold=args.cold)
         except HistoryEnded as error:
             row = dict(domain=args.domain, level=args.level, horizon=args.horizon, seed=args.seed,
                        steps=args.steps, ended=str(error))
@@ -821,7 +862,7 @@ def main():
                      args.intmcp_uct_c, args.intmcp_record, args.count_work, args.intmcp_model,
                      args.intmcp_rollouts, intmcp_end_token=args.intmcp_end_token,
                      intmcp_end_diag=args.intmcp_end_diag, planner_cache=args.planner_cache,
-                     intmcp_refill=args.intmcp_refill)
+                     intmcp_refill=args.intmcp_refill, cold=args.cold)
         row["total_cpu_seconds"] = time.process_time() - started
     _write(args.out, row)
 

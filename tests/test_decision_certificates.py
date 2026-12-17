@@ -331,7 +331,8 @@ def test_every_search_records_why_it_ended():
         assert root != "budget" or simulations == planner.config.simulations
         assert set(counted(searches)) == modeled
         assert all(at_budget == number for (_, why), (number, at_budget) in counted(searches).items() if why == "budget")
-        assert planner.take_searches() == dict(root=[], modeled=[])  # each search is reported once
+        assert searches["solves"] == sum(number for number, _ in counted(searches).values())
+        assert planner.take_searches() == dict(root=[], modeled=[], solves=0)  # each search is reported once
 
 
 def test_a_model_left_open_by_the_models_below_it_is_not_counted_against_the_budget():
@@ -355,6 +356,29 @@ def test_a_narrow_interval_may_end_a_modeled_search_before_its_budget():
     j.config = replace(j.config, modeled_resolution=ModeledResolution(pilot=3, rel_width=10.0))
     planner.policy_for(planner.model())
     assert "width" in {row["reason"] for row in planner.take_searches()["modeled"]}
+
+
+def test_a_decision_after_forgetting_pays_for_all_of_its_work_and_changes_nothing():
+    """The replay of a history leaves solutions in the stores; ``forget`` drops them, the tables of the bounds included."""
+    def decide(forget, level=3, budget=100, modeled=10):
+        planner = planner_for(JointTigerModel(together_safe=40.0), level=level, horizon=3, budget=budget, modeled=modeled)
+        planner.update_root("OL", ("GL", "S"))
+        bank, used = planner.solver_bank, planner.take_searches()["solves"]
+        if forget:
+            charges = bank.unresolved_levels, bank.charged_levels
+            bank.forget()
+            assert charges == (bank.unresolved_levels, bank.charged_levels)
+            stores = (bank._cached_policy, bank.filter.update, bank.filter.advance, bank.continuation_law, bank.expected_rewards, bank.ordered_mass)
+            assert not any(store.cache_info().currsize for store in stores)
+            assert not any(table for bounds in bank._frontier_bounds.values() for table in (bounds._kernels, bounds._qbar, bounds._alpha))
+        policy = planner.policy_for(planner.model())
+        return policy, planner.scores, bank.unresolved_levels, used, planner.take_searches()
+
+    for options in ({}, dict(level=2, modeled=400)):
+        (*warm, used, after_replay), (*cold, _, from_nothing) = decide(False, **options), decide(True, **options)
+        assert warm == cold and warm[1].bounds == cold[1].bounds
+        assert used > 0 and from_nothing["solves"] > after_replay["solves"]
+        assert from_nothing["root"] == after_replay["root"]
 
 
 def test_a_ladder_counts_the_searches_it_gave_up():

@@ -4,7 +4,8 @@ import json
 
 import pytest
 
-from ipomdp.experiments import reachable_decisions as rd
+from ipomdp.domains.tiger import JointTigerModel
+from ipomdp.experiments import profile, reachable_decisions as rd
 from ipomdp.planning.config import PlannerConfig
 
 
@@ -94,6 +95,76 @@ def test_counting_work_changes_no_score_and_counts_from_a_cold_start(extra):
     assert counted["ladder"][-1]["updates"] > 0
     assert all(stage["bounds_contain_reference"] for stage in counted["ladder"])
     assert counted["loss"] == pytest.approx(0.0, abs=1e-9)
+
+
+CERTIFIED = dict(certified=profile.own_options("certified"), modeled_options=profile.modeled_options("certified", 400))
+
+
+def test_a_cold_decision_is_the_same_decision_at_its_full_cost():
+    problem = json.loads(json.dumps(rd.reference("tiger-joint", 2, 3, seed=1, steps=1)))
+    cost = {"cold", "cpu_seconds", "searches", "ladder"}
+    for kind, budget, options in (("mcts", 100, CERTIFIED), ("mcts", 100, CERTIFIED | dict(ladder=[10], count_work=True)),
+                                  ("mcts", 100, dict(modeled_exact=True)), ("rts", 2, dict(particles=20, rts_published=True))):
+        warm, cold = (rd.decide(problem, kind, budget, seed=0, cold=cold, **({"modeled": 400} | options)) for cold in (False, True))
+        assert cold["cold"] and "cold" not in warm
+        assert {k: v for k, v in cold.items() if k not in cost} == {k: v for k, v in warm.items() if k not in cost}
+        if "certified" in options:
+            first = "ladder" if "ladder" in options else "decision"
+            assert cold["searches"]["updates"] == warm["searches"]["updates"] and warm["searches"]["updates"]["solves"] > 0
+            assert cold["searches"][first]["solves"] > warm["searches"][first]["solves"]
+            for phase in cold["searches"].values():
+                assert phase["solves"] == sum(row["searches"] for row in phase["modeled"])
+        if "ladder" in options:
+            assert cold["ladder"][-1]["nested_solves"] == cold["searches"]["ladder"]["solves"]
+            assert cold["searches"]["decision"]["solves"] == 0  # the ladder came first and filled the stores again
+    with pytest.raises(ValueError, match="stores no solutions"):
+        rd.decide(problem, "intmcp", 10, seed=0, cold=True)
+    again = json.loads(json.dumps(rd.reference("tiger-joint", 2, 3, seed=1, steps=1, cold=True)))
+    assert again.pop("cold") and {**again, "reference_cpu_seconds": 0} == {**problem, "reference_cpu_seconds": 0}
+
+
+class Tagged(JointTigerModel):
+    """i also reads a fixed number from 0 to 31, more values than a belief of 16 atoms can hold."""
+
+    def initial_distribution(self):
+        return tuple(((state, tag), p / 32) for state, p in super().initial_distribution() for tag in range(32))
+
+    def get_all_observations(self, agent_id):
+        return list(range(32)) if agent_id == "i" else super().get_all_observations(agent_id)
+
+    def transition_distribution(self, state, joint_action):
+        return tuple(((following, state[1]), p) for following, p in super().transition_distribution(state[0], joint_action))
+
+    def observation_distribution(self, state, joint_action, agent_id):
+        return ((state[1], 1.0),) if agent_id == "i" else super().observation_distribution(state[0], joint_action, agent_id)
+
+    def get_reward(self, state, joint_action, next_state, agent_id):
+        return super().get_reward(state[0], joint_action, next_state[0], agent_id)
+
+    def update_rollout_memory(self, *args):
+        return None
+
+    def rollout_action(self, agent_id, memory, rng):
+        return rng.choice(self.get_all_actions(agent_id))
+
+
+def test_a_lost_belief_keeps_the_searches_that_ended_before_it(monkeypatch):
+    monkeypatch.setattr(rd, "make_physics", lambda name: Tagged(together_safe=40.0))
+    options = dict(certified=profile.own_options("certified"), modeled_options=profile.modeled_options("certified", 3))
+    rows = [rd.decide(dict(domain="tagged", level=2, horizon=3, seed=0, steps=1, digest="", history=[["L", tag]]),
+                      "mcts", 10, seed=0, modeled=3, particles=16, cold=True, **options) for tag in range(32)]
+    lost = [row for row in rows if "failure" in row]
+    assert lost and all(row["loss"] is None and row["failed_cpu_seconds"] >= 0 for row in lost)
+    for row in lost:
+        assert list(row["searches"]) == ["updates", "decision"][: 1 + (row["failed_in"] == "decision")]
+        for phase, record in row["searches"].items():
+            ended = sum(search["searches"] for search in record["modeled"])
+            assert ended <= record["solves"] and (ended == record["solves"] or phase == row["failed_in"])
+    # The replay solved a model of j, up to its budget, before the observation turned out to have no support.
+    assert any(row["failed_in"] == "updates" and [m["reason"] for m in row["searches"]["updates"]["modeled"]] == ["budget"] for row in lost)
+    plain = rd.decide(dict(domain="tagged", level=2, horizon=3, seed=0, steps=1, digest="", history=[["L", next(t for t, row in enumerate(rows) if "failure" in row)]]),
+                      "mcts", 10, seed=0, modeled=3, particles=16)
+    assert plain["failure"] and not {"failed_in", "failed_cpu_seconds", "searches"} & set(plain)  # rows without certificates stay as they were
 
 
 def test_counting_work_needs_a_ladder():

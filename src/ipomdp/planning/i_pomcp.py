@@ -287,9 +287,9 @@ class IPOMCPPlanner(Planner):
 
     def take_searches(self):
         """Why the searches since the last call ended: ``root``, [simulations, reason] of every search of a real decision
-        (more than one when a level was charged meanwhile), and ``modeled``, the counts of ``SolverBank.take_searches``."""
+        (more than one when a level was charged meanwhile), and the counts of ``SolverBank.take_searches``."""
         root, self._root_searches = self._root_searches, []
-        return dict(root=[list(search) for search in root], modeled=self.solver_bank.take_searches())
+        return dict(root=[list(search) for search in root], **self.solver_bank.take_searches())
 
     def _count_root(self, node, scores):
         _, settled = decision_policy(scores)
@@ -297,7 +297,7 @@ class IPOMCPPlanner(Planner):
         self._root_searches.append((node.visit_count, reason))
 
     def _stop_reason(self, node, budget, settled, bounds, widened, tie=TIE_TOLERANCE):
-        """Why the search with root ``node`` ended (THEORY.md, "Why a search ended").
+        """Why the search with root ``node`` ended (THEORY.md, "Why a search ended"): the first label that applies.
 
         ``bounds`` are its scored intervals and ``widened`` the same with the deviation bound. ``"settled"``: the certain
         and the plausible set agree. Work is left: ``"budget"`` if every simulation was used, ``"width"`` if the caller

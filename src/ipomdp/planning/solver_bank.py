@@ -127,7 +127,7 @@ class SolverBank:
         self.unresolved_levels = set()
         self.charged_levels = frozenset()
         self._charge_readers = set()
-        self._modeled_searches = {}
+        self._modeled_searches, self._modeled_solves = {}, 0
 
     # ------------------------------------------------------------------ #
     # Physical prior
@@ -287,12 +287,16 @@ class SolverBank:
         row["at_budget"] += simulations == budget
 
     def take_searches(self):
-        """The modeled searches counted since the last call: how many, their simulations (all, the largest) and how many used the whole budget."""
-        counted, self._modeled_searches = self._modeled_searches, {}
-        return [dict(level=level, reason=reason, **row) for (level, reason), row in sorted(counted.items())]
+        """The modeled solutions since the last call. ``modeled``: the searches that ended, by level and reason: how many, their
+        simulations (all, the largest) and how many used the whole budget. ``solves``: the solutions begun, counted apart;
+        an error inside a search leaves it out of ``modeled`` alone."""
+        counted, solves = self._modeled_searches, self._modeled_solves
+        self._modeled_searches, self._modeled_solves = {}, 0
+        return dict(modeled=[dict(level=level, reason=reason, **row) for (level, reason), row in sorted(counted.items())], solves=solves)
 
     def _evaluate_policy(self, model):
         """(policy items, resolved, delta_hat), cached together so eviction cannot separate them."""
+        self._modeled_solves += 1
         solver = self.get_solver_for_frame(model.frame)
         solution = getattr(solver, "modeled_solution", None)
         if solution is None:
@@ -419,3 +423,16 @@ class SolverBank:
         for bounds in self._frontier_bounds.values():
             bounds.clear_caches()
         gc.collect()
+
+    def forget(self):
+        """Drop everything computed so far: every store, the state tables of the bounds, and the values of exact solvers.
+
+        What is left is what a decision starts from: the domain, the agents' beliefs, and the levels known to be
+        unresolved, on which those beliefs may rest. Results never change; the next decision pays for all of its work.
+        """
+        for bounds in self._frontier_bounds.values():
+            bounds.clear_tables()
+        for solver in self._solvers.values():
+            if hasattr(solver, "clear_caches"):
+                solver.clear_caches()
+        self.clear_caches()

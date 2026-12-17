@@ -111,6 +111,12 @@ class FrontierBounds:
         """Drop per-belief bounds (memory only; the state tables are kept)."""
         self.node_bounds.cache_clear()
 
+    def clear_tables(self):
+        """Drop the state tables too; they are computed again when asked for."""
+        self.clear_caches()
+        for table in (self._kernels, self._qbar, self._alpha):
+            table.clear()
+
     # ------------------------------------------------------------------ #
     # Physical tables
     # ------------------------------------------------------------------ #

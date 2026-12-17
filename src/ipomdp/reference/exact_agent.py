@@ -64,6 +64,9 @@ class ExactIPOMDPPlanner(Planner):
             self.model(), action, observation, terminal=False
         ).belief
 
+    def clear_caches(self):
+        self.reference.clear_caches()
+
     def get_detailed_stats(self):
         return {"action_values": {str(a): q for a, q in self.last_q.items()}}
 
