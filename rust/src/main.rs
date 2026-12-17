@@ -12,11 +12,21 @@ fn main() -> io::Result<()> {
         }
         return Ok(());
     }
+    if args.first().map(String::as_str) == Some("batch") {
+        if let Err(error) = ipomcp::batch::main(&args[1..]) {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let mut out = BufWriter::new(io::stdout().lock());
     match args[..] {
         ["dump", "primitives"] => dump_primitives(&mut out)?,
         ["dump", "domain", name] => ipomcp::dump::domain(&mut out, name, usize::MAX)?,
+        ["dump", "beliefs", name, level, seed, steps] => {
+            ipomcp::dump::beliefs(&mut out, name, level.parse().unwrap(), seed.parse().unwrap(), steps.parse().unwrap())?
+        }
         ["dump", "domain", name, limit] => ipomcp::dump::domain(&mut out, name, limit.parse().unwrap())?,
         _ => {
             eprintln!("usage: ipomcp dump primitives");

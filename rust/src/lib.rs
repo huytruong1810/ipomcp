@@ -1,6 +1,7 @@
 //! Online planning in finite interactive POMDPs. Every result equals the Python implementation's bit for bit.
 
 pub mod batch;
+pub mod belief;
 pub mod decide;
 pub mod domains;
 pub mod exact;

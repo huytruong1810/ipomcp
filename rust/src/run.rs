@@ -213,24 +213,31 @@ pub fn main_command(command: &str, argv: &[String]) -> Result<(), String> {
     if out.exists() {
         return Ok(());
     }
-    let row = match command {
+    match row_of(command, &args)? {
+        Some(row) => write_row(out, &row).map_err(|e| e.to_string()),
+        None => Ok(()),
+    }
+}
+
+/// The row of one command; `None` for a problem that has ended.
+pub fn row_of(command: &str, args: &Args) -> Result<Option<Map<String, J>>, String> {
+    crate::belief::reset();
+    Ok(Some(match command {
         "decide" => {
-            let problem: Map<String, J> = serde_json::from_str(
-                &std::fs::read_to_string(args.get("problem").ok_or("--problem is required")?).map_err(|e| e.to_string())?,
-            )
-            .map_err(|e| e.to_string())?;
+            let path = args.get("problem").ok_or("--problem is required")?;
+            let problem: Map<String, J> =
+                serde_json::from_str(&std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?).map_err(|e| e.to_string())?;
             if problem.get("ended").is_some_and(|e| !e.is_null() && e != &J::Bool(false) && e != "") {
-                return Ok(());
+                return Ok(None);
             }
             let started = cpu_seconds();
-            let mut row = decide(Problem::from_json(problem)?, &args)?;
+            let mut row = decide(Problem::from_json(problem)?, args)?;
             row.insert("total_cpu_seconds".into(), J::from(cpu_seconds() - started));
             row
         }
-        "reference" => crate::exact::reference_command(&args)?,
+        "reference" => crate::exact::reference_command(args)?,
         _ => return Err(format!("unknown command {command}")),
-    };
-    write_row(out, &row).map_err(|e| e.to_string())
+    }))
 }
 
 pub fn decide(problem: Problem, args: &Args) -> Result<Map<String, J>, String> {

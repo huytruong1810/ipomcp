@@ -1,0 +1,490 @@
+//! Nested beliefs (`belief/finite_belief.py`, `frame.py`), their canonical texts and digests (`canonical.py`), and the exact and compressed
+//! filters (`finite_filter.py`, `compressed_filter.py`, `resampling.py`).
+//!
+//! Python compares beliefs by content but keeps every object's own atom order. Here too: a `Belief` holds its atoms in the order it was
+//! built and a content id (`cid`), equal for equal contents; every cache is keyed by content and keeps the first object computed, as
+//! Python's caches do.
+
+use std::cell::RefCell;
+use std::fmt::Write as _;
+use std::rc::Rc;
+
+use rustc_hash::FxHashMap;
+use sha2::{Digest, Sha256};
+
+use crate::num::{float_hex, fsum};
+use crate::physics::Physics;
+use crate::rng::PyRandom;
+
+/// `AgentFrame`: equal when agent and level are equal and the physics is the same object.
+pub struct Frame {
+    pub id: u32,
+    pub agent: usize,
+    pub level: usize,
+    pub physics: Rc<dyn Physics>,
+    /// The frame's run of an atom row (agent, level, physics), loose and compact (`_frame_encodings`).
+    loose: String,
+    compact: String,
+}
+
+impl Frame {
+    /// `repr(frame)`
+    pub fn repr(&self) -> String {
+        format!("<Frame {} L{}>", ["i", "j"][self.agent], self.level)
+    }
+}
+
+/// `MentalModel(frame, belief)`.
+pub struct Model {
+    pub frame: Rc<Frame>,
+    pub belief: Option<Rc<Belief>>,
+    pub cid: u32,
+}
+
+/// `FiniteBelief`: (state, opponent model, mass) in the order built.
+pub struct Belief {
+    pub mass: Vec<(u32, Rc<Model>, f64)>,
+    pub cid: u32,
+}
+
+#[derive(Debug)]
+pub enum Error {
+    /// `UnsupportedObservation`
+    Unsupported(String),
+    /// `InferenceBudgetExceeded`
+    Budget(String),
+    Other(String),
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Error::Unsupported(t) => write!(f, "UnsupportedObservation: {t}"),
+            Error::Budget(t) => write!(f, "InferenceBudgetExceeded: {t}"),
+            Error::Other(t) => write!(f, "{t}"),
+        }
+    }
+}
+
+#[derive(Default)]
+struct Store {
+    frames: Vec<Rc<Frame>>,
+    models: FxHashMap<(u32, u32), u32>,
+    beliefs: FxHashMap<Box<[(u32, u32, u64)]>, u32>,
+    digests: FxHashMap<u32, Rc<str>>,
+}
+
+thread_local!(static STORE: RefCell<Store> = RefCell::new(Store::default()));
+
+const NO_BELIEF: u32 = u32::MAX;
+
+/// Forgets every frame, content id and digest of this thread: between two decisions, once no belief of the first is held.
+pub fn reset() {
+    STORE.with(|store| *store.borrow_mut() = Store::default());
+}
+
+/// The frame of (agent, level, physics), one object per triple.
+pub fn frame(agent: usize, level: usize, physics: &Rc<dyn Physics>) -> Rc<Frame> {
+    STORE.with(|store| {
+        let mut store = store.borrow_mut();
+        if let Some(f) = store.frames.iter().find(|f| f.agent == agent && f.level == level && Rc::ptr_eq(&f.physics, physics)) {
+            return f.clone();
+        }
+        let (loose, compact) = physics.identity();
+        let who = ["i", "j"][agent];
+        let f = Rc::new(Frame {
+            id: store.frames.len() as u32,
+            agent,
+            level,
+            physics: physics.clone(),
+            loose: format!("\"{who}\", {level}, {loose}"),
+            compact: format!("\"{who}\",{level},{compact}"),
+        });
+        store.frames.push(f.clone());
+        f
+    })
+}
+
+/// `MentalModel(frame, belief)`, a new object.
+pub fn model(frame: &Rc<Frame>, belief: Option<Rc<Belief>>) -> Rc<Model> {
+    let key = (frame.id, belief.as_ref().map_or(NO_BELIEF, |b| b.cid));
+    let cid = STORE.with(|store| {
+        let mut store = store.borrow_mut();
+        let next = store.models.len() as u32;
+        *store.models.entry(key).or_insert(next)
+    });
+    Rc::new(Model { frame: frame.clone(), belief, cid })
+}
+
+fn belief_of(mass: Vec<(u32, Rc<Model>, f64)>) -> Rc<Belief> {
+    let mut key: Vec<(u32, u32, u64)> = mass.iter().map(|(s, m, w)| (*s, m.cid, w.to_bits())).collect();
+    key.sort_unstable();
+    let cid = STORE.with(|store| {
+        let mut store = store.borrow_mut();
+        let next = store.beliefs.len() as u32;
+        *store.beliefs.entry(key.into_boxed_slice()).or_insert(next)
+    });
+    Rc::new(Belief { mass, cid })
+}
+
+/// Rows grouped by atom (state and opponent content), in the order first met; the first opponent object is kept.
+pub struct Groups {
+    index: FxHashMap<(u32, u32), usize>,
+    pub groups: Vec<(u32, Rc<Model>, Vec<f64>)>,
+}
+
+impl Groups {
+    pub fn new() -> Groups {
+        Groups { index: FxHashMap::default(), groups: Vec::new() }
+    }
+
+    pub fn add(&mut self, state: u32, opponent: &Rc<Model>, weight: f64) {
+        let next = self.groups.len();
+        let k = *self.index.entry((state, opponent.cid)).or_insert(next);
+        if k == next {
+            self.groups.push((state, opponent.clone(), Vec::new()));
+        }
+        self.groups[k].2.push(weight);
+    }
+
+    pub fn len(&self) -> usize {
+        self.groups.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.groups.is_empty()
+    }
+}
+
+impl Default for Groups {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// `FiniteBelief.from_groups` (and the constructor, after grouping): normalized by the largest weight first, then by the exact total.
+pub fn from_groups(groups: Groups) -> Result<Rc<Belief>, Error> {
+    let mut scale = 0.0;
+    for (_, _, weights) in &groups.groups {
+        for &w in weights {
+            if !w.is_finite() || w < 0.0 {
+                return Err(Error::Other("ValueError: Belief masses must be finite and nonnegative".into()));
+            }
+            if w > scale {
+                scale = w;
+            }
+        }
+    }
+    if scale == 0.0 {
+        return Err(Error::Other("ValueError: A belief must have positive total mass".into()));
+    }
+    let mut totals = Vec::with_capacity(groups.groups.len());
+    for (state, model, weights) in groups.groups {
+        let scaled: Vec<f64> = weights.iter().filter(|&&w| w != 0.0).map(|&w| w / scale).collect();
+        if !scaled.is_empty() {
+            totals.push((state, model, fsum(scaled)));
+        }
+    }
+    let total = fsum(totals.iter().map(|t| t.2));
+    let mass: Vec<_> = totals.into_iter().map(|(s, m, w)| (s, m, w / total)).collect();
+    if mass.iter().any(|t| t.2 <= 0.0) {
+        return Err(Error::Other("FloatingPointError: Positive belief mass underflowed during normalization".into()));
+    }
+    Ok(belief_of(mass))
+}
+
+/// `FiniteBelief(rows)`.
+pub fn from_rows(rows: impl IntoIterator<Item = (u32, Rc<Model>, f64)>) -> Result<Rc<Belief>, Error> {
+    let mut groups = Groups::new();
+    let mut any = false;
+    for (s, m, w) in rows {
+        any = true;
+        groups.add(s, &m, w);
+    }
+    if !any {
+        return Err(Error::Other("ValueError: A belief cannot be empty".into()));
+    }
+    from_groups(groups)
+}
+
+// ---------------------------------------------------------------- canonical texts
+
+/// `_row_encodings(atom, mass)`: (`json.dumps(atom_row)`, its compact form).
+pub fn row_encodings(state: u32, model: &Model, mass: f64) -> (String, String) {
+    let physics = &model.frame.physics;
+    let text = physics.state_text(state);
+    let nested = match &model.belief {
+        None => "null".to_string(),
+        Some(b) => format!("\"{}\"", digest_of(b)),
+    };
+    let hex = float_hex(mass);
+    (
+        format!("[{}, \"{hex}\", {}, {nested}]", text.0, model.frame.loose),
+        format!("[{},\"{hex}\",{},{nested}]", text.1, model.frame.compact),
+    )
+}
+
+fn sha_hex(text: &str) -> String {
+    let hash = Sha256::digest(text.as_bytes());
+    let mut out = String::with_capacity(64);
+    for byte in hash.iter() {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+/// `belief_digest(belief)`, memoized by content.
+pub fn digest_of(belief: &Belief) -> Rc<str> {
+    if let Some(d) = STORE.with(|s| s.borrow().digests.get(&belief.cid).cloned()) {
+        return d;
+    }
+    let (_, d) = canonical_and_digest(belief);
+    d
+}
+
+/// `canonical_mass_and_digest(belief)`: the indices of the atoms in canonical order, and the digest.
+pub fn canonical_and_digest(belief: &Belief) -> (Vec<usize>, Rc<str>) {
+    let mut rows: Vec<((String, String), usize)> =
+        belief.mass.iter().enumerate().map(|(k, (s, m, w))| (row_encodings(*s, m, *w), k)).collect();
+    rows.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut text = String::from("[");
+    for (k, ((_, compact), _)) in rows.iter().enumerate() {
+        if k > 0 {
+            text.push(',');
+        }
+        text.push_str(compact);
+    }
+    text.push(']');
+    let d: Rc<str> = sha_hex(&text).into();
+    STORE.with(|s| s.borrow_mut().digests.entry(belief.cid).or_insert_with(|| d.clone()).clone());
+    (rows.into_iter().map(|(_, k)| k).collect(), d)
+}
+
+/// `atom_sort_key((atom, mass))`
+pub fn atom_sort_key(belief: &Belief, k: usize) -> String {
+    let (s, m, w) = &belief.mass[k];
+    row_encodings(*s, m, *w).0
+}
+
+/// `digest(value)` of a compact JSON text.
+pub fn digest_text(compact: &str) -> String {
+    sha_hex(compact)
+}
+
+// ---------------------------------------------------------------- filters
+
+/// `stratified_draws(weighted_atoms, count, rng)`: indices into `weights`.
+pub fn stratified_draws(weights: &[f64], count: usize, rng: &mut PyRandom) -> Vec<usize> {
+    let total = fsum(weights.iter().copied());
+    let points: Vec<f64> = (0..count).map(|index| (index as f64 + rng.random()) / count as f64).collect();
+    let mut draws = Vec::with_capacity(count);
+    let (mut cumulative, mut index) = (0.0, 0);
+    for (k, &w) in weights.iter().enumerate() {
+        cumulative += w / total;
+        while index < count && points[index] < cumulative {
+            draws.push(k);
+            index += 1;
+        }
+    }
+    draws.extend(std::iter::repeat_n(weights.len() - 1, count - index));
+    draws
+}
+
+#[derive(Clone)]
+pub struct Posterior {
+    pub belief: Rc<Belief>,
+    pub evidence: f64,
+}
+
+type UpdateKey = (u32, u32, u32, u8);
+
+/// The caches and settings of `FiniteInteractiveFilter`, or of `CompressedInteractiveFilter` with `compress = Some((N, seed))`.
+/// The policy provider is the context (`Ctx`), since a modeled policy may itself update beliefs with this filter.
+#[derive(Default)]
+pub struct FilterState {
+    pub max_branches: usize,
+    pub compress: Option<(usize, i64)>,
+    updates: FxHashMap<UpdateKey, Posterior>,
+    advances: FxHashMap<UpdateKey, Rc<Model>>,
+    policies: FxHashMap<u32, Rc<[(usize, f64)]>>,
+}
+
+/// A filter with its policy provider.
+pub trait Ctx {
+    fn filter(&mut self) -> &mut FilterState;
+    /// The policy of an intentional model, as the provider gives it (before `checked_distribution`).
+    fn policy(&mut self, model: &Rc<Model>) -> Result<Vec<(usize, f64)>, Error>;
+}
+
+fn terminal_code(terminal: Option<bool>) -> u8 {
+    match terminal {
+        None => 2,
+        Some(t) => t as u8,
+    }
+}
+
+/// `checked_distribution(items, description)`: validated, zero masses dropped.
+pub fn checked(items: &[(usize, f64)], description: &str) -> Result<Vec<(usize, f64)>, Error> {
+    if items.is_empty() || items.iter().any(|&(_, p)| !p.is_finite() || p < 0.0) {
+        return Err(Error::Other(format!("ValueError: {description} must have finite nonnegative probabilities")));
+    }
+    let sum = fsum(items.iter().map(|&(_, p)| p));
+    if (sum - 1.0).abs() > f64::max(1e-12 * f64::max(sum.abs(), 1.0), 1e-12) {
+        return Err(Error::Other(format!("ValueError: {description} probabilities must sum to one")));
+    }
+    Ok(items.iter().copied().filter(|&(_, p)| p > 0.0).collect())
+}
+
+impl FilterState {
+    pub fn exact(max_branches: usize) -> FilterState {
+        FilterState { max_branches, ..Default::default() }
+    }
+
+    pub fn compressed(particles: usize, seed: i64, max_branches: Option<usize>) -> FilterState {
+        FilterState { max_branches: max_branches.unwrap_or(10_000 * particles), compress: Some((particles, seed)), ..Default::default() }
+    }
+
+    /// `initial_belief(rows)`
+    pub fn initial_belief(&self, rows: Vec<(u32, Rc<Model>, f64)>) -> Result<Rc<Belief>, Error> {
+        let belief = from_rows(rows)?;
+        Ok(self.compress_belief(belief, "initial"))
+    }
+
+    /// `compress(belief, label)`: the belief itself with at most N atoms, else N stratified draws in canonical order, merged.
+    pub fn compress_belief(&self, belief: Rc<Belief>, label: &str) -> Rc<Belief> {
+        let Some((n, seed)) = self.compress else { return belief };
+        if belief.mass.len() <= n {
+            return belief;
+        }
+        let (order, d) = canonical_and_digest(&belief);
+        let mut rng = PyRandom::from_text(&digest_text(&format!("[{seed},\"{label}\",\"{d}\"]")));
+        let weights: Vec<f64> = order.iter().map(|&k| belief.mass[k].2).collect();
+        let draws = stratified_draws(&weights, n, &mut rng);
+        let rows = draws.into_iter().map(|i| {
+            let (s, m, _) = &belief.mass[order[i]];
+            (*s, m.clone(), 1.0)
+        });
+        from_rows(rows).expect("draws of a belief")
+    }
+
+    /// Drops every cached update and policy (memory only).
+    pub fn clear(&mut self) {
+        self.updates.clear();
+        self.advances.clear();
+        self.policies.clear();
+    }
+}
+
+/// `action_distribution(opponent)`: uniform for level 0, else the provider's policy, validated once per content.
+pub fn action_distribution<C: Ctx + ?Sized>(c: &mut C, opponent: &Rc<Model>) -> Result<Rc<[(usize, f64)]>, Error> {
+    let frame = &opponent.frame;
+    if frame.level == 0 {
+        let n = frame.physics.n_actions(frame.agent);
+        return Ok((0..n).map(|a| (a, 1.0 / n as f64)).collect());
+    }
+    if let Some(p) = c.filter().policies.get(&opponent.cid) {
+        return Ok(p.clone());
+    }
+    let p: Rc<[(usize, f64)]> = checked(&c.policy(opponent)?, "Policy")?.into();
+    c.filter().policies.insert(opponent.cid, p.clone());
+    Ok(p)
+}
+
+/// `update(model, action, observation, terminal=...)`, memoized by content.
+pub fn update<C: Ctx + ?Sized>(c: &mut C, model: &Rc<Model>, action: usize, observation: u32, terminal: Option<bool>) -> Result<Posterior, Error> {
+    let key = (model.cid, action as u32, observation, terminal_code(terminal));
+    if let Some(p) = c.filter().updates.get(&key) {
+        return Ok(p.clone());
+    }
+    let mut posterior = enumerate(c, model, action, observation, terminal)?;
+    let filter = c.filter();
+    posterior.belief = filter.compress_belief(posterior.belief, "update");
+    filter.updates.insert(key, posterior.clone());
+    Ok(posterior)
+}
+
+/// `advance(model, action, observation, terminal=...)`: the successor model, one object per content.
+pub fn advance<C: Ctx + ?Sized>(c: &mut C, model: &Rc<Model>, action: usize, observation: u32, terminal: Option<bool>) -> Result<Rc<Model>, Error> {
+    let key = (model.cid, action as u32, observation, terminal_code(terminal));
+    if let Some(m) = c.filter().advances.get(&key) {
+        return Ok(m.clone());
+    }
+    let belief = update(c, model, action, observation, terminal)?.belief;
+    let next = self::model(&model.frame, Some(belief));
+    c.filter().advances.insert(key, next.clone());
+    Ok(next)
+}
+
+/// `FiniteInteractiveFilter._update`
+fn enumerate<C: Ctx + ?Sized>(c: &mut C, model: &Rc<Model>, action: usize, observation: u32, terminal: Option<bool>) -> Result<Posterior, Error> {
+    let frame = model.frame.clone();
+    if frame.level == 0 {
+        return Err(Error::Other("ValueError: Uniform-random L0 has no belief to update".into()));
+    }
+    let max_branches = c.filter().max_branches;
+    let physics = frame.physics.clone();
+    let belief = model.belief.clone().unwrap();
+    let mut groups = Groups::new();
+    let mut weights: Vec<f64> = Vec::new();
+    let mut append = |groups: &mut Groups, following: u32, opponent: &Rc<Model>, weight: f64| -> Result<(), Error> {
+        if weights.len() >= max_branches {
+            return Err(Error::Budget(format!("{}: enumerated branch budget {max_branches} exceeded", frame.repr())));
+        }
+        weights.push(weight);
+        groups.add(following, opponent, weight);
+        Ok(())
+    };
+    let me = frame.agent;
+    let other = 1 - me;
+    for (state, opponent, prior_mass) in belief.mass.iter() {
+        let distribution = action_distribution(c, opponent)?;
+        for &(other_action, action_mass) in distribution.iter() {
+            let mut joint = [0usize; 2];
+            joint[me] = action;
+            joint[other] = other_action;
+            let transitions = physics.transition(*state, joint);
+            for t in transitions.iter() {
+                let following = t.to;
+                let ended = physics.terminal(following);
+                if terminal.is_some_and(|x| x != ended) {
+                    continue;
+                }
+                let likelihood = physics.observe(following, joint, me).iter().find(|&&(o, _)| o == observation).map_or(0.0, |&(_, p)| p);
+                if likelihood == 0.0 {
+                    continue;
+                }
+                let weight = prior_mass * action_mass * t.p * likelihood;
+                if opponent.frame.level == 0 {
+                    append(&mut groups, following, opponent, weight)?;
+                    continue;
+                }
+                let private_obs = physics.observe(following, joint, other);
+                for &(private, private_mass) in private_obs.iter() {
+                    let advanced = match advance(c, opponent, other_action, private, Some(ended)) {
+                        Ok(m) => m,
+                        Err(Error::Unsupported(_)) => {
+                            return Err(Error::Unsupported(format!(
+                                "Nested {} cannot condition on action={}, observation={}; its subjective support contradicts a positive outer event",
+                                opponent.frame.repr(),
+                                crate::pyval::py_str_repr(physics.action_name(other, other_action)),
+                                physics.obs_value(private).repr()
+                            )));
+                        }
+                        Err(e) => return Err(e),
+                    };
+                    append(&mut groups, following, &advanced, weight * private_mass)?;
+                }
+            }
+        }
+    }
+    let evidence = fsum(weights.iter().copied());
+    if evidence <= 0.0 {
+        return Err(Error::Unsupported(format!(
+            "{}: zero finite-support evidence for action={}, observation={}",
+            frame.repr(),
+            crate::pyval::py_str_repr(physics.action_name(me, action)),
+            physics.obs_value(observation).repr()
+        )));
+    }
+    Ok(Posterior { belief: from_groups(groups)?, evidence })
+}

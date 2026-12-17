@@ -55,3 +55,14 @@ Package 3.
 - Package 3 (I-NTMCP, our kernels) passed up to 60 s: tiger 83, rc 82, uav 1654, wumpus 305 rows equal; first 20 equal again after the model refactor. Dearer rows not yet run.
 - Package 8 (I-NTMCP on the authors' PE model, rust/src/intmcp_pe.rs) equal on the first 5 of 400 rows; the rest of the list not yet run.
 - Next: run intmcp_pe in full and the dearer I-NTMCP rows in the background, then package 4 (beliefs). Packages 4 to 7, 9 and section 7 (SPEED.md, batch) not started; exact.rs, decide.rs, batch.rs are stubs.
+
+## Dec 17, early
+- Packages 3 and 8 passed in full (all 3,737 I-NTMCP rows of the five lists equal), with the binary of 55e013b.
+- `ipomcp batch TASKS OUT.jsonl --threads N [--planner P] [--files]` works for I-NTMCP (rust/src/batch.rs); `port/batch_check.sh` checks it
+  against stored rows (150 of 150 equal, a second run adds nothing). Job tables (GROUP, OUTPUT, COMMAND, ...) are read as they are; the tag is OUTPUT.
+- Package 4 written (rust/src/belief.rs: frames, models, beliefs with content ids, digests, exact and compressed filters; `dump beliefs`), not yet checked.
+- Package 5 written (rust/src/exact.rs: exact solver, `reference`), not yet checked.
+- Order of work from the owner (LOG, Dec 17 02:03): batch, then packages 4, 5, 6, 9, and 7 last.
+- Decision: the filter's policy provider is a context trait (belief::Ctx) instead of a stored closure, since a modeled policy (the exact
+  solver) updates beliefs with the same filter. Caches are keyed by content and keep the first object, without size limits, except the exact
+  solver's value and branch caches, which are cleared when they reach --reference-cache entries (cost only).
