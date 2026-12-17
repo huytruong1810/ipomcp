@@ -239,6 +239,9 @@ pub fn decide(problem: &Problem, args: &Args) -> Result<Map<String, J>, String> 
     let rollouts = args.str_or("intmcp-rollouts", "random");
     let mut row = row_head(problem, "intmcp", budget, seed, args.int("modeled", 0), args.int("particles", 0));
     row.insert("intmcp_variant".into(), J::from("rejection"));
+    if args.has("cold") {
+        return Err("ValueError: I-NTMCP stores no solutions that a cold decision could drop".into());
+    }
     row.insert("intmcp_model".into(), J::from("authors"));
     if rollouts != "random" {
         row.insert("intmcp_rollouts".into(), J::from(rollouts));

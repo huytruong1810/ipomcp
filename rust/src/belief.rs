@@ -365,9 +365,9 @@ pub fn checked(items: &[(usize, f64)], description: &str) -> Result<Vec<(usize, 
     if items.is_empty() || items.iter().any(|&(_, p)| !p.is_finite() || p < 0.0) {
         return Err(Error::Other(format!("ValueError: {description} must have finite nonnegative probabilities")));
     }
-    let sum = fsum(items.iter().map(|&(_, p)| p));
-    // `KERNEL_RESIDUAL`: rounded weights divided by their rounded sum stay within 2^-52 of one.
-    if (sum - 1.0).abs() > 2f64.powi(-52) {
+    // `KERNEL_RESIDUAL`: the residual is rounded once, fsum over the weights and -1 together.
+    let residual = fsum(items.iter().map(|&(_, p)| p).chain([-1.0]));
+    if residual.abs() > 2f64.powi(-52) {
         return Err(Error::Other(format!("ValueError: {description} probabilities must sum to one")));
     }
     Ok(items.iter().copied().filter(|&(_, p)| p > 0.0).collect())

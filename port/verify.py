@@ -36,7 +36,7 @@ R = Path(os.environ["PORT_RESULTS"])
 ROOT = Path(os.environ["PORT_MAIN"])
 GATES = Path(__file__).parent / "golden" / "data" / "gates"
 IGNORED = {"cpu_seconds", "history_cpu_seconds", "total_cpu_seconds", "reference_cpu_seconds", "source", "peak_mb",
-           "intmcp_predictions", "intmcp_record_stride", "history_given"}
+           "intmcp_predictions", "intmcp_record_stride", "history_given", "failed_cpu_seconds"}
 OPTIONAL = {"ladder"}  # compared when the program writes it
 STOP_AFTER = 10
 
@@ -183,7 +183,7 @@ def record(gate, args, compared, total, python, port, stale=0):
     if binary.exists():
         commit += " bin " + hashlib.sha256(binary.read_bytes()).hexdigest()[:16]
     if gate.endswith(".tsv") and Path(gate).is_absolute():
-        gate = str(Path(gate).relative_to(R))
+        gate = str(Path(gate).relative_to(R)) if Path(gate).is_relative_to(R) else Path(gate).name
     chosen = f"first {args.first}" if args.first else f"up to {args.up_to:g} s" if args.up_to else "all"
     if args.above is not None:
         chosen = f"above {args.above:g} s" + ("" if chosen == "all" else ", " + chosen)

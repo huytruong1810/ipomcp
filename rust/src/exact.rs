@@ -40,6 +40,15 @@ pub struct Exact {
     branches: FxHashMap<(u32, usize), Rc<Branches>>,
 }
 
+impl Exact {
+    /// `SolverBank.forget()` of the exact solver: posteriors, values and branches emptied (results never change).
+    pub fn forget(&mut self) {
+        self.filter.clear();
+        self.q.clear();
+        self.branches.clear();
+    }
+}
+
 impl Ctx for Exact {
     fn filter(&mut self) -> &mut FilterState {
         &mut self.filter
@@ -434,6 +443,10 @@ pub fn reference_command(args: &Args) -> Result<Map<String, J>, String> {
         let posterior = belief::update(&mut bank, &agent, action, observation, Some(false)).map_err(|e| e.to_string())?;
         agent = belief::model(&agent.frame, Some(posterior.belief));
     }
+    let cold = args.has("cold");
+    if cold {
+        bank.forget();
+    }
     let started = cpu_seconds();
     let q = bank.q_values(&agent, horizon).map_err(|e| e.to_string())?;
     let cpu = cpu_seconds() - started;
@@ -449,6 +462,9 @@ pub fn reference_command(args: &Args) -> Result<Map<String, J>, String> {
     head.insert("digest".into(), J::from(belief::digest_of(b).to_string()));
     for (k, v) in extra {
         head.insert(k, v);
+    }
+    if cold {
+        head.insert("cold".into(), J::Bool(true));
     }
     Ok(head)
 }

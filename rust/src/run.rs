@@ -172,6 +172,9 @@ pub fn decide_intmcp(problem: &Problem, args: &Args) -> Result<Map<String, J>, S
     }
     let mut row = row_head(problem, "intmcp", budget, seed, args.int("modeled", 0), args.int("particles", 0));
     row.insert("intmcp_variant".into(), J::from(variant));
+    if args.has("cold") {
+        return Err("ValueError: I-NTMCP stores no solutions that a cold decision could drop".into());
+    }
     let (end_token, end_diag) = (args.has("intmcp-end-token"), args.has("intmcp-end-diag"));
     if end_token {
         let domain = problem.json["domain"].as_str().unwrap();

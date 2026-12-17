@@ -40,6 +40,16 @@ enum Arm {
     Mcts(Box<Planner>),
 }
 
+impl Arm {
+    /// `Arm.searches()`: why the searches since the last call ended; our planner only (its arms are certified).
+    fn searches(&mut self) -> Option<J> {
+        match self {
+            Arm::Mcts(planner) => Some(planner.take_searches()),
+            _ => None,
+        }
+    }
+}
+
 enum Failure {
     /// An expected end: "Window" or "Collapsed".
     Ended(&'static str),
@@ -55,8 +65,8 @@ impl Arm {
             return Ok(Arm::Exact { bank: Box::new(bank), model, horizon });
         }
         let args = Args::parse(flags);
-        if ["ladder", "count-work", "intmcp-record", "intmcp-end-diag", "intmcp-refill"].iter().any(|f| args.has(f)) {
-            return Err("ValueError: An episode arm takes no ladder, work count, record or diagnostic".into());
+        if ["ladder", "count-work", "cold", "intmcp-record", "intmcp-end-diag", "intmcp-refill"].iter().any(|f| args.has(f)) {
+            return Err("ValueError: An episode arm takes no ladder, work count, cold start, record or diagnostic".into());
         }
         let budget = args.int("budget", 0) as usize;
         match args.get("planner") {
@@ -130,7 +140,7 @@ impl Arm {
             }
             Arm::Mcts(planner) => {
                 return match planner.decide() {
-                    Ok((policy, _, _)) => Ok(policy),
+                    Ok((policy, _, _, _)) => Ok(policy),
                     Err(e) => Err(self.status(e)),
                 };
             }
@@ -283,6 +293,9 @@ fn run_episode(domain: &str, level: usize, horizon: usize, steps: usize, flags: 
         let started = cpu_seconds();
         arm.update(joint[0], seen[0]).map_err(raised)?;
         start.insert("update_cpu_i".into(), J::from(cpu_seconds() - started));
+        if let Some(s) = arm.searches() {
+            start.insert("searches_i".into(), s);
+        }
         pending.push((joint[1], seen[1]));
     }
     out.push(start);
@@ -342,6 +355,9 @@ fn run_episode(domain: &str, level: usize, horizon: usize, steps: usize, flags: 
                 }
                 Err(Failure::Raised(text)) => return Err(text),
             }
+        }
+        if let Some(s) = arm.searches() {
+            row.insert("searches_i".into(), s);
         }
         row.insert("rss_mb".into(), J::from(rss_mb()));
         out.push(row);

@@ -17,7 +17,7 @@ from pathlib import Path
 
 from verify import same
 
-KEPT = Path(__file__).parent / "golden" / "data" / "episodes"
+KEPT = Path(os.environ["EPISODES_KEPT"]) if os.environ.get("EPISODES_KEPT") else Path(__file__).parent / "golden" / "data" / "episodes"  # EPISODES_KEPT: Python episodes of another commit
 NOT_COMPARED = {"decision_cpu_i", "update_cpu_i", "rss_mb", "total_cpu_seconds"}
 SETTING = {"uav": (2, 3), "wumpus3": (2, 2), "tiger-joint": (2, 3), "rc-cap3": (2, 5), "pe": (2, 3)}  # level, lookahead
 INTMCP = "--planner intmcp --budget 1000 --intmcp-variant rejection"

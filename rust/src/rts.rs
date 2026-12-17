@@ -132,6 +132,15 @@ impl Rts {
         Ok(r)
     }
 
+    /// `SolverBank.forget()`: every store emptied, the exact bottom level's included (results never change).
+    pub fn forget(&mut self) {
+        self.updates.clear();
+        self.advances.clear();
+        self.policies.clear();
+        self.rewards.clear();
+        self.exact.forget();
+    }
+
     fn rng(&self, labels: &str) -> PyRandom {
         PyRandom::from_text(&belief::digest_text(&format!("[{},{labels}]", self.seed)))
     }
@@ -482,11 +491,18 @@ pub fn decide(problem: &Problem, args: &Args) -> Result<Map<String, J>, String> 
         let b = rts.initial_belief(rows).map_err(|e| e.to_string())?;
         model = belief::model(&model.frame, Some(b));
     }
+    let cold = args.has("cold");
+    if cold {
+        row.insert("cold".into(), J::Bool(true));
+    }
     for &(action, observation) in &problem.history {
         match rts.update(&model, action, observation, Some(false)) {
             Ok(p) => model = belief::model(&model.frame, Some(p.belief)),
             Err(e) => return failure(&mut row, e),
         }
+    }
+    if cold {
+        rts.forget();
     }
     let started = cpu_seconds();
     let values = match rts.values(&model) {

@@ -4,7 +4,7 @@
 //!
 //! Under the gap rule the search draws nothing at random, so the search seed is never needed.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 use indexmap::IndexMap;
@@ -24,20 +24,70 @@ fn pmax(values: impl IntoIterator<Item = f64>) -> f64 {
 }
 
 
-fn intersect(a: (f64, f64), b: (f64, f64)) -> (f64, f64) {
-    (max(a.0, b.0), min(a.1, b.1))
-}
 
-/// `plausible_sets(bounds, tie)`: (certain & plausible, plausible), as flags per action.
-fn plausible_sets(bounds: &[(f64, f64)], tie: f64) -> (Vec<bool>, Vec<bool>) {
+/// `plausible_sets(bounds, tie, rounding)`: (certain & plausible, plausible), as flags per entry of `bounds`.
+fn plausible_sets(bounds: &[(f64, f64)], tie: f64, rounding: f64) -> Result<(Vec<bool>, Vec<bool>), Error> {
+    if !bounds.iter().all(|b| b.0 <= b.1 + rounding) {
+        return Err(Error::Other(format!("ArithmeticError: Some interval's lower end lies above its upper end: {bounds:?}")));
+    }
     let m_lo = pmax(bounds.iter().map(|b| b.0));
     let m_hi = pmax(bounds.iter().map(|b| b.1));
     let tau_plus = tie * max(max(1.0, m_lo.abs()), m_hi.abs());
     let tau_minus = if m_lo <= 0.0 && 0.0 <= m_hi { tie } else { tie * max(1.0, min(m_lo.abs(), m_hi.abs())) };
-    let plausible: Vec<bool> = bounds.iter().map(|b| b.1 >= m_lo - tau_plus).collect();
-    let certain: Vec<bool> = bounds.iter().zip(&plausible).map(|(b, &p)| b.0 >= m_hi - tau_minus && p).collect();
-    (certain, plausible)
+    let plausible: Vec<bool> = bounds.iter().map(|b| b.1 >= m_lo - tau_plus - rounding).collect();
+    let certain: Vec<bool> = bounds
+        .iter()
+        .enumerate()
+        .map(|(a, b)| {
+            plausible[a]
+                && b.0 >= m_hi - tau_minus
+                && bounds.iter().enumerate().all(|(other, o)| other == a || b.0 >= o.1 - tau_minus + rounding)
+        })
+        .collect();
+    Ok((certain, plausible))
 }
+
+/// `plausible_policy(bounds, tie, rounding)` over `(action, interval)` pairs: (uniform over the plausible ones, resolved, delta).
+fn plausible_policy(bounds: &[(usize, (f64, f64))], tie: f64, rounding: f64) -> Result<(Vec<(usize, f64)>, bool, f64), Error> {
+    let intervals: Vec<(f64, f64)> = bounds.iter().map(|b| b.1).collect();
+    let (certain, plausible) = plausible_sets(&intervals, tie, rounding)?;
+    let count = plausible.iter().filter(|&&p| p).count();
+    let policy = bounds.iter().zip(&plausible).filter(|x| *x.1).map(|(b, _)| (b.0, 1.0 / count as f64)).collect();
+    let n_certain = certain.iter().filter(|&&c| c).count();
+    Ok((policy, certain == plausible, 1.0 - (n_certain.max(1) as f64) / count as f64))
+}
+
+/// `policy.rounding_allowance(reward_bounds, gamma, depth)`.
+fn rounding_allowance(bounds: (f64, f64), gamma: f64, depth: usize) -> f64 {
+    let mut returns = 0.0;
+    for _ in 0..depth {
+        returns = 1.0 + gamma * returns;
+    }
+    2f64.powi(-45) * depth as f64 * pmax([bounds.0.abs(), bounds.1.abs()]) * returns
+}
+
+/// `chance_scoring.tighten(inherited, interval, gap)`: `interval` put inside `inherited`.
+fn tighten(inherited: (f64, f64), interval: (f64, f64), gap: f64) -> Result<(f64, f64), Error> {
+    let ((floor, ceiling), (lo, hi)) = (inherited, interval);
+    if lo > ceiling + gap || hi < floor - gap {
+        return Err(Error::Other(format!("ArithmeticError: Certified bounds crossed: [{lo}, {hi}] against [{floor}, {ceiling}]")));
+    }
+    Ok((min(max(lo, floor), ceiling), max(min(hi, ceiling), floor)))
+}
+
+/// `_tighten(cert, lo, hi)`: [lo, hi] put inside the interval the history has from its parent's belief.
+fn tighten_cert(plan: &Plan, cert: &mut Cert, lo: f64, hi: f64) -> Result<(), Error> {
+    let (lo, hi) = match (cert.lo, cert.hi) {
+        (Some(floor), Some(ceiling)) => tighten((floor, ceiling), (lo, hi), plan.gap)?,
+        _ => (lo, hi),
+    };
+    cert.lo = Some(lo);
+    cert.hi = Some(hi);
+    Ok(())
+}
+
+/// Stands for "a_j drawn from level 0's law" wherever an action of j indexes a kernel (`frontier_bounds.LEVEL0`).
+const LEVEL0: usize = usize::MAX;
 
 // ---------------------------------------------------------------- frontier bounds
 
@@ -67,6 +117,17 @@ struct Kernel {
 }
 
 impl Kernel {
+    fn flat(reward: f64, alive: Vec<(u32, f64)>, by_observation: IndexMap<u32, Vec<(u32, f64)>>) -> Kernel {
+        let observations = by_observation.keys().copied().collect();
+        let mut ends = Vec::with_capacity(by_observation.len());
+        let mut rows = Vec::new();
+        for group in by_observation.into_values() {
+            rows.extend(group);
+            ends.push(rows.len() as u32);
+        }
+        Kernel { reward, alive: alive.into_boxed_slice(), observations, ends: ends.into_boxed_slice(), rows: rows.into_boxed_slice() }
+    }
+
     fn groups(&self) -> impl Iterator<Item = (u32, &[(u32, f64)])> {
         self.observations.iter().enumerate().map(|(k, &o)| {
             let start = if k == 0 { 0 } else { self.ends[k - 1] as usize };
@@ -78,9 +139,11 @@ impl Kernel {
 /// `FrontierBounds` of one agent: the I-FIB state tables.
 struct Frontier {
     agent: usize,
+    /// The law of a level-0 opponent (`FrontierBounds.level0`), averaged instead of bounded.
+    level0: Option<Rc<[(usize, f64)]>>,
     kernels: FxHashMap<(u32, usize, usize), Rc<Kernel>>,
-    qbar: FxHashMap<(usize, u32), Rc<[f64]>>,
-    alpha: FxHashMap<(usize, u32), Rc<[f64]>>,
+    qbar: FxHashMap<(usize, u32, bool), Rc<[f64]>>,
+    alpha: FxHashMap<(usize, u32, bool), Rc<[f64]>>,
     nodes: FxHashMap<(u32, usize), Rc<NodeBounds>>,
 }
 
@@ -88,6 +151,11 @@ impl Frontier {
     fn kernel(&mut self, physics: &dyn Physics, state: u32, action: usize, other_action: usize) -> Rc<Kernel> {
         if let Some(k) = self.kernels.get(&(state, action, other_action)) {
             return k.clone();
+        }
+        if other_action == LEVEL0 {
+            let k = self.average_kernel(physics, state, action);
+            self.kernels.insert((state, action, LEVEL0), k.clone());
+            return k;
         }
         let mut joint = [0; 2];
         joint[self.agent] = action;
@@ -105,36 +173,52 @@ impl Frontier {
                 by_observation.entry(o).or_default().push((t.to, t.p * likelihood));
             }
         }
-        let observations = by_observation.keys().copied().collect();
-        let mut ends = Vec::with_capacity(by_observation.len());
-        let mut rows = Vec::new();
-        for group in by_observation.into_values() {
-            rows.extend(group);
-            ends.push(rows.len() as u32);
-        }
-        let k = Rc::new(Kernel {
-            reward: fsum(rewards),
-            alive: alive.into_boxed_slice(),
-            observations,
-            ends: ends.into_boxed_slice(),
-            rows: rows.into_boxed_slice(),
-        });
+        let k = Rc::new(Kernel::flat(fsum(rewards), alive, by_observation));
         self.kernels.insert((state, action, other_action), k.clone());
         k
     }
 
-    fn qbar(&mut self, physics: &dyn Physics, gamma: f64, r: usize, state: u32) -> Rc<[f64]> {
+    /// `_average_kernel(state, action)`: `_kernel` under level 0's law instead of one action of j.
+    fn average_kernel(&mut self, physics: &dyn Physics, state: u32, action: usize) -> Rc<Kernel> {
+        let mut rewards = Vec::new();
+        let mut alive: IndexMap<u32, Vec<f64>> = IndexMap::new();
+        let mut by_observation: IndexMap<u32, IndexMap<u32, Vec<f64>>> = IndexMap::new();
+        let law = self.level0.clone().expect("the law of level 0");
+        for &(other_action, probability) in law.iter() {
+            let k = self.kernel(physics, state, action, other_action);
+            rewards.push(probability * k.reward);
+            for &(s, mass) in k.alive.iter() {
+                alive.entry(s).or_default().push(probability * mass);
+            }
+            for (o, rows) in k.groups() {
+                let successors = by_observation.entry(o).or_default();
+                for &(s, mass) in rows {
+                    successors.entry(s).or_default().push(probability * mass);
+                }
+            }
+        }
+        let alive = alive.into_iter().map(|(s, terms)| (s, fsum(terms))).collect();
+        let by_observation = by_observation.into_iter().map(|(o, rows)| (o, rows.into_iter().map(|(s, terms)| (s, fsum(terms))).collect())).collect();
+        Rc::new(Kernel::flat(fsum(rewards), alive, by_observation))
+    }
+
+    /// What a table takes its extremes over: every action of j, or level 0's law alone.
+    fn laws(&self, physics: &dyn Physics, known: bool) -> Vec<usize> {
+        if known { vec![LEVEL0] } else { (0..physics.n_actions(1 - self.agent)).collect() }
+    }
+
+    fn qbar(&mut self, physics: &dyn Physics, gamma: f64, r: usize, state: u32, known: bool) -> Rc<[f64]> {
         let n = physics.n_actions(self.agent);
         if r == 0 {
             return vec![0.0; n].into();
         }
-        if let Some(q) = self.qbar.get(&(r, state)) {
+        if let Some(q) = self.qbar.get(&(r, state, known)) {
             return q.clone();
         }
         let mut values = Vec::with_capacity(n);
         for action in 0..n {
             let mut best = f64::NEG_INFINITY;
-            for other_action in 0..physics.n_actions(1 - self.agent) {
+            for other_action in self.laws(physics, known) {
                 let kernel = self.kernel(physics, state, action, other_action);
                 let mut groups = Vec::with_capacity(kernel.observations.len());
                 for (_, rows) in kernel.groups() {
@@ -142,7 +226,7 @@ impl Frontier {
                     for k in 0..n {
                         let mut terms = Vec::with_capacity(rows.len());
                         for &(s, w) in rows {
-                            terms.push(w * self.qbar(physics, gamma, r - 1, s)[k]);
+                            terms.push(w * self.qbar(physics, gamma, r - 1, s, known)[k]);
                         }
                         per_action.push(fsum(terms));
                     }
@@ -153,33 +237,33 @@ impl Frontier {
             values.push(best);
         }
         let q: Rc<[f64]> = values.into();
-        self.qbar.insert((r, state), q.clone());
+        self.qbar.insert((r, state, known), q.clone());
         q
     }
 
-    fn alpha_lo(&mut self, physics: &dyn Physics, gamma: f64, r: usize, state: u32) -> Rc<[f64]> {
+    fn alpha_lo(&mut self, physics: &dyn Physics, gamma: f64, r: usize, state: u32, known: bool) -> Rc<[f64]> {
         let n = physics.n_actions(self.agent);
         if r == 0 {
             return vec![0.0; n].into();
         }
-        if let Some(q) = self.alpha.get(&(r, state)) {
+        if let Some(q) = self.alpha.get(&(r, state, known)) {
             return q.clone();
         }
         let mut values = Vec::with_capacity(n);
         for k in 0..n {
             let mut worst = f64::INFINITY;
-            for other_action in 0..physics.n_actions(1 - self.agent) {
+            for other_action in self.laws(physics, known) {
                 let kernel = self.kernel(physics, state, k, other_action);
                 let mut terms = Vec::with_capacity(kernel.alive.len());
                 for &(s, t) in kernel.alive.iter() {
-                    terms.push(t * self.alpha_lo(physics, gamma, r - 1, s)[k]);
+                    terms.push(t * self.alpha_lo(physics, gamma, r - 1, s, known)[k]);
                 }
                 worst = min(worst, kernel.reward + gamma * fsum(terms));
             }
             values.push(worst);
         }
         let q: Rc<[f64]> = values.into();
-        self.alpha.insert((r, state), q.clone());
+        self.alpha.insert((r, state, known), q.clone());
         q
     }
 }
@@ -210,6 +294,14 @@ pub struct Bank {
     top: (usize, usize),
     policies: FxHashMap<u32, PolicyEntry>,
     unresolved: BTreeSet<usize>,
+    /// `charged_levels` and `_charge_readers` (`SolverBank.charge_unresolved`).
+    charged: BTreeSet<usize>,
+    readers: BTreeSet<usize>,
+    /// `_modeled_searches`: (level, reason) -> [searches, simulations, largest, at_budget]; `_modeled_solves`.
+    searches: BTreeMap<(usize, &'static str), [u64; 4]>,
+    solves: u64,
+    /// `_observation_orders`: {observation: position in `get_all_observations`} per agent.
+    orders: [Option<FxHashMap<u32, usize>>; 2],
     rewards: FxHashMap<u32, Rc<[f64]>>,
     laws: FxHashMap<(u32, usize), Rc<[(u32, f64)]>>,
     frontier: [Frontier; 2],
@@ -261,11 +353,13 @@ pub struct Tree {
     children: FxHashMap<(usize, usize, u32), usize>,
     model: Rc<Model>,
     simulations: usize,
+    /// The root's `visit_count`: the simulations that ran.
+    runs: usize,
 }
 
 impl Tree {
     fn new(model: Rc<Model>) -> Tree {
-        Tree { nodes: vec![Node::default()], children: FxHashMap::default(), model, simulations: 0 }
+        Tree { nodes: vec![Node::default()], children: FxHashMap::default(), model, simulations: 0, runs: 0 }
     }
 
     fn child(&self, node: usize, action: usize, observation: u32) -> Option<usize> {
@@ -297,14 +391,19 @@ struct Plan {
     agent: usize,
     n: usize,
     epsilon: f64,
-
+    /// `_rounding`: what rounding can explain in a set test.
+    rounding: f64,
+    /// `_gap`: how far two intervals of one value may miss each other.
+    gap: f64,
 }
 
 /// `ChanceScores`
 pub struct Scores {
     values: IndexMap<usize, f64>,
     exact: bool,
-    bounds: Vec<(f64, f64)>,
+    /// In the order of `ChanceScores.bounds`: evaluated actions first, then the untried ones.
+    bounds: IndexMap<usize, (f64, f64)>,
+    rounding: f64,
     heuristic_branches: usize,
     heuristic_mass: f64,
 }
@@ -316,13 +415,19 @@ struct Tally {
 
 impl Bank {
     fn new(physics: Rc<dyn Physics>, depth: usize, filter: FilterState, own: Config, lower: Config, top: (usize, usize)) -> Bank {
+        let level0 = |agent: usize| {
+            let n = physics.n_actions(1 - agent);
+            Some((0..n).map(|a| (a, 1.0 / n as f64)).collect::<Rc<[(usize, f64)]>>())
+        };
         let frontier = |agent| Frontier {
             agent,
+            level0: level0(agent),
             kernels: FxHashMap::default(),
             qbar: FxHashMap::default(),
             alpha: FxHashMap::default(),
             nodes: FxHashMap::default(),
         };
+        let frontier = [frontier(0), frontier(1)];
         Bank {
             physics,
             depth,
@@ -333,9 +438,14 @@ impl Bank {
             top,
             policies: FxHashMap::default(),
             unresolved: BTreeSet::new(),
+            charged: BTreeSet::new(),
+            readers: BTreeSet::new(),
+            searches: BTreeMap::new(),
+            solves: 0,
+            orders: [None, None],
             rewards: FxHashMap::default(),
             laws: FxHashMap::default(),
-            frontier: [frontier(0), frontier(1)],
+            frontier,
         }
     }
 
@@ -344,7 +454,9 @@ impl Bank {
         let (lo, hi) = (min(0.0, lo), max(0.0, hi));
         let steps: Vec<f64> = (0..self.depth).map(|step| pow(self.gamma, step as f64)).collect();
         let width = (hi - lo) * fsum(steps);
-        Plan { agent, n: self.physics.n_actions(agent), epsilon: 1e-9 * width }
+        let rounding = rounding_allowance(self.physics.reward_bounds(agent), self.gamma, self.depth);
+        let gap = if self.filter.compress.is_none() { rounding } else { f64::INFINITY };
+        Plan { agent, n: self.physics.n_actions(agent), epsilon: 1e-9 * width, rounding, gap }
     }
 
     // ------------------------------------------------------------ integrals
@@ -408,7 +520,13 @@ impl Bank {
                 }
             }
         }
-        let law: Rc<[(u32, f64)]> = terms.into_iter().map(|(o, w)| (o, fsum(w))).filter(|&(_, p)| p > 0.0).collect();
+        if self.orders[me].is_none() {
+            self.orders[me] = Some(physics.all_observations(me).iter().enumerate().map(|(k, &o)| (o, k)).collect());
+        }
+        let order = self.orders[me].as_ref().unwrap();
+        let mut keys: Vec<u32> = terms.keys().copied().collect();
+        keys.sort_by_key(|o| order[o]);
+        let law: Rc<[(u32, f64)]> = keys.into_iter().map(|o| (o, fsum(terms.swap_remove(&o).unwrap()))).filter(|&(_, p)| p > 0.0).collect();
         self.laws.insert((model.cid, action), law.clone());
         Ok(law)
     }
@@ -432,8 +550,13 @@ impl Bank {
             let physics = self.physics.clone();
             let mut weights: IndexMap<(u32, usize), Vec<f64>> = IndexMap::new();
             let b = model.belief.clone().unwrap();
+            let level0 = self.frontier[agent].level0.is_some();
             for (state, opponent, mass) in b.mass.iter() {
                 if physics.terminal(*state) {
+                    continue;
+                }
+                if level0 && opponent.frame.level == 0 {
+                    weights.entry((*state, LEVEL0)).or_default().push(*mass);
                     continue;
                 }
                 let law = belief::action_distribution(self, opponent)?;
@@ -446,22 +569,23 @@ impl Bank {
             let f = &mut self.frontier[agent];
             let (mut q_lo, mut q_hi, mut branches) = (vec![], vec![], vec![]);
             for action in 0..n {
-                let mut mu: IndexMap<u32, IndexMap<u32, Vec<f64>>> = IndexMap::new();
+                let mut mu: IndexMap<u32, IndexMap<(u32, bool), Vec<f64>>> = IndexMap::new();
                 for &((state, other_action), weight) in &weights {
                     if weight == 0.0 {
                         continue;
                     }
                     let kernel = f.kernel(&*physics, state, action, other_action);
+                    let known = other_action == LEVEL0;
                     for (o, rows) in kernel.groups() {
                         let target = mu.entry(o).or_default();
                         for &(following, mass) in rows {
-                            target.entry(following).or_default().push(weight * mass);
+                            target.entry((following, known)).or_default().push(weight * mass);
                         }
                     }
                 }
                 let mut rows: Vec<(u32, f64, f64)> = Vec::new();
                 for (o, posterior) in mu {
-                    let posterior: Vec<(u32, f64)> = posterior.into_iter().map(|(s, t)| (s, fsum(t))).collect();
+                    let posterior: Vec<((u32, bool), f64)> = posterior.into_iter().map(|(s, t)| (s, fsum(t))).collect();
                     if fsum(posterior.iter().map(|p| p.1)) <= 0.0 {
                         continue;
                     }
@@ -469,15 +593,15 @@ impl Bank {
                     let mut lo_k = Vec::with_capacity(n);
                     for k in 0..n {
                         let mut terms = Vec::with_capacity(posterior.len());
-                        for &(s, p) in &posterior {
-                            terms.push(p * f.qbar(&*physics, gamma, r - 1, s)[k]);
+                        for &((s, known), p) in &posterior {
+                            terms.push(p * f.qbar(&*physics, gamma, r - 1, s, known)[k]);
                         }
                         hi_k.push(fsum(terms));
                     }
                     for k in 0..n {
                         let mut terms = Vec::with_capacity(posterior.len());
-                        for &(s, p) in &posterior {
-                            terms.push(p * f.alpha_lo(&*physics, gamma, r - 1, s)[k]);
+                        for &((s, known), p) in &posterior {
+                            terms.push(p * f.alpha_lo(&*physics, gamma, r - 1, s, known)[k]);
                         }
                         lo_k.push(fsum(terms));
                     }
@@ -501,7 +625,9 @@ impl Bank {
         if let Some(e) = self.policies.get(&model.cid) {
             return Ok((e.policy.clone(), e.delta));
         }
+        self.solves += 1;
         let (policy, resolved, delta) = self.modeled_solution(model)?;
+        self.readers.insert(model.frame.level);
         if !resolved {
             self.unresolved.insert(model.frame.level);
         }
@@ -516,10 +642,85 @@ impl Bank {
             return Ok(0.0);
         }
         let (_, delta) = self.policy_entry(model)?;
-        if self.unresolved.iter().any(|&l| l < model.frame.level) {
-            return Ok(1.0);
+        Ok(if self.grounded_level(model.frame.level) { delta } else { 1.0 })
+    }
+
+    /// `grounded_level(level)`: no level below `level` is charged as unresolved.
+    fn grounded_level(&self, level: usize) -> bool {
+        self.charged.iter().all(|&c| c >= level)
+    }
+
+    /// `charge_unresolved()`: charge every level found unresolved; true when the computation must be repeated.
+    fn charge_unresolved(&mut self) -> bool {
+        let new: Vec<usize> = self.unresolved.difference(&self.charged).copied().collect();
+        self.charged = self.unresolved.clone();
+        if !new.iter().any(|&level| self.readers.iter().any(|&reader| reader > level)) {
+            return false;
         }
-        Ok(delta)
+        self.clear_caches();
+        true
+    }
+
+    /// `count_search(level, reason, simulations, budget)`
+    fn count_search(&mut self, level: usize, reason: &'static str, simulations: u64, budget: u64) {
+        let row = self.searches.entry((level, reason)).or_insert([0; 4]);
+        row[0] += 1;
+        row[1] += simulations;
+        row[2] = row[2].max(simulations);
+        row[3] += (simulations == budget) as u64;
+    }
+
+    /// `SolverBank.take_searches()`: ("modeled" rows sorted by level and reason, "solves").
+    fn take_searches(&mut self) -> (J, J) {
+        let counted = std::mem::take(&mut self.searches);
+        let solves = std::mem::take(&mut self.solves);
+        let modeled = counted
+            .into_iter()
+            .map(|((level, reason), [searches, simulations, largest, at_budget])| {
+                serde_json::json!({"level": level, "reason": reason, "searches": searches, "simulations": simulations,
+                                   "largest": largest, "at_budget": at_budget})
+            })
+            .collect();
+        (J::Array(modeled), J::from(solves))
+    }
+
+    /// `_stop_reason(node, budget, settled, bounds, widened)`: why the search ended, the first label that applies.
+    fn stop_reason(&self, plan: &Plan, tree: &Tree, budget: usize, settled: bool, bounds: &[(usize, (f64, f64))], widened: &[(usize, (f64, f64))]) -> Result<&'static str, Error> {
+        if settled {
+            return Ok("settled");
+        }
+        if !self.resolved(plan, tree, 0)? {
+            return Ok(if tree.runs == budget { "budget" } else { "width" });
+        }
+        for (reason, intervals) in [("rounding", widened), ("inherited", bounds)] {
+            let ordered: Vec<(f64, f64)> = intervals.iter().map(|&(_, (a, b))| (min(a, b), max(a, b))).collect();
+            let (certain, plausible) = plausible_sets(&ordered, TIE_TOLERANCE, 0.0)?;
+            if certain == plausible {
+                return Ok(reason);
+            }
+        }
+        Ok("closed")
+    }
+
+    /// `SolverBank.forget()`: every store and table emptied (a cold decision); unresolved and charged levels stay.
+    fn forget(&mut self) {
+        for f in self.frontier.iter_mut() {
+            f.kernels.clear();
+            f.qbar.clear();
+            f.alpha.clear();
+        }
+        self.clear_caches();
+    }
+
+    /// `clear_caches()`: drop what depends on the modeled solutions (unresolved levels are kept).
+    fn clear_caches(&mut self) {
+        self.policies.clear();
+        self.filter.clear();
+        self.rewards.clear();
+        self.laws.clear();
+        for f in self.frontier.iter_mut() {
+            f.nodes.clear();
+        }
     }
 
     fn config_of(&self, model: &Model) -> Config {
@@ -547,14 +748,12 @@ impl Bank {
         for simulations in checkpoints {
             let scores = self.grow(&plan, &mut tree, simulations)?;
             let deviation = self.deviation_bound(&plan, &tree, 0, &tree.model.clone())?;
-            let widened: Vec<(f64, f64)> = (0..plan.n).map(|a| (scores.bounds[a].0 - deviation[a], scores.bounds[a].1 + deviation[a])).collect();
-            let (certain, plausible) = plausible_sets(&widened, TIE_TOLERANCE);
-            let count = plausible.iter().filter(|&&p| p).count();
-            let policy: Vec<(usize, f64)> = (0..plan.n).filter(|&a| plausible[a]).map(|a| (a, 1.0 / count as f64)).collect();
-            let n_certain = certain.iter().filter(|&&c| c).count();
-            let delta = 1.0 - (n_certain.max(1) as f64) / count as f64;
-            let resolved = certain == plausible;
+            let widened: Vec<(usize, (f64, f64))> = (0..plan.n).map(|a| (a, (scores.bounds[&a].0 - deviation[a], scores.bounds[&a].1 + deviation[a]))).collect();
+            let (policy, resolved, delta) = plausible_policy(&widened, TIE_TOLERANCE, plan.rounding)?;
             if resolved || simulations == cap {
+                let bounds: Vec<(usize, (f64, f64))> = scores.bounds.iter().map(|(&a, &b)| (a, b)).collect();
+                let reason = self.stop_reason(&plan, &tree, cap, resolved, &bounds, &widened)?;
+                self.count_search(model.frame.level, reason, tree.runs as u64, cap as u64);
                 return Ok((policy, resolved, delta));
             }
         }
@@ -570,27 +769,28 @@ impl Bank {
         }
         let model = tree.model.clone();
         for _ in tree.simulations..simulations {
-            if self.resolved(plan, tree, 0) {
+            if self.resolved(plan, tree, 0)? {
                 break;
             }
             self.simulate(plan, tree, 0, 0, &model)?;
+            tree.runs += 1;
         }
         tree.simulations = simulations;
         self.score_tree(plan, tree, &model)
     }
 
-    fn resolved(&self, plan: &Plan, tree: &Tree, node: usize) -> bool {
-        let Some(cert) = &tree.nodes[node].cert else { return false };
+    fn resolved(&self, plan: &Plan, tree: &Tree, node: usize) -> Result<bool, Error> {
+        let Some(cert) = &tree.nodes[node].cert else { return Ok(false) };
         if !cert.expanded {
-            return false;
+            return Ok(false);
         }
         let closed = (0..plan.n).filter(|&a| !cert.pruned[a]).all(|a| cert.q_hi[a] - cert.q_lo[a] <= plan.epsilon);
         if cert.solved && closed {
-            return true;
+            return Ok(true);
         }
         let bounds: Vec<(f64, f64)> = (0..plan.n).map(|a| (cert.q_lo[a], cert.q_hi[a])).collect();
-        let (certain, plausible) = plausible_sets(&bounds, TIE_TOLERANCE);
-        certain == plausible
+        let (certain, plausible) = plausible_sets(&bounds, TIE_TOLERANCE, plan.rounding)?;
+        Ok(certain == plausible)
     }
 
     /// `_simulate_certified` (the gap rule).
@@ -600,18 +800,18 @@ impl Bank {
             self.expand(plan, tree, node, model, remaining)?;
         }
         let solved = tree.nodes[node].cert.as_ref().unwrap().solved;
-        if solved && (depth > 0 || self.resolved(plan, tree, node)) {
+        if solved && (depth > 0 || self.resolved(plan, tree, node)?) {
             return Ok(tree.nodes[node].cert.as_ref().unwrap().lo.unwrap());
         }
         self.directed_step(plan, tree, node, depth, model)
     }
 
-    fn directed_action(&self, plan: &Plan, cert: &Cert, depth: usize) -> usize {
+    fn directed_action(&self, plan: &Plan, cert: &Cert, depth: usize) -> Result<usize, Error> {
         let width = |a: usize| cert.q_hi[a] - cert.q_lo[a];
         let mut candidates: Vec<usize> = (0..plan.n).filter(|&a| !cert.pruned[a]).collect();
         if depth == 0 {
             let bounds: Vec<(f64, f64)> = (0..plan.n).map(|a| (cert.q_lo[a], cert.q_hi[a])).collect();
-            let (_, plausible) = plausible_sets(&bounds, TIE_TOLERANCE);
+            let (_, plausible) = plausible_sets(&bounds, TIE_TOLERANCE, plan.rounding)?;
             let unsettled: Vec<usize> = (0..plan.n).filter(|&a| plausible[a] && width(a) > plan.epsilon).collect();
             if !unsettled.is_empty() {
                 candidates = unsettled;
@@ -619,12 +819,12 @@ impl Bank {
         }
         let best = pmax(candidates.iter().map(|&a| cert.q_hi[a]));
         let tied: Vec<usize> = candidates.into_iter().filter(|&a| cert.q_hi[a] == best).collect();
-        tied[argmax(tied.iter().map(|&a| width(a))).unwrap()]
+        Ok(tied[argmax(tied.iter().map(|&a| width(a))).unwrap()])
     }
 
     fn directed_step(&mut self, plan: &Plan, tree: &mut Tree, node: usize, depth: usize, model: &Rc<Model>) -> Result<f64, Error> {
         let remaining = self.depth - depth;
-        let action = self.directed_action(plan, tree.nodes[node].cert.as_ref().unwrap(), depth);
+        let action = self.directed_action(plan, tree.nodes[node].cert.as_ref().unwrap(), depth)?;
         let law = tree.nodes[node].cert.as_ref().unwrap().law[action].clone();
         let mut best: Option<(u32, f64)> = None;
         {
@@ -701,8 +901,7 @@ impl Bank {
             }
             let value = pmax(tree.nodes[node].action_values.values().copied());
             let cert = tree.nodes[node].cert.as_mut().unwrap();
-            cert.lo = Some(value);
-            cert.hi = Some(value);
+            tighten_cert(plan, cert, value, value)?;
             cert.solved = true;
             return Ok(());
         }
@@ -711,12 +910,16 @@ impl Bank {
             law.push(self.continuation_law(model, a)?);
         }
         tree.nodes[node].cert.as_mut().unwrap().law = law;
-        self.prune(plan, tree.nodes[node].cert.as_mut().unwrap());
+        self.prune(plan, tree.nodes[node].cert.as_mut().unwrap())?;
         if remaining == 2 {
+            let cert = tree.nodes[node].cert.as_ref().unwrap();
+            if (0..plan.n).filter(|&a| !cert.pruned[a]).all(|a| cert.q_lo[a] == cert.q_hi[a]) {
+                // Every opponent is at level 0: the bounds are the exact values already.
+                return self.close(plan, &mut tree.nodes[node]);
+            }
             return self.exact_tail(plan, tree, node, model);
         }
-        self.close(plan, &mut tree.nodes[node]);
-        Ok(())
+        self.close(plan, &mut tree.nodes[node])
     }
 
     /// `exact_two_step(model, action, ...)`
@@ -748,30 +951,29 @@ impl Bank {
         }
         let cert = tree.nodes[node].cert.as_mut().unwrap();
         let best = pmax((0..plan.n).filter(|&a| !cert.pruned[a]).map(|a| cert.q_lo[a]));
-        cert.lo = Some(best);
-        cert.hi = Some(best);
+        tighten_cert(plan, cert, best, best)?;
         cert.solved = true;
         Ok(())
     }
 
     /// `_prune` under the gap rule: actions the stop test no longer counts as possibly optimal.
-    fn prune(&self, plan: &Plan, cert: &mut Cert) {
+    fn prune(&self, plan: &Plan, cert: &mut Cert) -> Result<(), Error> {
         let bounds: Vec<(f64, f64)> = (0..plan.n).map(|a| (cert.q_lo[a], cert.q_hi[a])).collect();
-        let (_, plausible) = plausible_sets(&bounds, TIE_TOLERANCE);
+        let (_, plausible) = plausible_sets(&bounds, TIE_TOLERANCE, plan.rounding)?;
         for a in 0..plan.n {
             if !plausible[a] {
                 cert.pruned[a] = true;
             }
         }
+        Ok(())
     }
 
     /// `_close(node)`
-    fn close(&self, plan: &Plan, node: &mut Node) {
+    fn close(&self, plan: &Plan, node: &mut Node) -> Result<(), Error> {
         let cert = node.cert.as_mut().unwrap();
         let lo = pmax(cert.q_lo.iter().copied());
         let hi = pmax(cert.q_hi.iter().copied());
-        cert.lo = Some(cert.lo.map_or(lo, |x| max(x, lo)));
-        cert.hi = Some(cert.hi.map_or(hi, |x| min(x, hi)));
+        tighten_cert(plan, cert, lo, hi)?;
         if cert.hi.unwrap() - cert.lo.unwrap() <= plan.epsilon {
             cert.solved = true;
             for a in 0..plan.n {
@@ -780,6 +982,7 @@ impl Bank {
                 }
             }
         }
+        Ok(())
     }
 
     /// `_refresh(node, model, action)`
@@ -804,10 +1007,9 @@ impl Bank {
         }
         let n = &mut tree.nodes[node];
         let cert = n.cert.as_mut().unwrap();
-        cert.q_lo[action] = max(cert.q_lo[action], reward + gamma * fsum(lows));
-        cert.q_hi[action] = min(cert.q_hi[action], reward + gamma * fsum(highs));
-        self.prune(plan, cert);
-        self.close(plan, n);
+        (cert.q_lo[action], cert.q_hi[action]) = tighten((cert.q_lo[action], cert.q_hi[action]), (reward + gamma * fsum(lows), reward + gamma * fsum(highs)), plan.gap)?;
+        self.prune(plan, cert)?;
+        self.close(plan, n)?;
         let cert = n.cert.as_ref().unwrap();
         for (&a, value) in n.action_values.iter_mut() {
             *value = min(max(*value, cert.q_lo[a]), cert.q_hi[a]);
@@ -837,24 +1039,23 @@ impl Bank {
             let rewards = self.expected_rewards(model)?;
             for a in 0..plan.n {
                 if !intervals.contains_key(&a) {
-                    let i = self.untried_interval(tree, 0, model, self.depth, a, rewards[a], &span)?;
+                    let i = self.untried_interval(plan, tree, 0, model, self.depth, a, rewards[a], &span)?;
                     intervals.insert(a, i);
                 }
             }
         }
-        let bounds = (0..plan.n).map(|a| intervals[&a]).collect();
-        Ok(Scores { values, exact, bounds, heuristic_branches: tally.heuristic_branches, heuristic_mass: fsum(tally.heuristic_mass) })
+        Ok(Scores { values, exact, bounds: intervals, rounding: plan.rounding, heuristic_branches: tally.heuristic_branches, heuristic_mass: fsum(tally.heuristic_mass) })
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn untried_interval(&mut self, tree: &Tree, node: usize, model: &Rc<Model>, remaining: usize, action: usize, reward: f64, span: &(Vec<f64>, Vec<f64>)) -> Result<(f64, f64), Error> {
+    fn untried_interval(&mut self, plan: &Plan, tree: &Tree, node: usize, model: &Rc<Model>, remaining: usize, action: usize, reward: f64, span: &(Vec<f64>, Vec<f64>)) -> Result<(f64, f64), Error> {
         let mut interval = (reward + self.gamma * min(0.0, span.0[remaining - 1]), reward + self.gamma * max(0.0, span.1[remaining - 1]));
         let nb = self.node_bounds(model, remaining)?;
-        interval = intersect(interval, (nb.q_lo[action], nb.q_hi[action]));
+        interval = tighten(interval, (nb.q_lo[action], nb.q_hi[action]), plan.gap)?;
         if let Some(cert) = &tree.nodes[node].cert
             && cert.expanded
         {
-            interval = intersect(interval, (cert.q_lo[action], cert.q_hi[action]));
+            interval = tighten((cert.q_lo[action], cert.q_hi[action]), interval, plan.gap)?;
         }
         Ok(interval)
     }
@@ -869,17 +1070,19 @@ impl Bank {
         if let Some(cert) = &n.cert
             && cert.solved
         {
-            return Ok((cert.lo.unwrap(), true, (cert.lo.unwrap(), cert.hi.unwrap())));
+            // Closed is not yet exact: the value is exact only if rounding explains the width.
+            let (lo, hi) = (cert.lo.unwrap(), cert.hi.unwrap());
+            return Ok((lo, hi - lo <= plan.rounding, (lo, hi)));
         }
         if n.action_values.is_empty() {
             let rollout = n.rollout_value.expect("History node has neither action nor rollout estimates");
             let mut interval = (span.0[remaining], span.1[remaining]);
             let nb = self.node_bounds(model, remaining)?;
-            interval = intersect(interval, (pmax(nb.q_lo.iter().copied()), pmax(nb.q_hi.iter().copied())));
+            interval = tighten(interval, (pmax(nb.q_lo.iter().copied()), pmax(nb.q_hi.iter().copied())), plan.gap)?;
             if let Some(cert) = &n.cert
                 && let Some(lo) = cert.lo
             {
-                interval = intersect(interval, (lo, cert.hi.unwrap()));
+                interval = tighten((lo, cert.hi.unwrap()), interval, plan.gap)?;
             }
             let value = min(max(rollout, interval.0), interval.1);
             return Ok((value, false, interval));
@@ -890,7 +1093,7 @@ impl Bank {
         let rewards = self.expected_rewards(model)?;
         for a in 0..plan.n {
             if !intervals.contains_key(&a) {
-                let i = self.untried_interval(tree, node, model, remaining, a, rewards[a], span)?;
+                let i = self.untried_interval(plan, tree, node, model, remaining, a, rewards[a], span)?;
                 lows.push(i.0);
                 highs.push(i.1);
             }
@@ -899,7 +1102,7 @@ impl Bank {
         if let Some(cert) = &tree.nodes[node].cert
             && let Some(lo) = cert.lo
         {
-            interval = intersect(interval, (lo, cert.hi.unwrap()));
+            interval = tighten((lo, cert.hi.unwrap()), interval, plan.gap)?;
         }
         Ok((pmax(values.values().copied()), exact, interval))
     }
@@ -917,12 +1120,19 @@ impl Bank {
         let n = &tree.nodes[node];
         let mut exact = n.action_values.len() == plan.n;
         let nb = if remaining > 2 { Some(self.node_bounds(model, remaining)?) } else { None };
+        // `_Ctx.closed_values`: the actions whose value the tables of a level-0 opponent already give.
+        let mut closed: FxHashMap<usize, f64> = FxHashMap::default();
+        if remaining == 2 && self.frontier[plan.agent].level0.is_some() {
+            let nb = self.node_bounds(model, remaining)?;
+            closed = (0..plan.n).filter(|&a| nb.q_lo[a] == nb.q_hi[a]).map(|a| (a, nb.q_lo[a])).collect();
+        }
         let (mut values, mut intervals) = (IndexMap::new(), IndexMap::new());
         let evaluated: Vec<usize> = n.action_values.keys().copied().collect();
         for action in evaluated {
-            if gamma == 0.0 {
-                values.insert(action, rewards[action]);
-                intervals.insert(action, (rewards[action], rewards[action]));
+            if gamma == 0.0 || closed.contains_key(&action) {
+                let value = closed.get(&action).copied().unwrap_or(rewards[action]);
+                values.insert(action, value);
+                intervals.insert(action, (value, value));
                 continue;
             }
             let law = self.continuation_law(model, action)?;
@@ -949,7 +1159,7 @@ impl Bank {
                     && !cc.expanded
                 {
                     // `_frontier_child`
-                    let interval = intersect((span.0[remaining - 1], span.1[remaining - 1]), (cc.lo.unwrap(), cc.hi.unwrap()));
+                    let interval = tighten((cc.lo.unwrap(), cc.hi.unwrap()), (span.0[remaining - 1], span.1[remaining - 1]), plan.gap)?;
                     let rollout = tree.nodes[c].rollout_value.expect("a frontier's estimate");
                     let value = min(max(rollout, interval.0), interval.1);
                     terms.push(p * value);
@@ -974,7 +1184,7 @@ impl Bank {
             if let Some(cert) = &tree.nodes[node].cert
                 && cert.expanded
             {
-                interval = intersect(interval, (cert.q_lo[action], cert.q_hi[action]));
+                interval = tighten((cert.q_lo[action], cert.q_hi[action]), interval, plan.gap)?;
             }
             intervals.insert(action, interval);
             let value = rewards[action] + gamma * fsum(terms);
@@ -987,7 +1197,7 @@ impl Bank {
 
     /// `deviation_bound(root, model, depth, ...)`: {a: Delta(a)}.
     fn deviation_bound(&mut self, plan: &Plan, tree: &Tree, root: usize, model: &Rc<Model>) -> Result<Vec<f64>, Error> {
-        if self.unresolved.is_empty() {
+        if self.grounded_level(model.frame.level) {
             return Ok(vec![0.0; plan.n]);
         }
         let b = model.belief.clone().unwrap();
@@ -1091,7 +1301,7 @@ fn build(bank: &Bank, physics: &Rc<dyn Physics>, level: usize) -> Result<Rc<Mode
 }
 
 const CERTIFIED: [(&str, &str); 9] = [
-    ("frontier_bounds", "\"ifib\""),
+    ("frontier_bounds", "\"ifib-level0\""),
     ("scoring", "\"pw\""),
     ("exact_tail", "true"),
     ("prune", "true"),
@@ -1106,10 +1316,23 @@ fn certified_json() -> Map<String, J> {
     CERTIFIED.iter().map(|(k, v)| (k.to_string(), serde_json::from_str(v).unwrap())).collect()
 }
 
+/// `policy.decision_policy(scores)`: (the law of a real decision, settled).
+fn decision_policy(scores: &Scores) -> Result<(Vec<(usize, f64)>, bool), Error> {
+    let bounds: Vec<(usize, (f64, f64))> = scores.bounds.iter().map(|(&a, &b)| (a, b)).collect();
+    let (policy, settled, _) = plausible_policy(&bounds, TIE_TOLERANCE, scores.rounding)?;
+    if settled {
+        return Ok((policy, true));
+    }
+    let values: Vec<(usize, f64)> = scores.values.iter().map(|(&a, &v)| (a, v)).collect();
+    Ok((greedy_policy(&values, if scores.exact { TIE_TOLERANCE } else { 0.0 }), false))
+}
+
 /// A live planner for i: the bank and i's model.
 pub struct Planner {
     pub bank: Bank,
     pub model: Rc<Model>,
+    /// `_root_searches`: (simulations, reason) of every search of a real decision since the last `take_searches`.
+    root_searches: Vec<(usize, &'static str)>,
 }
 
 impl Planner {
@@ -1120,28 +1343,49 @@ impl Planner {
         let lower = Config { simulations: cap, modeled_simulations: cap, pilot: Some(50.min(cap)) };
         let bank = Bank::new(physics.clone(), horizon, filter, own, lower, (0, level));
         let model = build(&bank, &physics, level).map_err(|e| e.to_string())?;
-        Ok(Planner { bank, model })
+        Ok(Planner { bank, model, root_searches: Vec::new() })
     }
 
+    /// `take_searches()`: {"root": [[simulations, reason], ...], "modeled": [...], "solves": n}.
+    pub fn take_searches(&mut self) -> J {
+        let root = std::mem::take(&mut self.root_searches);
+        let (modeled, solves) = self.bank.take_searches();
+        serde_json::json!({"root": root.into_iter().map(|(s, r)| serde_json::json!([s, r])).collect::<Vec<_>>(), "modeled": modeled, "solves": solves})
+    }
+
+    /// `update_root`: the update repeated while it finds a newly unresolved level below a solution it used.
     pub fn update(&mut self, action: usize, observation: u32) -> Result<(), Error> {
-        let p = belief::update(&mut self.bank, &self.model, action, observation, Some(false))?;
-        self.model = belief::model(&self.model.frame, Some(p.belief));
-        Ok(())
+        loop {
+            let p = belief::update(&mut self.bank, &self.model, action, observation, Some(false))?;
+            if !self.bank.charge_unresolved() {
+                self.model = belief::model(&self.model.frame, Some(p.belief));
+                return Ok(());
+            }
+        }
     }
 
     /// `policy_for(model)` of i's own planner: (policy, scores, the tree's deviation bound).
-    pub fn decide(&mut self) -> Result<(Vec<(usize, f64)>, Scores, Tree), Error> {
+    pub fn decide(&mut self) -> Result<(Vec<(usize, f64)>, bool, Scores, Tree), Error> {
         let model = self.model.clone();
         let b = model.belief.clone().unwrap();
         if b.mass.iter().any(|a| self.bank.physics.terminal(a.0)) {
             return Err(Error::Other("ValueError: Condition on public continuation before requesting a policy".into()));
         }
         let plan = self.bank.plan(0);
-        let mut tree = Tree::new(model);
-        let scores = self.bank.grow(&plan, &mut tree, self.bank.own.simulations)?;
-        let values: Vec<(usize, f64)> = scores.values.iter().map(|(&a, &v)| (a, v)).collect();
-        let policy = greedy_policy(&values, if scores.exact { TIE_TOLERANCE } else { 0.0 });
-        Ok((policy, scores, tree))
+        let (scores, tree) = loop {
+            let mut tree = Tree::new(model.clone());
+            let scores = self.bank.grow(&plan, &mut tree, self.bank.own.simulations)?;
+            // `_count_root`
+            let (_, settled) = decision_policy(&scores)?;
+            let bounds: Vec<(usize, (f64, f64))> = scores.bounds.iter().map(|(&a, &b)| (a, b)).collect();
+            let reason = self.bank.stop_reason(&plan, &tree, self.bank.own.simulations, settled, &bounds, &bounds)?;
+            self.root_searches.push((tree.runs, reason));
+            if !self.bank.charge_unresolved() {
+                break (scores, tree);
+            }
+        };
+        let (policy, settled) = decision_policy(&scores)?;
+        Ok((policy, settled, scores, tree))
     }
 }
 
@@ -1195,33 +1439,54 @@ pub fn decide(problem: &Problem, args: &Args) -> Result<Map<String, J>, String> 
     modeled_options.insert("modeled_prediction".into(), J::from("plausible"));
     modeled_options.extend(certified_json());
     row.insert("modeled_options".into(), J::Object(modeled_options));
-    let failure = |row: &mut Map<String, J>, e: Error| -> Result<Map<String, J>, String> {
-        match e {
-            Error::Unsupported(text) => {
-                row.insert("failure".into(), J::from(text));
-                row.insert("loss".into(), J::Null);
-                Ok(row.clone())
-            }
-            other => Err(other.to_string()),
-        }
-    };
+    // `--planner-cache`: the size of the stores (memory against CPU, never a result), recorded only when not the default.
+    let planner_cache = args.int("planner-cache", 4096);
+    if planner_cache != 4096 {
+        row.insert("planner_cache".into(), J::from(planner_cache));
+    }
     let mut planner = Planner::new(physics.clone(), problem.level, problem.horizon, budget as usize, modeled as usize, particles as usize, seed)?;
     if let Some((m_count, w0)) = wide {
         let rows = crate::exact::prior_rows(&physics, m_count, w0);
         let b = planner.bank.filter.initial_belief(rows).map_err(|e| e.to_string())?;
         planner.model = belief::model(&planner.model.frame, Some(b));
     }
+    let cold = args.has("cold");
+    if cold {
+        row.insert("cold".into(), J::Bool(true));
+    }
+    // The phases of the row's `searches`: "updates" (the replay), then "decision".
+    let mut searches = Map::new();
+    let failure = |row: &mut Map<String, J>, e: Error, phase: &str, started: f64, planner: &mut Planner, mut searches: Map<String, J>| -> Result<Map<String, J>, String> {
+        match e {
+            Error::Unsupported(text) => {
+                row.insert("failure".into(), J::from(text));
+                row.insert("loss".into(), J::Null);
+                row.insert("failed_in".into(), J::from(phase));
+                row.insert("failed_cpu_seconds".into(), J::from(cpu_seconds() - started));
+                searches.insert(phase.into(), planner.take_searches());
+                row.insert("searches".into(), J::Object(searches));
+                Ok(row.clone())
+            }
+            other => Err(other.to_string()),
+        }
+    };
+    let started = cpu_seconds();
     for &(a, o) in &problem.history {
         if let Err(e) = planner.update(a, o) {
-            return failure(&mut row, e);
+            return failure(&mut row, e, "updates", started, &mut planner, searches);
         }
     }
+    searches.insert("updates".into(), planner.take_searches());
+    if cold {
+        planner.bank.forget();
+    }
     let started = cpu_seconds();
-    let (policy, scores, tree) = match planner.decide() {
+    let (policy, settled, scores, tree) = match planner.decide() {
         Ok(x) => x,
-        Err(e) => return failure(&mut row, e),
+        Err(e) => return failure(&mut row, e, "decision", started, &mut planner, searches),
     };
     let cpu = cpu_seconds() - started;
+    searches.insert("decision".into(), planner.take_searches());
     if std::env::var_os("IPOMCP_MEMSTATS").is_some() {
         let b = &planner.bank;
         let f = &b.frontier;
@@ -1248,19 +1513,20 @@ pub fn decide(problem: &Problem, args: &Args) -> Result<Map<String, J>, String> 
     row.insert("cpu_seconds".into(), J::from(cpu));
     row.insert("root_support".into(), J::from(planner.model.belief.as_ref().unwrap().mass.len()));
     row.insert("exact_root".into(), J::Bool(scores.exact));
+    row.insert("settled".into(), J::Bool(settled));
     let pair = |b: (f64, f64)| J::Array(vec![J::from(b.0), J::from(b.1)]);
     let names = |a: usize| p.action_name(0, a).to_string();
-    row.insert("bounds".into(), J::Object(scores.bounds.iter().enumerate().map(|(a, &b)| (names(a), pair(b))).collect()));
-    row.insert("bound_width".into(), J::from(pmax(scores.bounds.iter().map(|b| b.1 - b.0))));
+    row.insert("bounds".into(), J::Object(scores.bounds.iter().map(|(&a, &b)| (names(a), pair(b))).collect()));
+    row.insert("bound_width".into(), J::from(pmax(scores.bounds.values().map(|b| b.1 - b.0))));
+    row.insert("rounding".into(), J::from(scores.rounding));
     row.insert("heuristic_branches".into(), J::from(scores.heuristic_branches));
     row.insert("heuristic_mass".into(), J::from(scores.heuristic_mass));
+    row.insert("searches".into(), J::Object(searches));
     let plan = planner.bank.plan(0);
     let model = planner.model.clone();
-    let deviation = match planner.bank.deviation_bound(&plan, &tree, 0, &model) {
-        Ok(d) => d,
-        Err(e) => return failure(&mut row, e),
-    };
-    let widened: Vec<(f64, f64)> = scores.bounds.iter().zip(&deviation).map(|(b, d)| (b.0 - d, b.1 + d)).collect();
+    // Outside the decision's try in Python: an error here ends the program.
+    let deviation = planner.bank.deviation_bound(&plan, &tree, 0, &model).map_err(|e| e.to_string())?;
+    let widened: Vec<(f64, f64)> = (0..plan.n).map(|a| (scores.bounds[&a].0 - deviation[a], scores.bounds[&a].1 + deviation[a])).collect();
     row.insert("deviation".into(), J::Object(deviation.iter().enumerate().map(|(a, &d)| (names(a), J::from(d))).collect()));
     row.insert("bounds_widened".into(), J::Object(widened.iter().enumerate().map(|(a, &b)| (names(a), pair(b))).collect()));
     row.insert("model_certified".into(), J::Bool(planner.bank.unresolved.is_empty()));
@@ -1269,7 +1535,8 @@ pub fn decide(problem: &Problem, args: &Args) -> Result<Map<String, J>, String> 
         let value = |a: usize| q.iter().find(|(k, _)| k == p.action_name(0, a)).unwrap().1;
         let contains = |bounds: &[(f64, f64)]| bounds.iter().enumerate().all(|(a, b)| b.0 - 1e-9 <= value(a) && value(a) <= b.1 + 1e-9);
         row.insert("bounds_widened_contain_reference".into(), J::Bool(contains(&widened)));
-        row.insert("bounds_contain_reference".into(), J::Bool(contains(&scores.bounds)));
+        let bounds: Vec<(f64, f64)> = (0..plan.n).map(|a| scores.bounds[&a]).collect();
+        row.insert("bounds_contain_reference".into(), J::Bool(contains(&bounds)));
     }
     Ok(row)
 }

@@ -105,3 +105,17 @@ Package 3.
 - port/verify.py takes a job table (a .tsv path below the stored results): flags from the command, OUT as the stored row; a row without
   a stored row counts as different; PASSED lines carry the binary's SHA-256 (first 16 hex digits).
 - After the rerun reaches mcts_uav it is stopped (old code of our planner, superseded by 0c3c3a9).
+
+## Dec 17, 08:20
+
+- I-NTMCP part of b523288 committed alone as 4c9dd59 (LOG 07:53); the owner builds the curves' binary from it.
+- Our planner now follows main 78dc2cf (0c3c3a9 + b523288 + ec027c5 + cd64d58 + 78dc2cf): the 0c3c3a9 parts listed above, plus the
+  row field searches (root, modeled, solves per phase: updates, decision; why each search ended), --cold for mcts, rts and reference
+  (every store emptied after the replay; "cold": true), failed_in / failed_cpu_seconds / searches on a lost belief, searches_i in
+  episode rows, the residual test fsum(p..., -1) within 2^-52, and episode arms refusing --cold. Not ported: --ladder and --count-work
+  (refused, as before).
+- Checks: level0_law_20261217/jobs_ab.tsv ":new:" rows (0c3c3a9) 2,492 of 2,492 equal (searches and failed_in allowed as new fields);
+  Python 78dc2cf exported to the scratchpad (py78/src) against the port on 100 sampled A/B rows (half --cold) and 76 cold rows of
+  IPF, reference and mcts lists: all equal, key order included; episodes 48 of 48 against Python 78dc2cf (EPISODES_KEPT).
+- The owner's reference rows for 78dc2cf (caps_20261217/jobs_caps_M*.tsv) were not written yet at 08:15.
+- The old mcts gate lists (made from rows of 0543d98) no longer apply to our planner.
