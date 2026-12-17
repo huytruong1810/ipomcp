@@ -45,14 +45,34 @@ fn plausible_sets(bounds: &[(f64, f64)], tie: f64) -> (Vec<bool>, Vec<bool>) {
 pub struct NodeBounds {
     q_lo: Vec<f64>,
     q_hi: Vec<f64>,
-    branch_lo: Vec<IndexMap<u32, f64>>,
-    branch_hi: Vec<IndexMap<u32, f64>>,
+    /// Per action, (o, lower, upper) bounds on p_o V(b_ao) for every observation of positive mass, in the order first met.
+    branches: Vec<Box<[(u32, f64, f64)]>>,
 }
 
+impl NodeBounds {
+    fn branch(&self, a: usize, o: u32) -> (f64, f64) {
+        let &(_, lo, hi) = self.branches[a].iter().find(|b| b.0 == o).expect("a branch of positive mass");
+        (lo, hi)
+    }
+}
+
+/// `_kernel(state, action, other_action)`: R-bar, the alive successors, and per observation (in the order first met) its rows, as flat
+/// arrays: observation k holds `rows[ends[k - 1]..ends[k]]`.
 struct Kernel {
     reward: f64,
-    alive: Vec<(u32, f64)>,
-    by_observation: IndexMap<u32, Vec<(u32, f64)>>,
+    alive: Box<[(u32, f64)]>,
+    observations: Box<[u32]>,
+    ends: Box<[u32]>,
+    rows: Box<[(u32, f64)]>,
+}
+
+impl Kernel {
+    fn groups(&self) -> impl Iterator<Item = (u32, &[(u32, f64)])> {
+        self.observations.iter().enumerate().map(|(k, &o)| {
+            let start = if k == 0 { 0 } else { self.ends[k - 1] as usize };
+            (o, &self.rows[start..self.ends[k] as usize])
+        })
+    }
 }
 
 /// `FrontierBounds` of one agent: the I-FIB state tables.
@@ -85,7 +105,20 @@ impl Frontier {
                 by_observation.entry(o).or_default().push((t.to, t.p * likelihood));
             }
         }
-        let k = Rc::new(Kernel { reward: fsum(rewards), alive, by_observation });
+        let observations = by_observation.keys().copied().collect();
+        let mut ends = Vec::with_capacity(by_observation.len());
+        let mut rows = Vec::new();
+        for group in by_observation.into_values() {
+            rows.extend(group);
+            ends.push(rows.len() as u32);
+        }
+        let k = Rc::new(Kernel {
+            reward: fsum(rewards),
+            alive: alive.into_boxed_slice(),
+            observations,
+            ends: ends.into_boxed_slice(),
+            rows: rows.into_boxed_slice(),
+        });
         self.kernels.insert((state, action, other_action), k.clone());
         k
     }
@@ -103,8 +136,8 @@ impl Frontier {
             let mut best = f64::NEG_INFINITY;
             for other_action in 0..physics.n_actions(1 - self.agent) {
                 let kernel = self.kernel(physics, state, action, other_action);
-                let mut groups = Vec::with_capacity(kernel.by_observation.len());
-                for rows in kernel.by_observation.values() {
+                let mut groups = Vec::with_capacity(kernel.observations.len());
+                for (_, rows) in kernel.groups() {
                     let mut per_action = Vec::with_capacity(n);
                     for k in 0..n {
                         let mut terms = Vec::with_capacity(rows.len());
@@ -138,7 +171,7 @@ impl Frontier {
             for other_action in 0..physics.n_actions(1 - self.agent) {
                 let kernel = self.kernel(physics, state, k, other_action);
                 let mut terms = Vec::with_capacity(kernel.alive.len());
-                for &(s, t) in &kernel.alive {
+                for &(s, t) in kernel.alive.iter() {
                     terms.push(t * self.alpha_lo(physics, gamma, r - 1, s)[k]);
                 }
                 worst = min(worst, kernel.reward + gamma * fsum(terms));
@@ -216,10 +249,10 @@ struct Cert {
 
 impl Cert {
     fn branch_lo(&self, a: usize, o: u32) -> f64 {
-        self.bounds.as_ref().unwrap().branch_lo[a][&o]
+        self.bounds.as_ref().unwrap().branch(a, o).0
     }
     fn branch_hi(&self, a: usize, o: u32) -> f64 {
-        self.bounds.as_ref().unwrap().branch_hi[a][&o]
+        self.bounds.as_ref().unwrap().branch(a, o).1
     }
 }
 
@@ -394,7 +427,7 @@ impl Bank {
         let rewards = self.expected_rewards(model)?;
         let n = rewards.len();
         let nb = if r == 1 {
-            NodeBounds { q_lo: rewards.to_vec(), q_hi: rewards.to_vec(), branch_lo: vec![], branch_hi: vec![] }
+            NodeBounds { q_lo: rewards.to_vec(), q_hi: rewards.to_vec(), branches: vec![] }
         } else {
             let physics = self.physics.clone();
             let mut weights: IndexMap<(u32, usize), Vec<f64>> = IndexMap::new();
@@ -411,7 +444,7 @@ impl Bank {
             let weights: Vec<((u32, usize), f64)> = weights.into_iter().map(|(k, w)| (k, fsum(w))).collect();
             let gamma = self.gamma;
             let f = &mut self.frontier[agent];
-            let (mut q_lo, mut q_hi, mut branch_lo, mut branch_hi) = (vec![], vec![], vec![], vec![]);
+            let (mut q_lo, mut q_hi, mut branches) = (vec![], vec![], vec![]);
             for action in 0..n {
                 let mut mu: IndexMap<u32, IndexMap<u32, Vec<f64>>> = IndexMap::new();
                 for &((state, other_action), weight) in &weights {
@@ -419,14 +452,14 @@ impl Bank {
                         continue;
                     }
                     let kernel = f.kernel(&*physics, state, action, other_action);
-                    for (&o, rows) in kernel.by_observation.iter() {
+                    for (o, rows) in kernel.groups() {
                         let target = mu.entry(o).or_default();
                         for &(following, mass) in rows {
                             target.entry(following).or_default().push(weight * mass);
                         }
                     }
                 }
-                let (mut lows, mut highs) = (IndexMap::new(), IndexMap::new());
+                let mut rows: Vec<(u32, f64, f64)> = Vec::new();
                 for (o, posterior) in mu {
                     let posterior: Vec<(u32, f64)> = posterior.into_iter().map(|(s, t)| (s, fsum(t))).collect();
                     if fsum(posterior.iter().map(|p| p.1)) <= 0.0 {
@@ -448,15 +481,13 @@ impl Bank {
                         }
                         lo_k.push(fsum(terms));
                     }
-                    highs.insert(o, pmax(hi_k));
-                    lows.insert(o, pmax(lo_k));
+                    rows.push((o, pmax(lo_k), pmax(hi_k)));
                 }
-                q_lo.push(rewards[action] + gamma * fsum(lows.values().copied()));
-                q_hi.push(rewards[action] + gamma * fsum(highs.values().copied()));
-                branch_lo.push(lows);
-                branch_hi.push(highs);
+                q_lo.push(rewards[action] + gamma * fsum(rows.iter().map(|b| b.1)));
+                q_hi.push(rewards[action] + gamma * fsum(rows.iter().map(|b| b.2)));
+                branches.push(rows.into_boxed_slice());
             }
-            NodeBounds { q_lo, q_hi, branch_lo, branch_hi }
+            NodeBounds { q_lo, q_hi, branches }
         };
         let nb = Rc::new(nb);
         self.frontier[agent].nodes.insert((model.cid, r), nb.clone());
@@ -901,8 +932,9 @@ impl Bank {
                 let child = tree.child(node, action, o);
                 if missing && child.is_none() {
                     let nb = nb.as_ref().unwrap();
-                    let lo = max(p * span.0[remaining - 1], nb.branch_lo[action][&o]);
-                    let hi = min(p * span.1[remaining - 1], nb.branch_hi[action][&o]);
+                    let (branch_lo, branch_hi) = nb.branch(action, o);
+                    let lo = max(p * span.0[remaining - 1], branch_lo);
+                    let hi = min(p * span.1[remaining - 1], branch_hi);
                     lows.push(lo);
                     highs.push(hi);
                     terms.push(lo);
@@ -1190,6 +1222,24 @@ pub fn decide(problem: &Problem, args: &Args) -> Result<Map<String, J>, String> 
         Err(e) => return failure(&mut row, e),
     };
     let cpu = cpu_seconds() - started;
+    if std::env::var_os("IPOMCP_MEMSTATS").is_some() {
+        let b = &planner.bank;
+        let f = &b.frontier;
+        eprintln!(
+            "store {:?} filter {:?} policies {} rewards {} laws {} kernels {} qbar {} alpha {} node_bounds {} tree_nodes {} states {}",
+            belief::store_sizes(),
+            b.filter.sizes(),
+            b.policies.len(),
+            b.rewards.len(),
+            b.laws.len(),
+            f[0].kernels.len() + f[1].kernels.len(),
+            f[0].qbar.len() + f[1].qbar.len(),
+            f[0].alpha.len() + f[1].alpha.len(),
+            f[0].nodes.len() + f[1].nodes.len(),
+            tree.nodes.len(),
+            physics.states_known()
+        );
+    }
     let p = &*physics;
     row.insert("loss".into(), loss(p, &policy, &problem.q));
     row.insert("policy".into(), action_map(p, &policy));

@@ -56,3 +56,34 @@ date	commit	gate	rows chosen	equal	in the list	Python CPU-s	port CPU-s
 2026-12-17 03:15	875d4fe+changes	mcts_pe	up to 60 s	72	200	2509	271.6
 2026-12-17 03:26	875d4fe+changes	mcts_wide	up to 60 s, 76 rechecked with today's Python	6194	6254	37279	3493.9
 2026-12-17 03:38	875d4fe+changes	mcts_wide	up to 60 s	6194	6254	37279	3266.7
+2026-12-17 03:39	8042e63	ipf_rc	above 60 s	81	183	5550	204.9
+2026-12-17 03:41	8042e63	ipf_tiger	above 60 s	56	84	11467	490.5
+2026-12-17 03:41	8042e63	ipf_uav	above 60 s	101	1100	7254	221.1
+2026-12-17 03:43	8042e63	ipf_wumpus	above 60 s	209	538	22306	583.1
+2026-12-17 04:08	8042e63	mcts_tiger	above 60 s	46	324	24176	4141.9
+2026-12-17 05:04	8042e63+changes	mcts_tiger	first 60	60	324	638	113.4
+2026-12-17 05:04	8042e63+changes	mcts_uav	first 60	60	2124	256	16.6
+2026-12-17 05:04	8042e63+changes	mcts_rc	first 60	60	61	53	5.6
+2026-12-17 05:05	8042e63+changes	mcts_wumpus	first 60	60	619	152	27.6
+2026-12-17 05:06	8042e63+changes	mcts_pe	first 60	60	200	1893	275.0
+2026-12-17 05:06	8042e63+changes	mcts_wide	first 60	60	6254	32	2.1
+2026-12-17 05:06	8042e63+changes	ipf_uav	first 60	60	1100	198	10.2
+2026-12-17 05:06	8042e63+changes	ipf_wumpus	first 60	60	538	721	45.1
+2026-12-17 05:07	8042e63+changes	ipf_pe	first 60	60	300	3089	278.9
+2026-12-17 05:07	8042e63+changes	exact_uav	first 60	60	1604	89	3.9
+2026-12-17 05:08	8042e63+changes	exact_wumpus	first 60	60	335	487	125.8
+2026-12-17 05:08	8042e63+changes	intmcp_uav	first 60	60	2224	131	2.7
+2026-12-17 05:12	8042e63+changes	mcts_tiger	first 60	60	324	638	104.3
+2026-12-17 05:12	8042e63+changes	mcts_uav	first 60	60	2124	256	14.4
+2026-12-17 05:12	8042e63+changes	mcts_rc	first 60	60	61	53	4.5
+2026-12-17 05:12	8042e63+changes	mcts_wumpus	first 60	60	619	152	20.3
+2026-12-17 05:13	8042e63+changes	mcts_pe	first 60	60	200	1893	231.7
+2026-12-17 05:13	8042e63+changes	mcts_wide	first 60	60	6254	32	1.7
+2026-12-17 05:13	8042e63+changes	ipf_uav	first 60	60	1100	198	10.4
+2026-12-17 05:14	8042e63+changes	ipf_tiger	first 60	60	84	5066	244.7
+2026-12-17 05:15	8042e63+changes	ipf_pe	first 60	60	300	3089	263.4
+2026-12-17 05:15	8042e63+changes	exact_uav	first 60	60	1604	89	3.9
+2026-12-17 05:16	8042e63+changes	exact_wumpus	first 60	60	335	487	134.7
+2026-12-17 05:16	8042e63+changes	exact_wide	first 60	60	1715	38	3.5
+2026-12-17 05:16	8042e63+changes	intmcp_uav	first 60	60	2224	131	2.6
+2026-12-17 05:16	8042e63+changes	intmcp_wumpus	first 60	60	757	339	7.7

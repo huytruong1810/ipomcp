@@ -7,7 +7,7 @@
 
 use std::cell::RefCell;
 use std::fmt::Write as _;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
 use rustc_hash::FxHashMap;
 use sha2::{Digest, Sha256};
@@ -70,13 +70,24 @@ impl std::fmt::Display for Error {
 struct Store {
     frames: Vec<Rc<Frame>>,
     models: FxHashMap<(u32, u32), u32>,
-    beliefs: FxHashMap<Box<[(u32, u32, u64)]>, u32>,
+    /// Content (sorted atoms: state, model content id, mass bits) by its 128-bit hash, to its content id.
+    beliefs: FxHashMap<u128, u32>,
     digests: FxHashMap<u32, Rc<str>>,
+    /// One live object per content id: a belief built again with the same atoms in the same order is that object.
+    objects: FxHashMap<u32, Weak<Belief>>,
 }
 
 thread_local!(static STORE: RefCell<Store> = RefCell::new(Store::default()));
 
 const NO_BELIEF: u32 = u32::MAX;
+
+/// (frames, models, beliefs, atoms in the belief keys, digests): sizes for `IPOMCP_MEMSTATS`.
+pub fn store_sizes() -> (usize, usize, usize, usize, usize) {
+    STORE.with(|store| {
+        let s = store.borrow();
+        (s.frames.len(), s.models.len(), s.beliefs.len(), 0, s.digests.len())
+    })
+}
 
 /// Forgets every frame, content id and digest of this thread: between two decisions, once no belief of the first is held.
 pub fn reset() {
@@ -116,15 +127,41 @@ pub fn model(frame: &Rc<Frame>, belief: Option<Rc<Belief>>) -> Rc<Model> {
     Rc::new(Model { frame: frame.clone(), belief, cid })
 }
 
+/// Two independent 64-bit SipHash values of the sorted atoms (std's hasher with fixed keys, so the same on every run). Two different
+/// contents get one id only if both collide, about once in 2^128 pairs.
+fn content_hash(key: &[(u32, u32, u64)]) -> u128 {
+    use std::hash::{Hash, Hasher};
+    #[allow(deprecated)]
+    let mut first = std::hash::SipHasher::new_with_keys(0x0123_4567_89ab_cdef, 0xfedc_ba98_7654_3210);
+    #[allow(deprecated)]
+    let mut second = std::hash::SipHasher::new_with_keys(0x0f1e_2d3c_4b5a_6978, 0x8796_a5b4_c3d2_e1f0);
+    key.hash(&mut first);
+    key.hash(&mut second);
+    ((first.finish() as u128) << 64) | second.finish() as u128
+}
+
 fn belief_of(mass: Vec<(u32, Rc<Model>, f64)>) -> Rc<Belief> {
     let mut key: Vec<(u32, u32, u64)> = mass.iter().map(|(s, m, w)| (*s, m.cid, w.to_bits())).collect();
     key.sort_unstable();
-    let cid = STORE.with(|store| {
+    STORE.with(|store| {
         let mut store = store.borrow_mut();
         let next = store.beliefs.len() as u32;
-        *store.beliefs.entry(key.into_boxed_slice()).or_insert(next)
-    });
-    Rc::new(Belief { mass, cid })
+        let cid = *store.beliefs.entry(content_hash(&key)).or_insert(next);
+        // Equal content in the same order is the same belief in every respect the port reads (its models are compared by content),
+        // so the object is shared; a belief with another order stays a separate object, as Python keeps it.
+        if let Some(old) = store.objects.get(&cid).and_then(Weak::upgrade)
+            && old.mass.len() == mass.len()
+            && old.mass.iter().zip(&mass).all(|(a, b)| a.0 == b.0 && a.1.cid == b.1.cid && a.2.to_bits() == b.2.to_bits())
+        {
+            return old;
+        }
+        let belief = Rc::new(Belief { mass, cid });
+        let live = store.objects.get(&cid).is_some_and(|w| w.strong_count() > 0);
+        if !live {
+            store.objects.insert(cid, Rc::downgrade(&belief));
+        }
+        belief
+    })
 }
 
 /// Rows grouped by atom (state and opponent content), in the order first met; the first opponent object is kept.
@@ -368,6 +405,12 @@ impl FilterState {
     }
 
     /// Drops every cached update and policy (memory only).
+    /// (updates, advances, policies, atoms held by the updates' beliefs): sizes for `IPOMCP_MEMSTATS`.
+    pub fn sizes(&self) -> (usize, usize, usize, usize) {
+        let atoms = self.updates.values().map(|p| p.belief.mass.len()).sum();
+        (self.updates.len(), self.advances.len(), self.policies.len(), atoms)
+    }
+
     pub fn clear(&mut self) {
         self.updates.clear();
         self.advances.clear();
