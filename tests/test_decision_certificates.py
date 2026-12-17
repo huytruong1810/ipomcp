@@ -49,11 +49,11 @@ class Game(JointTigerModel):
         return None
 
 
-def planner_for(game, level=2, horizon=2, budget=2, modeled=2, particles=0, off=()):
+def planner_for(game, level=2, horizon=2, budget=2, modeled=2, particles=0, off=(), compression="head-tail"):
     return _planner(game, "mcts", 0, budget, horizon, level, modeled, particles, "sampled",
                     certified=switch_off(own_options("certified"), off),
                     modeled_options=switch_off(modeled_options("certified", modeled), off, modeled=True),
-                    compression="head-tail" if particles else "stratified")
+                    compression=compression if particles else "stratified")
 
 
 def exact_values(planner, model=None):
@@ -279,6 +279,27 @@ def test_the_last_step_is_projected_too():
         assert all(math.isclose(end, 0.57) for interval in planner.scores.bounds.values() for end in interval)
 
 
+class Choice(Cross):
+    """i can stop for 0.75, or enter one of two states that it cannot tell apart and that are worth 1 and 0."""
+
+    def transition_distribution(self, state, joint_action):
+        return ((-1, 1.0),) if joint_action["i"] and not state else super().transition_distribution(state, joint_action)
+
+    def get_reward(self, state, joint_action, next_state, agent_id):
+        if agent_id == "j":
+            return float(1 - joint_action["j"])
+        return float((state == 1) != bool(joint_action["j"])) if state else 0.75 * joint_action["i"]
+
+
+def test_a_settled_decision_on_a_stratified_belief_can_lose():
+    """Its intervals are those of the one atom that was kept, so the flag claims nothing about the belief itself."""
+    for particles, played, value in ((0, {1: 1.0}, 0.57), (1, {0: 1.0}, 0.95)):
+        planner = planner_for(Choice(), horizon=3, budget=10, modeled=10, particles=particles, compression="stratified")
+        policy = planner.policy_for(planner.model())
+        assert planner.settled and planner.solver_bank.unresolved_levels == set() and policy == played
+        assert planner.scores.bounds == {0: (pytest.approx(value), pytest.approx(value)), 1: (0.75, 0.75)}
+
+
 def test_a_known_law_is_used_for_its_own_game_only():
     class OneAction(Game):
         def get_all_actions(self, agent_id):
@@ -290,10 +311,59 @@ def test_a_known_law_is_used_for_its_own_game_only():
         planner.policy_for(planner.model(FiniteBelief(((stranger, 1.0),))))
 
 
+def counted(searches):
+    return {(row["level"], row["reason"]): (row["searches"], row["at_budget"]) for row in searches["modeled"]}
+
+
+def test_every_search_records_why_it_ended():
+    tiger = JointTigerModel(together_safe=40.0)
+    for game, options, root, modeled in (
+        (tiger, dict(horizon=3, budget=100, modeled=1600), "settled", {(1, "settled")}),
+        (tiger, dict(horizon=3, budget=3, modeled=3), "budget", {(1, "budget")}),
+        (Boundary(), {}, "settled", {(1, "rounding")}),  # decided but for the last bit: no budget changes that
+        (Small(), dict(horizon=3), "closed", {(1, "settled")}),
+    ):
+        planner = planner_for(game, **options)
+        planner.policy_for(planner.model())
+        searches = planner.take_searches()
+        (simulations, reason), = searches["root"]
+        assert reason == root and simulations == planner.root.visit_count
+        assert root != "budget" or simulations == planner.config.simulations
+        assert set(counted(searches)) == modeled
+        assert all(at_budget == number for (_, why), (number, at_budget) in counted(searches).items() if why == "budget")
+        assert planner.take_searches() == dict(root=[], modeled=[])  # each search is reported once
+
+
+def test_a_model_left_open_by_the_models_below_it_is_not_counted_against_the_budget():
+    """Some searches of level 1 run out of simulations; some of level 2 end by themselves and stay open for that reason alone."""
+    planner = planner_for(JointTigerModel(together_safe=40.0), level=3, horizon=3, budget=100, modeled=10)
+    planner.policy_for(planner.model())
+    searches = planner.take_searches()
+    rows = {(row["level"], row["reason"]): row for row in searches["modeled"]}
+    assert {reason for level, reason in rows if level == 1} == {"settled", "budget"}
+    assert rows[2, "inherited"]["largest"] < 10 and rows[2, "inherited"]["at_budget"] == 0
+    assert len(searches["root"]) == 2  # the decision is searched again with level 1 charged
+
+
+def test_a_narrow_interval_may_end_a_modeled_search_before_its_budget():
+    from dataclasses import replace
+
+    from ipomdp.planning.stopping import ModeledResolution
+
+    planner = planner_for(JointTigerModel(together_safe=40.0), horizon=3, budget=10, modeled=1600)
+    j = solver_of_j(planner)
+    j.config = replace(j.config, modeled_resolution=ModeledResolution(pilot=3, rel_width=10.0))
+    planner.policy_for(planner.model())
+    assert "width" in {row["reason"] for row in planner.take_searches()["modeled"]}
+
+
 def test_a_ladder_counts_the_searches_it_gave_up():
     for level, trees in ((2, 1), (3, 2)):
         planner = planner_for(JointTigerModel(together_safe=40.0), level=level, horizon=3, budget=4, modeled=3)
         rows = planner.anytime_scores(planner.model(), [3, 4])
         assert [work["sims_run"] for *_, work in rows] == [3, 4]
         assert rows[-1][-1]["sims_total"] == 4 * trees
+        searches = planner.take_searches()
+        assert [simulations for simulations, _ in searches["root"]] == [4] * trees
+        assert sum(row["searches"] for row in searches["modeled"]) == rows[-1][-1]["nested_solves"]
         assert planner.policy_for(planner.model()) and rows[-1][1] == planner.scores

@@ -60,6 +60,8 @@ def episode_domain(domain, episode):
 class Arm:
     """i's live agent: ``decide()`` gives (policy, CPU seconds); ``update(action, observation)`` gives CPU seconds."""
 
+    counts_searches = False
+
     def __init__(self, physics, level, horizon, flags, seed):
         self.kind = "exact" if flags == ["exact"] else None
         if self.kind == "exact":
@@ -73,7 +75,6 @@ class Arm:
         self.flags = flags
         if args.planner == "intmcp":
             self.agent = self._intmcp(physics, level, horizon, args, seed)
-            self.searched = False
             return
         defaults = rd.PlannerConfig(1, 1, 1)
         certified = {k: v for k, v in rd.certified_options(args).items() if getattr(defaults, k) != v}
@@ -82,6 +83,7 @@ class Arm:
                                  args.modeled or args.budget, args.particles, args.particle_filter,
                                  args.modeled_exact, args.reference_cache, None, args.rts_published, certified,
                                  modeled, args.compression, args.planner_cache)
+        self.counts_searches = args.planner == "mcts" and bool(certified or modeled)
 
     @staticmethod
     def _intmcp(physics, level, horizon, args, seed):
@@ -111,6 +113,10 @@ class Arm:
         self.agent.update_root(action, observation)
         return time.process_time() - started
 
+    def searches(self):
+        """Why the searches since the last call ended (``IPOMCPPlanner.take_searches``); nothing for the other planners."""
+        return dict(searches_i=self.agent.take_searches()) if self.counts_searches else {}
+
 
 def run_episode(domain, level, horizon, steps, flags, episode, progress=None):
     """One episode's rows (see the module docstring)."""
@@ -129,7 +135,7 @@ def run_episode(domain, level, horizon, steps, flags, episode, progress=None):
         joint = {a: physics.get_all_actions(a)[0] for a in ("i", "j")}
         state = physics.sample_transition(_briefing(physics, state), joint, world)
         seen = {a: physics.sample_observation(state, joint, a, sensor[a]) for a in ("i", "j")}
-        start |= dict(briefing=True, update_cpu_i=arm.update(joint["i"], seen["i"]))
+        start |= dict(briefing=True, update_cpu_i=arm.update(joint["i"], seen["i"])) | arm.searches()
         j_history.append((joint["j"], seen["j"]))
     out.append(start)
     terminal = physics.is_terminal(state)
@@ -160,7 +166,7 @@ def run_episode(domain, level, horizon, steps, flags, episode, progress=None):
             except (InferenceBudgetExceeded, UnsupportedObservation) as error:
                 ended = _status(arm, error)
                 row[ended.lower()] = "update"
-        row["rss_mb"] = process_rss_mb()
+        row |= arm.searches() | dict(rss_mb=process_rss_mb())
         out.append(row)
         state = following
         if ended is not None:

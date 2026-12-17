@@ -39,9 +39,9 @@ def rounding_allowance(reward_bounds, gamma, depth):
     """How far rounding can move a comparison between two computed values of a ``depth``-step problem (THEORY.md, "Rounding").
 
     The bounds of search, its scores and the exact reference add up the same
-    quantities in different orders, so each is within a small multiple of the
-    largest absolute return from the real number it stands for. A set test that
-    allows for this difference names the actions that the reference names.
+    quantities in different orders. The size rests on an estimate of how far
+    that moves them, not on a proof: a set test that allows for it treats a
+    discrepancy this small as rounding.
     """
     returns = 0.0
     for _ in range(depth):

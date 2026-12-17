@@ -45,6 +45,14 @@ def test_an_episode_is_reproducible_and_padded_after_its_end():
             assert row["cum_reward_i"] == first[ended[0]]["cum_reward_i"]
 
 
+def test_a_certified_arm_records_at_every_step_why_its_searches_ended():
+    rows = oe.run_episode("tiger-joint", 2, 3, 3, CERTIFIED, 1)
+    played_rows = [row for row in rows if "action_i" in row]
+    assert played_rows and all(len(row["searches_i"]["root"]) == 1 for row in played_rows)
+    assert {reason for row in played_rows for _, reason in row["searches_i"]["root"]} <= {"settled", "budget"}
+    assert not any("searches_i" in row for row in oe.run_episode("tiger-joint", 2, 3, 2, SEARCH, 1))
+
+
 def test_the_exact_solver_and_exact_beliefs_play_alike_on_tiger():
     exact = oe.run_episode("tiger-joint", 2, 3, 3, ["exact"], 1)
     searched = oe.run_episode("tiger-joint", 2, 3, 3, SEARCH, 1)

@@ -127,6 +127,7 @@ class SolverBank:
         self.unresolved_levels = set()
         self.charged_levels = frozenset()
         self._charge_readers = set()
+        self._modeled_searches = {}
 
     # ------------------------------------------------------------------ #
     # Physical prior
@@ -276,6 +277,19 @@ class SolverBank:
             result = compute()
             if not self.charge_unresolved():
                 return result
+
+    def count_search(self, level, reason, simulations, budget):
+        """Count one modeled search that ran, by its level and by why it ended (``IPOMCPPlanner._stop_reason``)."""
+        row = self._modeled_searches.setdefault((level, reason), dict(searches=0, simulations=0, largest=0, at_budget=0))
+        row["searches"] += 1
+        row["simulations"] += simulations
+        row["largest"] = max(row["largest"], simulations)
+        row["at_budget"] += simulations == budget
+
+    def take_searches(self):
+        """The modeled searches counted since the last call: how many, their simulations (all, the largest) and how many used the whole budget."""
+        counted, self._modeled_searches = self._modeled_searches, {}
+        return [dict(level=level, reason=reason, **row) for (level, reason), row in sorted(counted.items())]
 
     def _evaluate_policy(self, model):
         """(policy items, resolved, delta_hat), cached together so eviction cannot separate them."""

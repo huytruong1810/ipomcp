@@ -111,6 +111,8 @@ class IPOMCPPlanner(Planner):
         self.scores = None
         # Whether its certified intervals settled the decision (policy.decision_policy).
         self.settled = None
+        # (simulations, reason) of every search of a real decision since the last take_searches().
+        self._root_searches = []
         self.belief = None
         self.initial_belief = None
 
@@ -162,7 +164,13 @@ class IPOMCPPlanner(Planner):
             return self.modeled_solution(model)[0]
         if any(self.pomdp_model.is_terminal(atom.state) for atom, _ in model.belief.mass):
             raise ValueError("Condition on public continuation before requesting a policy")
-        node, scores = self.solver_bank.charged(lambda: self._search(model, self.config.simulations, bounds=True))
+
+        def search():
+            node, scores = self._search(model, self.config.simulations, bounds=True)
+            self._count_root(node, scores)
+            return node, scores
+
+        node, scores = self.solver_bank.charged(search)
         self.root = node
         self.search_values = dict(node.action_values)
         self.recommendation_values = dict(scores.values)
@@ -224,6 +232,8 @@ class IPOMCPPlanner(Planner):
             m_hi = max(hi for _, hi in widened.values())
             narrow = rule.rel_width > 0 and (m_hi - m_lo) / width <= rule.rel_width
             if resolved or narrow or simulations == cap:
+                reason = self._stop_reason(tree.root, cap, resolved, scores.bounds, widened, rule.tie)
+                self.solver_bank.count_search(self.key.level, reason, tree.root.visit_count, cap)
                 return scores, plausible, resolved, delta
 
     def anytime_scores(self, model, checkpoints):
@@ -267,12 +277,43 @@ class IPOMCPPlanner(Planner):
                     nested_solves=solves - solves0,
                 )
                 rows.append((simulations, scores, cpu, work))
+            self._count_root(tree.root, scores)
             # A repeat starts from cleared caches, whose counters start again at 0.
             updates0, solves0 = updates0 - updates, solves0 - solves
             given_up += tree.simulations_run
             return rows
 
         return bank.charged(stages)
+
+    def take_searches(self):
+        """Why the searches since the last call ended: ``root``, [simulations, reason] of every search of a real decision
+        (more than one when a level was charged meanwhile), and ``modeled``, the counts of ``SolverBank.take_searches``."""
+        root, self._root_searches = self._root_searches, []
+        return dict(root=[list(search) for search in root], modeled=self.solver_bank.take_searches())
+
+    def _count_root(self, node, scores):
+        _, settled = decision_policy(scores)
+        reason = self._stop_reason(node, self.config.simulations, settled, scores.bounds, scores.bounds)
+        self._root_searches.append((node.visit_count, reason))
+
+    def _stop_reason(self, node, budget, settled, bounds, widened, tie=TIE_TOLERANCE):
+        """Why the search with root ``node`` ended (THEORY.md, "Why a search ended").
+
+        ``bounds`` are its scored intervals and ``widened`` the same with the deviation bound. ``"settled"``: the certain
+        and the plausible set agree. Work is left: ``"budget"`` if every simulation was used, ``"width"`` if the caller
+        asked for a narrow interval only. The search ended by itself and the sets differ: ``"rounding"`` if they agree
+        without the rounding allowance, ``"inherited"`` if they agree without the deviation bound as well, ``"closed"``
+        if the closing tolerance leaves a tie open.
+        """
+        if settled:
+            return "settled"
+        if not self._resolved(node):
+            return "budget" if node.visit_count == budget else "width"
+        for reason, intervals in (("rounding", widened), ("inherited", bounds)):
+            certain, plausible = plausible_sets({a: (min(ends), max(ends)) for a, ends in intervals.items()}, tie)
+            if certain == plausible:
+                return reason
+        return "closed"
 
     # ------------------------------------------------------------------ #
     # Search

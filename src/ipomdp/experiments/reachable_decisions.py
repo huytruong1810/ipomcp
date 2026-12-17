@@ -543,20 +543,30 @@ def decide(problem, kind, budget, seed, modeled=0, particles=0, particle_filter=
     planner = _planner(physics, kind, seed, budget, horizon, level, modeled or budget, particles,
                        particle_filter, modeled_exact, cache_size, wide, rts_published, certified,
                        modeled_options, compression, planner_cache)
+    searches = {}
+
+    def finished(phase):
+        if kind == "mcts":
+            searches[phase] = planner.take_searches()
+
     try:
         for action, observation in steps_taken:
             planner.update_root(action, observation)
+        finished("updates")
         if ladder and kind != "mcts":
             raise ValueError("A budget ladder is an I-POMCP arm")
         if count_work:
             if not ladder:
                 raise ValueError("Counting work needs a ladder")
             stages = planner.anytime_scores(planner.model(), sorted(set(ladder) | {budget}))
+            finished("ladder")
         started = time.process_time()
         policy = planner.policy_for(planner.model())
         cpu_seconds = time.process_time() - started
+        finished("decision")
         if ladder and not count_work:
             stages = planner.anytime_scores(planner.model(), sorted(set(ladder) | {budget}))
+            finished("ladder")
     except UnsupportedObservation as error:
         # A sampled belief can lose every world that explains an observation (counted as not optimal).
         return row | dict(failure=str(error), loss=None)
@@ -578,6 +588,8 @@ def decide(problem, kind, budget, seed, modeled=0, particles=0, particle_filter=
                     bound_width=max(hi - lo for lo, hi in bounds.values()), rounding=planner.scores.rounding)
         if certified:
             row |= _heuristic(planner.scores)
+        if certified or modeled_options:
+            row["searches"] = searches
         if compression != "stratified":
             slack = compression_bound(planner.root, planner.model(), horizon, planner.solver_bank,
                                       planner._history_successor, GAMMA)

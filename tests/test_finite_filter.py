@@ -339,7 +339,10 @@ def test_tiger_transition_law_matches_the_independent_reference():
 
 
 def test_a_distribution_must_sum_to_one_within_the_residual_that_certificates_allow():
-    """Weights divided by their rounded sum always pass; a row that misses one by 8e-13 does not, and is not repaired."""
+    """Weights divided by their rounded sum always pass; a row that misses one by more does not, and is not repaired.
+
+    The third row misses one by 2.5 roundings, which its rounded sum hides.
+    """
     import random
 
     from ipomdp.belief.finite_filter import KERNEL_RESIDUAL, checked_distribution
@@ -350,6 +353,6 @@ def test_a_distribution_must_sum_to_one_within_the_residual_that_certificates_al
         total = math.fsum(weights)
         checked_distribution(((k, w / total) for k, w in enumerate(weights)), "Random")
     assert KERNEL_RESIDUAL < 1e-15
-    for row in ((0.5, 0.5000000000008), (0.5, 0.5 - 2.0**-51), (0.25, 0.25)):
+    for row in ((0.5, 0.5000000000008), (0.5, 0.5 - 2.0**-51), (0.5, 0.5 + 2.0**-52, 2.0**-54), (0.25, 0.25)):
         with pytest.raises(ValueError, match="must sum to one"):
             checked_distribution(tuple(enumerate(row)), "Sensor")
