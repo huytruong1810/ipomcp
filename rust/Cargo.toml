@@ -1,0 +1,19 @@
+[package]
+name = "ipomcp"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+# Prints the events of port/trace.py to standard error, to find where a decision first departs from Python.
+trace = []
+
+[dependencies]
+# float_roundtrip: without it a parsed float can be one bit off. preserve_order: rows keep Python's field order.
+serde_json = { version = "1.0.154", features = ["float_roundtrip", "preserve_order"] }
+sha2 = "0.11.1"
+
+[profile.release]
+debug = 1
+
+[profile.trace]
+inherits = "release"

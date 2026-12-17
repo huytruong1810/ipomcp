@@ -1,0 +1,3 @@
+# Installed on this machine. Naming another version would make rustup download it.
+[toolchain]
+channel = "1.100.0"
