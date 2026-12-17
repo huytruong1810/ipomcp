@@ -220,6 +220,25 @@ def test_decide_runs_on_the_authors_model(problem):
     assert "intmcp_model" not in kernels and "intmcp_rollouts" not in kernels
 
 
+def test_the_refill_control_runs_on_the_authors_model(monkeypatch):
+    """Counting changes no number. After a single rejection the refill reaches its unchecked draws, and the matching refill
+    leaves fewer particles that contradict the chaser's observations."""
+    monkeypatch.setattr(intmcp_pe, "TUNED_REJECTIONS", 0.001)
+    monkeypatch.setattr(intmcp_pe.NestedSearchTree, "SAMPLE_RETRY_LIMIT", 1)
+    history = rd.reference("pe-r23-c35", 2, 2, 2, 4, solve=False)
+
+    def decided(**refill):
+        return rd.decide(history, "intmcp", 32, 3, variant="rejection", intmcp_model="authors",
+                         intmcp_rollouts="published", **refill)
+
+    plain, forced, matching = decided(), decided(intmcp_refill="forced"), decided(intmcp_refill="matching")
+    assert all(plain[k] == forced[k] for k in ("policy", "values", "forced_share"))
+    assert forced["intmcp_refill"]["levels"][0]["disagree"] > 0
+    assert matching["forced_share"] < plain["forced_share"]
+    with pytest.raises(ValueError, match="belongs to the rejection variant"):
+        rd.decide(history, "intmcp", 16, 0, intmcp_model="authors", variant="published", intmcp_refill="matching")
+
+
 def test_decide_checks_the_options(problem):
     with pytest.raises(ValueError):
         rd.decide(problem, "intmcp", 16, 0, variant="rejection", intmcp_rollouts="published")

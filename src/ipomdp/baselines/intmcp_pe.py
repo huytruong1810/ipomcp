@@ -66,7 +66,7 @@ from intmcp.envs.pe.policies import PESPPolicy
 from intmcp.policy.random_policy import RandomPolicy
 from intmcp.tree.nst import NestedSearchTree
 
-from ipomdp.baselines.intmcp import TUNED_REJECTIONS, _trees
+from ipomdp.baselines.intmcp import TUNED_REJECTIONS, _trees, control_refill
 
 ACTIONS = tuple(ACTION_STRS)
 """The kernels' action names ("N", "S", "E", "W") in the authors' numbering 0 to 3: ``domains.pursuit_evasion.ACTIONS``
@@ -168,6 +168,7 @@ class INTMCPPursuitAgent:
             limit = math.ceil(TUNED_REJECTIONS * target / NestedSearchTree.SAMPLE_RETRY_LIMIT)
             for tree in _trees(self.tree):
                 tree.SAMPLE_FAIL_LIMIT = limit
+        self.refill_counts = None
         self._clear()
 
     def reset(self):
@@ -211,16 +212,22 @@ class INTMCPPursuitAgent:
 
 
 def pursuit_agent(physics, level, simulations, horizon, gamma, seed, variant="rejection", rollouts="random",
-                  uct_c=None):
+                  uct_c=None, refill=None):
     """The I-NTMCP agent i for a decision of ``domains.pursuit_evasion`` with the briefing step, on the authors'
     model at the same start cells: their chaser when i is the chaser (``pe-r<runner>-c<chaser>``), their runner, agent
     0, when i is the runner (``pe-runner-r<runner>-c<chaser>``). Seeds the process-global ``random`` before the model
-    and the tree are built (the authors' code draws from it and from nothing else)."""
+    and the tree are built (the authors' code draws from it and from nothing else). ``refill`` as in
+    ``intmcp.INTMCPAgent``."""
     roles = {getattr(physics, "chaser_id", None): CHASER, getattr(physics, "runner_id", None): RUNNER}
     if not getattr(physics, "briefing", False) or "i" not in roles:
         raise ValueError("I-NTMCP on the authors' model plays the chaser or the runner i of a Pursuit-Evasion problem "
                          "with the briefing step")
+    if refill is not None and variant != "rejection":
+        raise ValueError("The refill control belongs to the rejection variant")
     random.seed(seed)
     model = PursuitModel(physics.runner_start, physics.chaser_start)
-    return INTMCPPursuitAgent(model, level, simulations, gamma, horizon=horizon, variant=variant,
-                              rollouts=rollouts, uct_c=uct_c, ego=roles["i"])
+    agent = INTMCPPursuitAgent(model, level, simulations, gamma, horizon=horizon, variant=variant,
+                               rollouts=rollouts, uct_c=uct_c, ego=roles["i"])
+    if refill is not None:
+        agent.refill_counts = control_refill(agent.tree, refill, seed)
+    return agent

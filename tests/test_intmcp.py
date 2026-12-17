@@ -1,6 +1,7 @@
 """The I-NTMCP baseline adapter: the authors' planner on this package's domains."""
 
 import json
+import random
 
 import pytest
 
@@ -346,3 +347,83 @@ def test_the_driver_records_the_end_token_and_the_diagnostic_only_when_asked():
     assert set(diagnosed["intmcp_end_diag"]) == {"root_particles", "flagged_shares", "forced_shares"}
     token = decide(problem, "intmcp", 60, 0, variant="rejection", intmcp_end_token=True, intmcp_end_diag=True)
     assert token["intmcp_end_token"] is True
+
+
+RARE = ("Breeze", "Glitter", "Stench")
+"""What the Wumpus agent perceives after "Forward" in few of its particles (Codex's case): the rejection budget of a
+small search runs out, and the authors' refill completes the belief with unchecked draws."""
+
+
+def _refill_runs(level, physics, simulations, action, observation, seed=0, **options):
+    """{mode: (agent, root particles, global random state)} after one real step, the agent searched again afterwards."""
+    runs = {}
+    for mode in (None, "forced", "matching"):
+        agent = INTMCPAgent(physics, level, simulations, 2, 0.95, seed, variant="rejection", refill=mode, **options)
+        agent.search()
+        agent.update_root(action, observation)
+        particles, state = list(agent.tree.traverse(agent.tree.history).belief.particles), random.getstate()
+        agent.search()
+        runs[mode] = agent, particles, state
+    return runs
+
+
+def test_counting_the_forced_draws_changes_nothing():
+    runs = _refill_runs(2, WumpusModel(3, 3, 1), 200, "Forward", RARE, end_token=True)
+    (plain, particles, after_plain), (forced, _, after_forced) = runs[None], runs["forced"]
+    assert plain.refill_counts is None and plain.forced_shares[0] > 0.1
+    assert after_plain == after_forced and plain.forced_shares == forced.forced_shares
+    assert plain.values == forced.values
+    own, nested = forced.refill_counts
+    assert (own["level"], nested["level"]) == (2, 1)
+    assert own["missing"] >= own["disagree"] == round(plain.forced_shares[0] * len(particles)) >= own["ended"]
+    assert own["refills"] >= 1 and own["proposals"] == own["inherited"] == 0 and own["kept"] >= own["disagree"]
+
+
+def test_the_matching_refill_keeps_only_particles_that_agree_with_the_observation():
+    physics = WumpusModel(3, 3, 1)
+    runs = _refill_runs(1, physics, 200, "Forward", RARE, end_token=True)
+    (forced, replaced, after_forced), (matching, kept, after_matching) = runs["forced"], runs["matching"]
+    history = matching.tree.history
+    assert forced.forced_shares[0] > 0 and matching.forced_shares == [0.0]
+    assert len(kept) == len(replaced)  # the authors' sizes
+    assert not any(physics.is_terminal(p.state.value) for p in kept)
+    # Where the authors' draw agreed it is kept, so the beliefs differ in the contradicting particles only, and the
+    # repeated proposals leave the planner's own random numbers where they were.
+    for a, b in zip(kept, replaced):
+        if b.history.get_agent_history(0) == history:
+            assert a.state == b.state and a.history.agent_histories == b.history.agent_histories
+    assert after_matching == after_forced
+    count, reference = matching.refill_counts[0], forced.refill_counts[0]
+    first_draws = ("refills", "missing", "disagree", "ended")
+    assert [count[k] for k in first_draws] == [reference[k] for k in first_draws]
+    assert count["proposals"] >= count["disagree"] > 0 == count["inherited"] == count["kept"]
+
+
+def test_the_refill_control_changes_nothing_where_the_refill_never_forces():
+    runs = _refill_runs(2, TigerModel(), 200, LISTEN, ("GL", "S"), seed=3)
+    plain, forced, matching = (agent for agent, _, _ in runs.values())
+    assert plain.forced_shares == [0.0] and all(c["refills"] == 0 for c in forced.refill_counts)
+    assert plain.values == forced.values == matching.values
+
+
+def test_a_refill_without_a_matching_draw_keeps_the_authors_and_the_driver_records_it(monkeypatch):
+    from ipomdp.baselines import intmcp
+    from ipomdp.experiments.reachable_decisions import decide
+
+    problem = dict(domain="wumpus3", level=2, horizon=2, seed=0, steps=1, digest="none", history=[["Forward", list(RARE)]])
+    options = dict(variant="rejection", intmcp_end_token=True)
+    plain, forced = (decide(problem, "intmcp", 200, 0, intmcp_refill=mode, **options) for mode in (None, "forced"))
+    assert "intmcp_refill" not in plain and forced["intmcp_refill"]["mode"] == "forced"
+    assert [c["level"] for c in forced["intmcp_refill"]["levels"]] == [2, 1]
+    assert all(plain[k] == forced[k] for k in ("policy", "values", "forced_share"))
+    matching = decide(problem, "intmcp", 200, 0, intmcp_refill="matching", **options)
+    assert matching["forced_share"] < plain["forced_share"]
+    # Without a budget for repetitions nothing can be replaced, and the run is the authors' program again.
+    monkeypatch.setattr(intmcp, "REFILL_PROPOSALS", 0)
+    spent = decide(problem, "intmcp", 200, 0, intmcp_refill="matching", **options)
+    assert all(spent[k] == plain[k] for k in ("policy", "values", "forced_share"))
+    assert spent["intmcp_refill"]["levels"] == forced["intmcp_refill"]["levels"]
+    with pytest.raises(ValueError, match="belongs to the rejection variant"):
+        decide(problem, "intmcp", 20, 0, variant="tuned", intmcp_refill="matching")
+    with pytest.raises(ValueError, match="refill must be one of"):
+        decide(problem, "intmcp", 20, 0, variant="rejection", intmcp_refill="other")

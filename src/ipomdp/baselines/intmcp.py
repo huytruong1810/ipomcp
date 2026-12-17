@@ -36,6 +36,8 @@ rollouts.
     repair does not weigh for the other agent's past action (register S8: on
     coordination tiger the repair keeps "the other agent opened a door" too
     likely).
+  - ``refill`` is a control for what is left of the forced draws under the
+    rejection variant, not a further baseline: ``control_refill``.
 
 - **Dynamics.** ``step`` draws s' from the transition kernel and each agent's
   observation from its observation kernel independently given (s', a), the
@@ -64,6 +66,7 @@ import random
 import time
 
 import intmcp.model as M
+from intmcp.tree.history_state import HistoryState
 from intmcp.tree.nst import NestedSearchTree
 
 from ipomdp.planning.planner import Planner
@@ -281,6 +284,106 @@ TUNED_REJECTIONS = 50
 VARIANTS = ("published", "tuned", "rejection")
 
 
+REFILLS = ("forced", "matching")
+
+REFILL_PROPOSALS = 1000
+"""Repeated proposals of the matching refill per missing particle, pooled over one refill."""
+
+
+class _RefillStreams:
+    """The random streams of the repeated proposals: while entered, they stand in for the process-global stream
+    and, where the model has one, for its own (``POSGAdapter.rng``)."""
+
+    def __init__(self, model, seed):
+        self.model = model
+        self._global, self._model = random.Random(2**40 + seed).getstate(), random.Random(2**41 + seed)
+
+    def __enter__(self):
+        self._main = random.getstate()
+        random.setstate(self._global)
+        if hasattr(self.model, "rng"):
+            self.model.rng, self._model = self._model, self.model.rng
+
+    def __exit__(self, *error):
+        self._global = random.getstate()
+        random.setstate(self._main)
+        if hasattr(self.model, "rng"):
+            self.model.rng, self._model = self._model, self.model.rng
+
+
+def control_refill(tree, mode, seed):
+    """Control what happens in ``tree`` and the trees nested below it where the authors' refill stops rejecting.
+
+    Once its budget of rejections is spent, the authors' refill completes a belief with draws that are not checked
+    against the agent's own observation (``NestedSearchTree._rejection_sample`` with ``force_sample=True``). A draw is
+    a parent particle, the other agent's action at that sampler's temperature and one simulator step.
+
+    - ``"forced"`` keeps every such draw, as the authors' code does, and counts; the run is the same as without it.
+    - ``"matching"`` accepts a draw if the agent's own observation agrees with its history and the state has not ended
+      the episode. Otherwise it repeats the whole draw until one is accepted, at most ``REFILL_PROPOSALS`` times per
+      missing particle, pooled over the refill. An accepted particle has the other agent's observation as sampled.
+      When the budget is spent the authors' draw stays, and is counted: a lower level can hold a history that no
+      particle of its parent explains, and the program has no belief without particles.
+
+    Sizes, particles already there, the rejections before, search and reuse stay the authors'. Each missing particle's
+    first draw is the authors' own, from the same random numbers, and the repetitions use streams of their own
+    (``_RefillStreams``), so two runs that differ in the mode agree up to the first draw that contradicts its history.
+
+    Returns one dict of counts per level of the package, from ``tree`` down, updated as the agent runs: ``refills``
+    that reached the forced draws; particles ``missing`` there; first draws that ``disagree`` with the observation and
+    that have ``ended`` the episode (one draw can do both); repeated ``proposals``; particles ``kept`` although they do
+    either; and particles whose history was ``inherited`` wrong from an earlier step.
+    """
+    if mode not in REFILLS:
+        raise ValueError(f"refill must be one of {REFILLS}")
+    streams, counts = _RefillStreams(tree.model, seed), []
+    for nested in _trees(tree):
+        counts.append(dict(level=nested.nesting_level + 1, refills=0, missing=0, disagree=0, ended=0, proposals=0,
+                           kept=0, inherited=0))
+        nested._rejection_sample = _controlled(nested, mode, streams, counts[-1])
+    return counts
+
+
+def _controlled(tree, mode, streams, count):
+    """``tree._rejection_sample`` with its forced draws under control (``control_refill``)."""
+    original, model, ego = tree._rejection_sample, tree.model, tree.ego_agent
+
+    def draw(parent, action, observation):
+        """(particle, whether its own observation disagrees, whether it ended) of one draw of the authors' sampler."""
+        source = parent.belief.sample()
+        joint_action = tree.get_joint_action(source, action, temperature=0.5)
+        following, joint_observation, _, _ = model.step(source.state, joint_action)
+        particle = HistoryState(following, source.history.extend(joint_action, joint_observation))
+        return particle, joint_observation.get_agent_obs(ego) != observation, model.is_terminal(following)
+
+    def sample(parent, child, history, num_samples, sample_fail_limit, force_sample=False):
+        if not force_sample:
+            return original(parent, child, history, num_samples, sample_fail_limit, force_sample)
+        action, observation = history[-1]
+        earlier = history[:-1]
+        count["refills"] += 1
+        count["missing"] += num_samples
+        left = REFILL_PROPOSALS * num_samples
+        for _ in range(num_samples):
+            particle, disagrees, ended = draw(parent, action, observation)
+            count["disagree"] += disagrees
+            count["ended"] += ended
+            if mode == "matching" and left and (disagrees or ended):
+                authors = particle
+                with streams:
+                    while left and (disagrees or ended):
+                        left -= 1
+                        count["proposals"] += 1
+                        particle, disagrees, ended = draw(parent, action, observation)
+                if disagrees or ended:
+                    particle = authors
+            count["kept"] += disagrees or ended
+            count["inherited"] += particle.history.get_agent_history(ego)[:-1] != earlier
+            child.belief.add_particle(particle)
+
+    return sample
+
+
 class INTMCPAgent:
     """An I-NTMCP agent of this package's ``level`` (their nesting ``level - 1``) at the prior.
 
@@ -311,6 +414,9 @@ class INTMCPAgent:
     counted as unsupported and not compared.
     ``record_stride`` k records every k-th query only (a deterministic
     systematic subsample, so large budgets stay affordable; no random draw).
+
+    ``refill`` (``REFILLS``; the rejection variant only) controls or counts the forced draws of the refill
+    (``control_refill``, whose counts are in ``refill_counts``). None, the default, leaves the program alone.
     """
 
     def __init__(
@@ -329,6 +435,7 @@ class INTMCPAgent:
         record_stride=1,
         end_token=False,
         end_diag=False,
+        refill=None,
     ):
         if variant not in VARIANTS:
             raise ValueError(f"variant must be one of {VARIANTS}")
@@ -356,6 +463,9 @@ class INTMCPAgent:
             limit = math.ceil(TUNED_REJECTIONS * target / NestedSearchTree.SAMPLE_RETRY_LIMIT)
             for tree in _trees(self.tree):
                 tree.SAMPLE_FAIL_LIMIT = limit
+        if refill is not None and variant != "rejection":
+            raise ValueError("The refill control belongs to the rejection variant")
+        self.refill_counts = None if refill is None else control_refill(self.tree, refill, seed)
         if opponent != "search":
             if level < 2:
                 raise ValueError("Only a level-2 or higher agent predicts an intentional opponent")

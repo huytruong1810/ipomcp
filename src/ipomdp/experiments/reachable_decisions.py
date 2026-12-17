@@ -392,7 +392,7 @@ def decide(problem, kind, budget, seed, modeled=0, particles=0, particle_filter=
            cache_size=200_000, rts_published=False, certified=None, modeled_options=None,
            compression="stratified", intmcp_uct_c=None, intmcp_record=False, count_work=False,
            intmcp_model="kernels", intmcp_rollouts="random", intmcp_end_token=False, intmcp_end_diag=False,
-           planner_cache=4096):
+           planner_cache=4096, intmcp_refill=None):
     """One decision of an arm on a stored problem, scored against its exact Q.
 
     ``ladder`` (I-POMCP only): budgets below ``budget`` at which the same tree is also scored, each stage
@@ -425,6 +425,10 @@ def decide(problem, kind, budget, seed, modeled=0, particles=0, particle_filter=
     recorded in the row as ``intmcp_end_token``. ``intmcp_end_diag`` (read-only): the row's ``intmcp_end_diag`` holds,
     per real update of the replay, the root's particle count, the share of them whose trajectory reached an end, and
     the forced share.
+
+    ``intmcp_refill`` ("forced" or "matching", the rejection variant only): the control of the forced draws of the
+    authors' refill (``baselines.intmcp.control_refill``). The row's ``intmcp_refill`` holds the mode and the counts per
+    level.
 
     A digest-only problem (no exact Q, beyond the exact solver's reach) gives an unscored row: its CPU and
     values, with ``scored`` false and no loss.
@@ -483,14 +487,17 @@ def decide(problem, kind, budget, seed, modeled=0, particles=0, particle_filter=
             if intmcp_rollouts != "random":
                 row["intmcp_rollouts"] = intmcp_rollouts
             agent = pursuit_agent(physics, level, budget, horizon, GAMMA, seed, variant=variant,
-                                  rollouts=intmcp_rollouts, uct_c=intmcp_uct_c)
+                                  rollouts=intmcp_rollouts, uct_c=intmcp_uct_c, refill=intmcp_refill)
         elif intmcp_model != "kernels" or intmcp_rollouts != "random":
             raise ValueError("intmcp_model is 'kernels' or 'authors', and the rollout policy is chosen on the authors' "
                              "model only")
         else:
             agent = INTMCPAgent(physics, level, budget, horizon, GAMMA, seed, variant=variant,
                                 opponent=opponent, uct_c=intmcp_uct_c, record_predictions=record,
-                                record_stride=stride, end_token=intmcp_end_token, end_diag=intmcp_end_diag)
+                                record_stride=stride, end_token=intmcp_end_token, end_diag=intmcp_end_diag,
+                                refill=intmcp_refill)
+        if intmcp_refill is not None:
+            row["intmcp_refill"] = dict(mode=intmcp_refill, levels=agent.refill_counts)
         agent.search()
         for action, observation in steps_taken:
             agent.update_root(action, observation)
@@ -765,6 +772,9 @@ def build_parser():
                      help="I-NTMCP on our adapter: an ended step's observations become one token (UAV, Wumpus, tiger)")
     dec.add_argument("--intmcp-end-diag", action="store_true",
                      help="I-NTMCP on our adapter: record, per real update, the root's share of particles past an end")
+    dec.add_argument("--intmcp-refill", choices=("forced", "matching"), default=None,
+                     help="I-NTMCP, rejection variant (a control): count the draws that the authors' refill does not check "
+                          "(forced), or repeat each of them until it agrees with the agent's observation (matching)")
     dec.add_argument("--out", type=Path, required=True)
     return parser
 
@@ -798,7 +808,8 @@ def main():
                      certified_options(args), modeled_options(args), args.compression,
                      args.intmcp_uct_c, args.intmcp_record, args.count_work, args.intmcp_model,
                      args.intmcp_rollouts, intmcp_end_token=args.intmcp_end_token,
-                     intmcp_end_diag=args.intmcp_end_diag, planner_cache=args.planner_cache)
+                     intmcp_end_diag=args.intmcp_end_diag, planner_cache=args.planner_cache,
+                     intmcp_refill=args.intmcp_refill)
         row["total_cpu_seconds"] = time.process_time() - started
     _write(args.out, row)
 

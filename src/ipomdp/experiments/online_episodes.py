@@ -67,7 +67,7 @@ class Arm:
                                               seed=seed)
             return
         args = rd.build_parser().parse_args(["decide", "--problem", "-", "--out", "-", *flags])
-        if args.ladder or args.count_work or args.intmcp_record or args.intmcp_end_diag:
+        if args.ladder or args.count_work or args.intmcp_record or args.intmcp_end_diag or args.intmcp_refill:
             raise ValueError("An episode arm takes no ladder, work count, record or diagnostic")
         self.kind = args.planner
         self.flags = flags
