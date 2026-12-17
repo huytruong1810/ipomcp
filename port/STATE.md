@@ -103,5 +103,6 @@ Package 3.
 - Release 11 (main a004ca3): every planner's failure row records failed_in and failed_cpu_seconds; in the port for IPF + RTS
   (our planner had it). Python a004ca3 against the port: 53 IPF rows that fail (cold ones included) and 40 mcts rows, all equal.
 - Every exact list is now equal in full (exact_uav above 60 s: 431 of 431; exact_pe's last row passed alone).
-- Next: the reference rows of release 11 for our planner when they exist; IPF + RTS gates (own-seed rows, check table);
-  SPEED.md when the machine is quiet.
+- IPF + RTS own-seed rows: 1,659 of 1,659 equal (commit 7dd4895).
+- Next: the reference rows of release 11 for our planner when they exist; the IPF + RTS check table when it exists;
+  SPEED.md (port/speed.py now names the Python it ran; it retries while the host lacks memory).

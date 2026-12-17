@@ -58,10 +58,12 @@ def main():
     parser.add_argument("--cap", type=float, default=6000)
     parser.add_argument("--binary", required=True)
     parser.add_argument("--out", required=True)
+    parser.add_argument("--python-label", default="the Python in PYTHONPATH", help="which Python code ran, for the report's first line")
     args = parser.parse_args()
     gates = args.gates or sorted(p.stem for p in GATES.glob("*.tsv"))
     out = Path(args.out)
-    lines = [f"Measured {time.strftime('%Y-%m-%d %H:%M')}, {args.jobs} rows at a time, Python and the port on each row in turn.", "",
+    lines = [f"Measured {time.strftime('%Y-%m-%d %H:%M')}, {args.jobs} rows at a time, Python and the port on each row in turn; "
+             f"Python: {args.python_label}; rows whose stored Python run took at most {args.cap:g} CPU-s.", "",
              "| list | rows | Python CPU-s | port CPU-s | ratio (median) | Python peak MB (median / max) | port peak MB (median / max) | "
              "decision CPU-s Python / port | equal |",
              "|---|---|---|---|---|---|---|---|---|"]
