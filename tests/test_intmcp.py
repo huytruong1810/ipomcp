@@ -350,7 +350,7 @@ def test_the_driver_records_the_end_token_and_the_diagnostic_only_when_asked():
 
 
 RARE = ("Breeze", "Glitter", "Stench")
-"""What the Wumpus agent perceives after "Forward" in few of its particles (Codex's case): the rejection budget of a
+"""What the Wumpus agent perceives after "Forward" in few of its particles (a case found in review): the rejection budget of a
 small search runs out, and the authors' refill completes the belief with unchecked draws."""
 
 
