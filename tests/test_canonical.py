@@ -107,3 +107,47 @@ def test_rollout_memory_memo_equals_the_update_and_returns_fresh_dicts():
                 second = physics.update_rollout_memory(memory, action, observation, "i")
                 assert first == expected and list(first) == list(expected)
                 assert first is not second
+
+
+def test_the_two_zeros_have_one_encoding():
+    assert canonical.stable_value(-0.0) == canonical.stable_value(0.0) != canonical.stable_value(0)
+    assert canonical.state_key((1.5, -0.0)) == canonical.state_key((1.5, 0.0))
+
+
+@pytest.mark.parametrize("domain", ["tiger-joint", "uav", "wumpus3", "rc-cap3", "pe-r2-c26"])
+def test_the_packaged_domains_write_equal_values_one_way_and_their_rows_sum_to_one(domain):
+    """Equal states, actions and observations get one encoding, so equal beliefs get one digest; and the exact sum of every
+    kernel row is within the residual that the certificates allow. All states a few steps from the start, at most 300."""
+    from fractions import Fraction
+
+    from ipomdp.belief.finite_filter import KERNEL_RESIDUAL
+    from ipomdp.experiments.reachable_decisions import make_physics
+
+    physics, encodings = make_physics(domain), {}
+
+    def check(items):
+        assert abs(1 - sum(Fraction(p) for _, p in items)) <= KERNEL_RESIDUAL
+        for value, p in items:
+            encodings.setdefault(value, set()).add(canonical.state_key(value))
+        return [value for value, p in items if p > 0]
+
+    for agent in ("i", "j"):
+        for value in (*physics.get_all_actions(agent), *physics.get_all_observations(agent)):
+            encodings.setdefault(value, set()).add(canonical.state_key(value))
+    waiting = check(physics.initial_distribution())[:40]
+    visited = set(waiting)
+    while waiting and len(visited) < 300:
+        state = waiting.pop(0)
+        if physics.is_terminal(state):
+            continue
+        for a in physics.get_all_actions("i"):
+            for b in physics.get_all_actions("j"):
+                joint = {"i": a, "j": b}
+                for following in check(physics.transition_distribution(state, joint)):
+                    if not physics.is_terminal(following):
+                        for agent in ("i", "j"):
+                            check(physics.observation_distribution(following, joint, agent))
+                    if following not in visited:
+                        visited.add(following)
+                        waiting.append(following)
+    assert len(encodings) > 3 and all(len(texts) == 1 for texts in encodings.values())

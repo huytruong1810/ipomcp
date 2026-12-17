@@ -331,15 +331,16 @@ def control_refill(tree, mode, seed):
 
     Returns one dict of counts per level of the package, from ``tree`` down, updated as the agent runs: ``refills``
     that reached the forced draws; particles ``missing`` there; first draws that ``disagree`` with the observation and
-    that have ``ended`` the episode (one draw can do both); repeated ``proposals``; particles ``kept`` although they do
-    either; and particles whose history was ``inherited`` wrong from an earlier step.
+    that have ``ended`` the episode (one draw can do both), and those that do at least one of the two (``bad_first``);
+    repeated ``proposals``; particles ``kept`` although they do either; and particles whose history was ``inherited``
+    wrong from an earlier step, which neither mode looks at.
     """
     if mode not in REFILLS:
         raise ValueError(f"refill must be one of {REFILLS}")
     streams, counts = _RefillStreams(tree.model, seed), []
     for nested in _trees(tree):
-        counts.append(dict(level=nested.nesting_level + 1, refills=0, missing=0, disagree=0, ended=0, proposals=0,
-                           kept=0, inherited=0))
+        counts.append(dict(level=nested.nesting_level + 1, refills=0, missing=0, disagree=0, ended=0, bad_first=0,
+                           proposals=0, kept=0, inherited=0))
         nested._rejection_sample = _controlled(nested, mode, streams, counts[-1])
     return counts
 
@@ -368,6 +369,7 @@ def _controlled(tree, mode, streams, count):
             particle, disagrees, ended = draw(parent, action, observation)
             count["disagree"] += disagrees
             count["ended"] += ended
+            count["bad_first"] += disagrees or ended
             if mode == "matching" and left and (disagrees or ended):
                 authors = particle
                 with streams:

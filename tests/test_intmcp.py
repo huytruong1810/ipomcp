@@ -376,7 +376,10 @@ def test_counting_the_forced_draws_changes_nothing():
     own, nested = forced.refill_counts
     assert (own["level"], nested["level"]) == (2, 1)
     assert own["missing"] >= own["disagree"] == round(plain.forced_shares[0] * len(particles)) >= own["ended"]
-    assert own["refills"] >= 1 and own["proposals"] == own["inherited"] == 0 and own["kept"] >= own["disagree"]
+    assert own["refills"] >= 1 and own["proposals"] == own["inherited"] == 0
+    for count in forced.refill_counts:  # without repetitions every contradicting draw stays, and each counts once
+        assert max(count["disagree"], count["ended"]) <= count["bad_first"] == count["kept"]
+        assert count["bad_first"] <= count["disagree"] + count["ended"]
 
 
 def test_the_matching_refill_keeps_only_particles_that_agree_with_the_observation():
@@ -394,7 +397,7 @@ def test_the_matching_refill_keeps_only_particles_that_agree_with_the_observatio
             assert a.state == b.state and a.history.agent_histories == b.history.agent_histories
     assert after_matching == after_forced
     count, reference = matching.refill_counts[0], forced.refill_counts[0]
-    first_draws = ("refills", "missing", "disagree", "ended")
+    first_draws = ("refills", "missing", "disagree", "ended", "bad_first")
     assert [count[k] for k in first_draws] == [reference[k] for k in first_draws]
     assert count["proposals"] >= count["disagree"] > 0 == count["inherited"] == count["kept"]
 
@@ -427,3 +430,17 @@ def test_a_refill_without_a_matching_draw_keeps_the_authors_and_the_driver_recor
         decide(problem, "intmcp", 20, 0, variant="tuned", intmcp_refill="matching")
     with pytest.raises(ValueError, match="refill must be one of"):
         decide(problem, "intmcp", 20, 0, variant="rejection", intmcp_refill="other")
+
+
+def test_a_row_records_the_action_that_the_program_returns():
+    """The first action in the tree's order with the largest mean value, also where several share it (``policy`` is uniform there)."""
+    from ipomdp.experiments.reachable_decisions import decide
+
+    problem = dict(domain="rc-cap3", level=1, horizon=1, seed=0, steps=0, digest="none", history=[])
+    ties = 0
+    for seed in range(20):
+        row = decide(problem, "intmcp", 30, seed, variant="rejection")
+        assert row["returned_action"] == max(row["values"], key=row["values"].get)
+        assert row["returned_action"] in row["policy"]
+        ties += len(row["policy"]) > 1
+    assert ties  # otherwise the loop shows nothing about ties

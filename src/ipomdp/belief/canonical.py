@@ -21,7 +21,11 @@ posteriors whenever the encodings ordered their atoms differently.
 Encoding rules
 --------------
 - Values are encoded structurally by ``stable_value``: never ``repr``, object
-  ids, or Python's randomized ``hash``. Floats are encoded exactly via ``hex``.
+  ids, or Python's randomized ``hash``. Floats are encoded exactly via ``hex``,
+  with one zero.
+- Values that compare equal must have one encoding. Python has 1 == 1.0 == True,
+  which are three encodings, so a domain writes each field of its states, actions
+  and observations with one type (tests/test_canonical.py checks the packaged ones).
 - Physics is identified by its class and its public attribute values, so two
   separately constructed but identical models encode identically.
 - A nested belief is encoded by its digest, computed recursively and memoized.
@@ -47,7 +51,7 @@ def stable_value(value):
     if isinstance(value, float):
         if not math.isfinite(value):
             raise ValueError("Nonfinite value cannot identify a model")
-        return ["float", value.hex()]
+        return ["float", (value + 0.0).hex()]  # -0.0 == 0.0, so both are written as 0.0
     if is_dataclass(value):
         return [
             type(value).__module__,

@@ -498,10 +498,10 @@ def decide(problem, kind, budget, seed, modeled=0, particles=0, particle_filter=
                                 refill=intmcp_refill)
         if intmcp_refill is not None:
             row["intmcp_refill"] = dict(mode=intmcp_refill, levels=agent.refill_counts)
-        agent.search()
+        returned = agent.search()
         for action, observation in steps_taken:
             agent.update_root(action, observation)
-            agent.search()
+            returned = agent.search()
         total = time.process_time() - started
         policy = greedy_policy(agent.values)
         if record is not None:
@@ -514,8 +514,8 @@ def decide(problem, kind, budget, seed, modeled=0, particles=0, particle_filter=
             row["loss_shared"] = _loss(policy, problem["q_shared"])
         return row | dict(
             loss=_loss(policy, q), policy={str(a): p for a, p in policy.items()},
-            values={str(a): v for a, v in agent.values.items()}, cpu_seconds=agent.search_cpu_seconds,
-            history_cpu_seconds=total - agent.search_cpu_seconds,
+            values={str(a): v for a, v in agent.values.items()}, returned_action=str(returned),
+            cpu_seconds=agent.search_cpu_seconds, history_cpu_seconds=total - agent.search_cpu_seconds,
             forced_share=max(agent.forced_shares, default=0.0),
         )
     defaults = PlannerConfig(1, 1, 1)

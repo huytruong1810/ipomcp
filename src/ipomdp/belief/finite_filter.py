@@ -51,11 +51,19 @@ class Posterior:
     evidence: float
 
 
+KERNEL_RESIDUAL = 2.0**-52
+"""How far a distribution's sum may be from one: rounded weights divided by their rounded sum stay within it.
+
+The rounding allowance of certified search (``policy.rounding_allowance``) has room for this much in each distribution of
+a step and for no more, so a coarser row is refused and not repaired.
+"""
+
+
 @lru_cache(maxsize=1024)
 def _check_distribution_cached(items: tuple, description: str):
     if not items or any(not math.isfinite(p) or p < 0 for _, p in items):
         raise ValueError(f"{description} must have finite nonnegative probabilities")
-    if not math.isclose(math.fsum(p for _, p in items), 1.0, rel_tol=1e-12, abs_tol=1e-12):
+    if abs(math.fsum(p for _, p in items) - 1.0) > KERNEL_RESIDUAL:
         raise ValueError(f"{description} probabilities must sum to one")
     if len({value for value, _ in items}) != len(items):
         raise ValueError(f"{description} must not repeat outcomes")
