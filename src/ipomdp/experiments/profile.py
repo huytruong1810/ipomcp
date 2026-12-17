@@ -2,7 +2,8 @@
 
 A profile names a full I-POMCP configuration, so a single decision and an episode that
 state the same profile run the same planner. ``certified`` is certified search directed by
-its bounds: belief-dependent frontier bounds, probability-weighted scoring, the exact
+its bounds: belief-dependent frontier bounds (with the known law of a level-0 opponent),
+probability-weighted scoring, the exact
 two-step tail, pruning and IEMax selection; each simulation refines, at the root, the
 largest upper bound among the actions that may still be optimal and whose interval is open
 (``root_rule="open"``), follows the open branch with the largest probability-weighted gap,
@@ -26,7 +27,7 @@ def own_options(profile, selection=None):
     _check(profile)
     selection = selection or "iemax"
     directed = dict(outcome="gap", root_rule="open") if selection == "iemax" else dict(outcome="sample", root_rule="upper")
-    return dict(frontier_bounds="ifib", scoring="pw", exact_tail=True, prune=True,
+    return dict(frontier_bounds="ifib-level0", scoring="pw", exact_tail=True, prune=True,
                 leaf_eval="bound", lazy_expansion=True, selection=selection) | directed
 
 
@@ -40,8 +41,9 @@ def modeled_options(profile, cap, selection=None, pilot=MODELED_PILOT):
 # "gap" returns the descent to the sampled outcome rule (outcome "sample", root rule "upper"); the gap rule needs
 # pruning and IEMax and makes leaf evaluation and lazy expansion irrelevant, so "prune" and "bound_leaves" are
 # accepted only with "gap" switched off as well. "resolution" acts on modeled levels only: each searches its whole
-# budget and is predicted by its argmax.
-OFF_COMPONENTS = ("gap", "exact_tail", "prune", "bound_leaves", "pw_scoring", "resolution")
+# budget and is predicted by its argmax. "level0_law" bounds a level-0 opponent like any other agent, as if its law were
+# unknown.
+OFF_COMPONENTS = ("gap", "exact_tail", "prune", "bound_leaves", "pw_scoring", "resolution", "level0_law")
 
 
 def switch_off(options, components, modeled=False):
@@ -65,6 +67,8 @@ def switch_off(options, components, modeled=False):
         options |= dict(leaf_eval="rollout", lazy_expansion=False)
     if "pw_scoring" in components:
         options["scoring"] = "legacy"
+    if "level0_law" in components:
+        options["frontier_bounds"] = "ifib"
     if "resolution" in components and modeled:
         options.pop("modeled_resolution", None)
         options["modeled_prediction"] = "argmax"

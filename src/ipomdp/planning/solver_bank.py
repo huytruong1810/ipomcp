@@ -30,6 +30,7 @@ from ipomdp.belief import canonical
 from ipomdp.belief.compressed_filter import CompressedInteractiveFilter
 from ipomdp.belief.finite_belief import MentalModel
 from ipomdp.belief.finite_filter import FiniteInteractiveFilter, checked_distribution
+from ipomdp.belief.frame import AgentFrame
 from ipomdp.belief.particle_filter import (
     IPF_SMOOTHING,
     ParticleInteractiveFilter,
@@ -57,6 +58,7 @@ class SolverBank:
         search_particles=None,
         max_branches=100_000,
         compression="stratified",
+        cache_size=4096,
     ):
         """``seed`` determines all randomness of this bank's models.
 
@@ -86,6 +88,10 @@ class SolverBank:
 
         ``max_branches`` guards exact real updates (``FiniteInteractiveFilter``);
         it only ever raises, so raising it changes no completed update.
+
+        ``cache_size`` bounds the stores of exact posteriors and of chance laws
+        (entries; memory against CPU, never a result). A search that returns to
+        more histories than that recomputes their beliefs.
         """
         if type(seed) is not int:
             raise TypeError("A solver bank needs an explicit integer seed")
@@ -100,7 +106,7 @@ class SolverBank:
         self.filter = (
             FILTERS[particle_filter](self.policy, particles, seed, **options)
             if particles is not None
-            else FiniteInteractiveFilter(self.policy, cache_size=4096, max_branches=max_branches)
+            else FiniteInteractiveFilter(self.policy, cache_size=cache_size, max_branches=max_branches)
         )
         self.search_filter = (
             CompressedInteractiveFilter(self.policy, search_particles, seed, **options)
@@ -113,10 +119,14 @@ class SolverBank:
         self.ordered_mass = lru_cache(maxsize=16384)(canonical.canonical_mass)
         self._cumulative_mass = lru_cache(maxsize=16384)(self._cumulative)
         self.expected_rewards = lru_cache(maxsize=65536)(self._expected_rewards)
-        self.continuation_law = lru_cache(maxsize=4096)(self._continuation_law)
+        self.continuation_law = lru_cache(maxsize=cache_size)(self._continuation_law)
         self._frontier_bounds = {}
-        # Levels at which some modeled solve ended unresolved (groundedness in bi-level soundness, THEORY.md).
+        # Groundedness in bi-level soundness (THEORY.md): the levels at which some modeled solve ended unresolved so far, the
+        # levels among them that modeled solutions are charged for (``charge_unresolved``), and the levels of the solutions
+        # that read those charges.
         self.unresolved_levels = set()
+        self.charged_levels = frozenset()
+        self._charge_readers = set()
 
     # ------------------------------------------------------------------ #
     # Physical prior
@@ -231,15 +241,41 @@ class SolverBank:
         """delta_hat of an opponent model if it is grounded, else 1 (bi-level soundness, THEORY.md).
 
         Level 0 is known exactly (0). A model at level L is grounded when no
-        solve at a level below L ended unresolved, since its belief was formed
-        with the laws of those levels (conservative: tracked per level).
+        level below L is charged, since its belief was formed with the laws of
+        those levels (conservative: tracked per level).
         """
         if model.frame.level == 0:
             return 0.0
         _, delta = self.policy_status(model)
-        if any(level < model.frame.level for level in self.unresolved_levels):
-            return 1.0
-        return delta
+        return delta if self.grounded_level(model.frame.level) else 1.0
+
+    def grounded_level(self, level):
+        """True when no level below ``level`` is charged as unresolved."""
+        return all(charged >= level for charged in self.charged_levels)
+
+    def charge_unresolved(self):
+        """Charge every level found unresolved; True if modeled solutions in use were computed without that charge.
+
+        Whether a level has an unresolved solve is known only after the solves have run, and a solution above it
+        depends on it (``deviation``). The charged levels are therefore fixed while a decision is computed, and a
+        decision that finds a new unresolved level below a solution it used is computed again with that level
+        charged (``charged``): a modeled solution then depends on its model and on the charged
+        levels, never on the order of the queries. The solutions computed without the charge are dropped here.
+        At level 2 nothing is ever repeated: a level-1 model faces level 0, whose law is exact.
+        """
+        new = self.unresolved_levels - self.charged_levels
+        self.charged_levels = frozenset(self.unresolved_levels)
+        if not any(reader > level for level in new for reader in self._charge_readers):
+            return False
+        self.clear_caches()
+        return True
+
+    def charged(self, compute):
+        """``compute()``, repeated until every modeled solution it used was computed with every needed charge."""
+        while True:
+            result = compute()
+            if not self.charge_unresolved():
+                return result
 
     def _evaluate_policy(self, model):
         """(policy items, resolved, delta_hat), cached together so eviction cannot separate them."""
@@ -251,6 +287,8 @@ class SolverBank:
             resolved, delta = (True, 0.0) if getattr(solver, "exact_policies", False) else (False, 1.0)
         else:
             policy, resolved, delta = solution(model)
+        if getattr(solver, "reads_charges", False):
+            self._charge_readers.add(model.frame.level)
         if not resolved:
             self.unresolved_levels.add(model.frame.level)
         return tuple(policy.items()), resolved, delta
@@ -321,21 +359,25 @@ class SolverBank:
         law = ((o, math.fsum(weights)) for o, weights in terms.items())
         return tuple((o, p) for o, p in law if p > 0)
 
-    def frontier_bounds(self, model, gamma, depth):
+    def frontier_bounds(self, model, gamma, depth, level0_law=False):
         """The shared ``FrontierBounds`` of ``model``'s agent (``planning.frontier_bounds``).
 
-        One instance per (physics, agent, opponent, gamma, depth), so real
+        One instance per (physics, agent, opponent, gamma, depth, ``level0_law``), so real
         decisions and modeled solves of the same agent share the state tables.
+        ``level0_law``: average over the law of a level-0 opponent instead of bounding it.
         """
         physics, agent_id = model.frame.pomdp_model, model.frame.agent_id
         others = {atom.opponent.frame.agent_id for atom, _ in model.belief.mass}
         if len(others) != 1:
             raise ValueError("Frontier bounds need exactly one opponent agent")
         other_id = others.pop()
-        key = (physics, agent_id, other_id, gamma, depth)
+        key = (physics, agent_id, other_id, gamma, depth, level0_law)
         bounds = self._frontier_bounds.get(key)
         if bounds is None:
-            bounds = FrontierBounds(physics, agent_id, other_id, gamma, depth)
+            law = None
+            if level0_law:
+                law = self.filter.action_distribution(MentalModel(AgentFrame(other_id, 0, physics)))
+            bounds = FrontierBounds(physics, agent_id, other_id, gamma, depth, level0=law)
             self._frontier_bounds[key] = bounds
         return bounds
 

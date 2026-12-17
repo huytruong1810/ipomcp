@@ -201,6 +201,7 @@ def test_options_with_another_planner_are_refused(options):
     (["gap", "prune"], dict(outcome="sample", root_rule="upper", prune=False)),
     (["gap", "bound_leaves"], dict(outcome="sample", root_rule="upper", leaf_eval="rollout", lazy_expansion=False)),
     (["resolution"], dict()),
+    (["level0_law"], dict(frontier_bounds="ifib")),
 ])
 def test_each_component_switched_off_reaches_i_and_every_modeled_level(built, off, changed):
     oracle.evaluate_case("mcts", 2, 20, 0, 0.3, **LEVEL_THREE, planner_options=profile.planner_options(
@@ -289,7 +290,7 @@ def test_the_panel_command_line_takes_the_profile(monkeypatch, tmp_path):
 
 
 def test_a_certified_row_with_an_exact_reference_lists_the_pruned_actions_and_scores_the_optimal_one():
-    row = oracle.evaluate_case("mcts", 2, 30, 0, 0.3, level=2, opponent_depth=2, modeled="exact",
+    row = oracle.evaluate_case("mcts", 3, 30, 0, 0.3, level=2, opponent_depth=3, modeled="exact",
                                reference="exact", planner_options=CERTIFIED)[0]
     valued, legal = set(row["estimated_q"]), set(row["oracle_q"])
     assert valued < legal and row["unvalued_actions"] == sorted(legal - valued, key=str)

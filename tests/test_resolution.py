@@ -7,12 +7,13 @@ import pytest
 from ipomdp.belief.finite_belief import FiniteBelief, InteractiveState, MentalModel
 from ipomdp.belief.frame import AgentFrame
 from ipomdp.domains.tiger import TIGER_LEFT, TIGER_RIGHT, JointTigerModel
-from ipomdp.experiments import reachable_decisions
+from ipomdp.experiments import profile, reachable_decisions
 from ipomdp.experiments.bootstrapper import HierarchyBuilder
 from ipomdp.planning.config import PlannerConfig
 from ipomdp.planning.i_pomcp import IPOMCPPlanner
 from ipomdp.planning.policy import TIE_TOLERANCE, greedy_policy, plausible_policy, plausible_sets
 from ipomdp.planning.solver_bank import SolverBank
+from ipomdp.planning.solver_types import SolverKey
 from ipomdp.planning.stopping import ModeledResolution
 from ipomdp.reference.best_response import BestResponseReference
 
@@ -156,3 +157,70 @@ def test_a_level_one_solve_resolves_although_other_solves_did_not():
     assert resolved and delta == 0
     exact = BestResponseReference(physics, bank, GAMMA).q_values(model, 3)
     assert policy == pytest.approx(greedy_policy(exact, TIE_TOLERANCE))
+
+
+class _BlindToTheGrowl(JointTigerModel):
+    """The coordination game in which i hears the same growl in every state, so that its belief stays where it was."""
+
+    def observation_distribution(self, state, joint_action, agent_id):
+        if agent_id == "i":
+            return ((("GL", "S"), 1.0),)
+        return super().observation_distribution(state, joint_action, agent_id)
+
+
+def _level_three(physics, cap):
+    """i at level 3 over j's level-2 and i's level-1 models, each searched with at most ``cap`` simulations."""
+    return reachable_decisions._planner(
+        physics, "mcts", 0, 10, 3, 3, cap, 0, "sampled", certified=profile.planner_options("certified"),
+        modeled_options=profile.level_options("certified", cap))
+
+
+def _j_at(planner, p):
+    model = planner.solver_bank.get_solver(SolverKey("j", 2)).model()
+    (x, _), (y, _) = model.belief.mass
+    return MentalModel(model.frame, FiniteBelief(((x, p), (y, 1 - p))))
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("game, cap, unresolved, beliefs_of_j", [
+    (_BlindToTheGrowl, 6, {2}, (0.5, 0.999)), (JointTigerModel, 3, {1, 2}, (0.5,))])
+def test_a_modeled_solution_does_not_depend_on_the_order_of_the_queries(game, cap, unresolved, beliefs_of_j):
+    # An unresolved solve used to widen every modeled solve that came after it, so two equal beliefs of i,
+    # written in two orders, gave two decisions in the first game. A solve is now widened only for unresolved
+    # levels below its own, and a decision that finds such a level is repeated with the level charged throughout.
+    results = []
+    for reverse in (False, True):
+        planner = _level_three(game(together_safe=40.0), cap)
+        rows = [(InteractiveState(s, _j_at(planner, p)), w / len(beliefs_of_j))
+                for p in beliefs_of_j for s, w in ((TIGER_LEFT, 0.825), (TIGER_RIGHT, 0.175))]
+        policy = planner.policy_for(planner.model(FiniteBelief(tuple(reversed(rows) if reverse else rows))))
+        bank = planner.solver_bank
+        assert bank.unresolved_levels == bank.charged_levels == unresolved
+        solution = bank._cached_policy(_j_at(planner, 0.5))
+        bank.clear_caches()
+        assert bank._cached_policy(_j_at(planner, 0.5)) == solution  # nor on what the caches still hold
+        results.append((policy, {a: planner.scores.bounds[a] for a in planner.actions}, solution))
+    assert results[0] == results[1]
+
+
+@pytest.mark.slow
+def test_a_decision_is_repeated_only_for_levels_that_another_modeled_level_reads(monkeypatch):
+    searches = []
+    original = IPOMCPPlanner._search
+
+    def counting(self, model, simulations, bounds=False):
+        searches.append(self.key.level)
+        return original(self, model, simulations, bounds)
+
+    monkeypatch.setattr(IPOMCPPlanner, "_search", counting)
+    planner = _level_three(JointTigerModel(together_safe=40.0), 3)
+    for repeats in (2, 1):  # level 1 ends unresolved below the level-2 models; its charge then stays
+        searches.clear()
+        planner.policy_for(planner.model())
+        assert planner.solver_bank.unresolved_levels == {1, 2} and searches.count(3) == repeats
+    two = reachable_decisions._planner(
+        JointTigerModel(together_safe=40.0), "mcts", 0, 60, 3, 2, 3, 0, "sampled",
+        certified=profile.planner_options("certified"), modeled_options=profile.level_options("certified", 3))
+    searches.clear()
+    two.policy_for(two.model())
+    assert two.solver_bank.unresolved_levels == {1} and searches.count(2) == 1  # level 1 reads only level 0

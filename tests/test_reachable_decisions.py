@@ -125,6 +125,7 @@ def test_the_certified_profile_is_the_gap_rule_and_switching_nothing_off_changes
 @pytest.mark.parametrize("off, changed", [
     (["exact_tail"], dict(exact_tail=False)),
     (["pw_scoring"], dict(scoring="legacy")),
+    (["level0_law"], dict(frontier_bounds="ifib")),
     (["gap"], dict(outcome="sample", root_rule="upper")),
     (["gap", "prune"], dict(outcome="sample", root_rule="upper", prune=False)),
     (["gap", "bound_leaves"], dict(outcome="sample", root_rule="upper", leaf_eval="rollout", lazy_expansion=False)),
@@ -162,3 +163,17 @@ def test_decide_refuses_an_outcome_rule_stated_beside_the_profile():
         certified_options(_profile_args(outcome="gap"))
     assert certified_options(_profile_args(profile=None, outcome="gap", root_rule="open", selection="iemax",
                                            prune=True, frontier_bounds="ifib"))["outcome"] == "gap"
+
+
+def test_the_size_of_the_planners_stores_changes_nothing_but_the_work():
+    from ipomdp.experiments.profile import planner_options
+
+    problem = json.loads(json.dumps(rd.reference("tiger-joint", 2, 3, seed=1, steps=1)))
+    rows = [rd.decide(problem, "mcts", 100, seed=0, modeled=100, certified=planner_options("certified", off=["level0_law"]),
+                      planner_cache=size) for size in (4096, 2)]
+    assert "planner_cache" not in rows[0] and rows[1].pop("planner_cache") == 2
+    for row in rows:
+        del row["cpu_seconds"]
+    assert rows[0] == rows[1]
+    with pytest.raises(ValueError, match="I-POMCP option"):
+        rd.decide(problem, "rts", 2, seed=0, planner_cache=2)

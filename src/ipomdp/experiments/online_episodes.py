@@ -81,7 +81,7 @@ class Arm:
         self.agent = rd._planner(physics, args.planner, seed, args.budget, horizon, level,
                                  args.modeled or args.budget, args.particles, args.particle_filter,
                                  args.modeled_exact, args.reference_cache, None, args.rts_published, certified,
-                                 modeled, args.compression)
+                                 modeled, args.compression, args.planner_cache)
 
     @staticmethod
     def _intmcp(physics, level, horizon, args, seed):

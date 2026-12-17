@@ -50,8 +50,23 @@ def plausible_sets(bounds, tie=TIE_TOLERANCE):
     tau_plus = tie * max(1.0, abs(m_lo), abs(m_hi))
     tau_minus = tie if m_lo <= 0 <= m_hi else tie * max(1.0, min(abs(m_lo), abs(m_hi)))
     plausible = frozenset(a for a, (_, hi) in bounds.items() if hi >= m_lo - tau_plus)
+    if not plausible:
+        raise ArithmeticError(f"Some interval's lower end lies above its upper end: {bounds}")
     certain = frozenset(a for a, (lo, _) in bounds.items() if lo >= m_hi - tau_minus)
     return certain & plausible, plausible
+
+
+def decision_policy(values, bounds, exact):
+    """The law of a real decision from its scored values and certified intervals.
+
+    When the intervals settle which actions are optimal (the certain and the
+    plausible set agree), the agent plays uniformly over that set, the law of
+    the exact solution, whatever the scored values of actions that search
+    ruled out early. Otherwise it plays the largest scored value; exactly
+    scored values (``exact``) tie within ``TIE_TOLERANCE``.
+    """
+    policy, settled, _ = plausible_policy(bounds)
+    return policy if settled else greedy_policy(values, TIE_TOLERANCE if exact else 0.0)
 
 
 def plausible_policy(bounds, tie=TIE_TOLERANCE):

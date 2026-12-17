@@ -173,11 +173,15 @@ class RTSPlanner(Planner):
             particles, weights = zip(*self.solver_bank.ordered_mass(model.belief))
             chosen = []
             for particle in rng.choices(particles, weights=weights, k=self.config.observation_samples):
+                # Only i's observation is wanted here: the successor belief advances every model of j itself.
                 following, joint, _, terminal = self.gen_model.tree_step(
-                    particle, action, self.key.agent_id, self.pomdp_model, rng
+                    particle, action, self.key.agent_id, self.pomdp_model, rng, advance_opponent=False
                 )
                 if terminal:
                     continue
+                if following.opponent.frame.level > 0:
+                    # j's own observation: not used, but drawn, so that a seed keeps the observations it samples for i.
+                    self.pomdp_model.sample_observation(following.state, joint, following.opponent.frame.agent_id, rng)
                 observation = self.pomdp_model.sample_observation(following.state, joint, self.key.agent_id, rng)
                 if observation not in chosen:
                     chosen.append(observation)

@@ -84,6 +84,35 @@ def test_published_backup_counts_only_sampled_observations():
     assert abs(published.recommendation_values["L"] + 1) < abs(full.recommendation_values["L"] + 1)
 
 
+def test_sampling_an_observation_leaves_out_the_other_agents_update_but_keeps_the_random_stream(monkeypatch):
+    # The successor belief advances every model of j itself, so the sampled step needs i's observation only. Steps
+    # that also advance j's model, as the generative model does by default, draw the same numbers.
+    physics = JointTigerModel(together_safe=40.0)
+    observe, values, asked, skip = JointTigerModel.sample_observation, [], [], []
+
+    def sample_observation(self, state, joint, agent_id, rng):
+        if agent_id == "j" and skip:  # the full step has drawn it already
+            return skip.pop()
+        return observe(self, state, joint, agent_id, rng)
+
+    monkeypatch.setattr(JointTigerModel, "sample_observation", sample_observation)
+    for full_step in (False, True):
+        bank, planner = _bank(physics, 40, depth=3, backup="published", k=3)
+
+        def tree_step(*args, advance_opponent=True, step=planner.gen_model.tree_step):
+            asked.append(advance_opponent)
+            result = step(*args, advance_opponent=full_step)
+            skip.extend([None] * full_step)
+            return result
+
+        planner.gen_model.tree_step = tree_step
+        planner.set_initial_belief(bank.filter.initial_belief(_prior(physics)))
+        planner.policy_for(planner.model())
+        values.append(planner.recommendation_values)
+    assert asked and not any(asked)
+    assert values[0] == values[1]
+
+
 def test_sparse_backup_is_the_default_and_keeps_old_seeds():
     assert RTSConfig(2, 2).backup == "sparse"
     with pytest.raises(ValueError):

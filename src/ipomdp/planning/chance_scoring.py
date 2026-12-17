@@ -59,7 +59,10 @@ Belief-dependent bounds and probability-weighted scoring (optional)
 [lo_r, hi_r] wherever a belief is at hand: an unsampled branch is bounded from
 its parent's belief, a rollout frontier and an untried action from their own
 (the I-FIB upper and blind lower bounds; intersected with the scalar ones).
-Values are unchanged; only intervals tighten.
+Values are unchanged; only intervals tighten. Tables that carry the law of a
+level-0 opponent (``FrontierBounds.level0``) give an action with two steps to
+go its exact value when every opponent is at level 0: the two bounds are then
+equal, and the action is scored from them, without its children's beliefs.
 
 ``scoring="pw"`` changes values: every branch of an evaluated action enters
 with its exact probability; an unsampled branch at three or more steps to go
@@ -155,6 +158,13 @@ class _Ctx:
         if self.frontier is None:
             return None
         return self.frontier.node_bounds(model, remaining, self.bank)
+
+    def closed_values(self, model, remaining):
+        """{a: exact Q(h, a)} of the actions whose value the tables of a level-0 opponent already give."""
+        if remaining != 2 or self.frontier is None or self.frontier.level0 is None:
+            return {}
+        nb = self.node_bounds(model, remaining)
+        return {a: lo for a, lo in nb.q_lo.items() if lo == nb.q_hi[a]}
 
 
 class _Span:
@@ -315,11 +325,12 @@ def _action_values(node, model, remaining, ctx):
     values, intervals = {}, None if span is None else {}
     exact = set(node.action_values) == set(rewards)
     nb = ctx.node_bounds(model, remaining) if remaining > 2 else None
+    closed = ctx.closed_values(model, remaining)
     for action, search_q in node.action_values.items():
-        if gamma == 0:
-            values[action] = rewards[action]
+        if gamma == 0 or action in closed:
+            values[action] = closed.get(action, rewards[action])
             if span is not None:
-                intervals[action] = (rewards[action], rewards[action])
+                intervals[action] = (values[action], values[action])
             continue
         law = bank.continuation_law(model, action)
         children = node.children.get(action, {})
@@ -411,12 +422,13 @@ def deviation_bound(root, model, depth, bank, successor, gamma):
         Delta(a) = min(W_H, W_H d(b) + gamma sum_o P(o, alive | b, a) e^{H-1}(ao)),
 
     with e^0 = 0 and e^r = W_r at a history the tree has not expanded. When no
-    modeled solve was left unresolved, every model is grounded and resolved,
+    level below this agent's is charged as unresolved
+    (``SolverBank.charge_unresolved``), every model is grounded and resolved,
     so Delta is 0 (part (iv)) and nothing is traversed.
     """
     physics, agent = model.frame.pomdp_model, model.frame.agent_id
     actions = [a for a, _ in bank.expected_rewards(model)]
-    if not bank.unresolved_levels:
+    if bank.grounded_level(model.frame.level):
         return {a: 0.0 for a in actions}
     if all(atom.opponent.frame.level == 0 for atom, _ in model.belief.mass):
         # Opponents' levels never change along a history, and level 0's law is known exactly,
@@ -472,8 +484,9 @@ def compression_bound(root, model, depth, bank, successor, gamma):
 
         c_1 = 0,  c_r(h, a) = gamma * sum_o P(o, alive | b_h, a) [W_{r-1} eps_{hao} + max_a' c_{r-1}(hao, a')]
 
-    over the children the tree expanded, and over every branch with two steps to go (those are
-    always valued from their own belief) (any other unexpanded branch contributes 0:
+    over the children the tree expanded, and over every branch with two steps to go (valued from
+    its own belief, except for the actions that the tables of a level-0 opponent close, whose
+    charge is then larger than needed and still valid) (any other unexpanded branch contributes 0:
     its interval comes from the parent's belief), with eps the mass a
     head-tail compression replaced to form the child's belief
     (``CompressedInteractiveFilter.loss``) and W_r the scalar return range,

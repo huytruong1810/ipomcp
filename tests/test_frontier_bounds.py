@@ -120,34 +120,37 @@ def setup(domain, level, depth):
 
 
 @pytest.mark.slow
+@pytest.mark.parametrize("level0_law", [False, True])
 @pytest.mark.parametrize("domain, level, depth", CASES)
-def test_the_frontier_chain_holds_at_random_beliefs(domain, level, depth):
+def test_the_frontier_chain_holds_at_random_beliefs(domain, level, depth, level0_law):
     physics, states, bank = setup(domain, level, depth)
     reference = BestResponseReference(physics, bank, GAMMA)
     span = _Span(*physics.reward_bounds("i"), GAMMA, depth)
     rng = random.Random(0)
     for _ in range(50 if level == 1 else 12):
         model = random_model(physics, level, rng, rng.sample(states, rng.randint(1, len(states))))
-        frontier = bank.frontier_bounds(model, GAMMA, depth)
+        frontier = bank.frontier_bounds(model, GAMMA, depth, level0_law=level0_law)
         for r in range(1, depth + 1):
             exact = reference.q_values(model, r)
             nb = frontier.node_bounds(model, r, bank)
             for k, action in enumerate(frontier.actions):
-                unit = sum(m * frontier.qbar(r, atom.state)[k] for atom, m in model.belief.mass)
+                unit = sum(m * frontier.qbar(r, atom.state, level0_law and atom.opponent.frame.level == 0)[k]
+                           for atom, m in model.belief.mass)
                 assert span.lo[r] - SLACK <= nb.q_lo[action] <= exact[action] + SLACK
                 assert exact[action] <= nb.q_hi[action] + SLACK
                 assert nb.q_hi[action] <= unit + SLACK
                 assert unit <= span.hi[r] + SLACK
 
 
+@pytest.mark.parametrize("level0_law", [False, True])
 @pytest.mark.parametrize("domain, level, depth", CASES)
-def test_branch_bounds_bracket_the_probability_weighted_successor_value(domain, level, depth):
+def test_branch_bounds_bracket_the_probability_weighted_successor_value(domain, level, depth, level0_law):
     physics, states, bank = setup(domain, level, depth)
     reference = BestResponseReference(physics, bank, GAMMA)
     rng = random.Random(1)
     for _ in range(20 if level == 1 else 6):
         model = random_model(physics, level, rng, rng.sample(states, rng.randint(1, len(states))))
-        frontier = bank.frontier_bounds(model, GAMMA, depth)
+        frontier = bank.frontier_bounds(model, GAMMA, depth, level0_law=level0_law)
         for r in range(2, depth + 1):
             nb = frontier.node_bounds(model, r, bank)
             for action in frontier.actions:
@@ -158,6 +161,30 @@ def test_branch_bounds_bracket_the_probability_weighted_successor_value(domain, 
                 for o, (p, successor) in positive.items():
                     value = p * max(reference.q_values(successor, r - 1).values())
                     assert nb.branch_lo[action][o] - SLACK <= value <= nb.branch_hi[action][o] + SLACK
+
+
+@pytest.mark.parametrize("domain, level, depth", CASES)
+def test_the_law_of_a_level_0_opponent_never_widens_a_bound(domain, level, depth):
+    physics, states, bank = setup(domain, level, depth)
+    reference = BestResponseReference(physics, bank, GAMMA)
+    rng = random.Random(2)
+    tighter = 0
+    for _ in range(20 if level == 1 else 6):
+        model = random_model(physics, level, rng, rng.sample(states, rng.randint(1, len(states))))
+        extremes, averaged = (bank.frontier_bounds(model, GAMMA, depth, level0_law=law) for law in (False, True))
+        assert extremes.level0 is None and averaged is not extremes
+        for r in range(1, depth + 1):
+            wide, narrow = (table.node_bounds(model, r, bank) for table in (extremes, averaged))
+            for action in averaged.actions:
+                assert wide.q_lo[action] - SLACK <= narrow.q_lo[action] <= narrow.q_hi[action] + SLACK
+                assert narrow.q_hi[action] <= wide.q_hi[action] + SLACK
+                tighter += narrow.q_hi[action] - narrow.q_lo[action] < wide.q_hi[action] - wide.q_lo[action] - 1e-6
+            if level == 1 and r <= 2:
+                # Every opponent is at level 0: the two bounds are one number, the exact value.
+                exact = reference.q_values(model, r)
+                assert narrow.q_lo == narrow.q_hi
+                assert all(math.isclose(narrow.q_lo[a], exact[a], rel_tol=0, abs_tol=SLACK) for a in exact)
+    assert tighter
 
 
 def test_no_uav_bound_exceeds_the_spotting_reward():

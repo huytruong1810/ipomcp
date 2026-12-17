@@ -82,7 +82,7 @@ from ipomdp.planning.config import (
     SELECTIONS,
     PlannerConfig,
 )
-from ipomdp.planning.policy import TIE_TOLERANCE, greedy_policy
+from ipomdp.planning.policy import decision_policy, greedy_policy
 from ipomdp.planning.solver_bank import SolverBank
 from ipomdp.planning.solver_types import SolverKey
 from ipomdp.planning.stopping import ModeledResolution
@@ -268,7 +268,7 @@ def _decoded(value):
 
 def _planner(physics, kind, seed, budget, horizon, level, modeled, particles, particle_filter,
              modeled_exact=False, cache_size=200_000, prior=None, rts_published=False, certified=None,
-             modeled_options=None, compression="stratified"):
+             modeled_options=None, compression="stratified", planner_cache=4096):
     """i at ``level`` with point-mass nesting; every modeled level is solved by the same kind of planner.
 
     With ``modeled_exact``, every modeled level is instead the exact best response at ``horizon`` to the
@@ -284,6 +284,8 @@ def _planner(physics, kind, seed, budget, horizon, level, modeled, particles, pa
     ``certified`` (I-POMCP only): ``PlannerConfig`` options of the certified planner (THEORY.md, "Certified search") for
     i's own decision; ``modeled_options`` (I-POMCP only) are those of every modeled level (certified search,
     ``modeled_resolution``, ``modeled_prediction``). Both default to today's configuration.
+    ``planner_cache`` (I-POMCP only): entries of the planner's stores of exact posteriors and chance laws
+    (``SolverBank``'s ``cache_size``: memory against CPU, values unchanged).
     """
     if certified and kind != "mcts":
         raise ValueError("Certified options are I-POMCP arms")
@@ -297,7 +299,7 @@ def _planner(physics, kind, seed, budget, horizon, level, modeled, particles, pa
             **(modeled_options or {}),
         )
         bank = SolverBank(seed, particles=particles or None, max_branches=REFERENCE_BRANCHES,
-                          compression=compression)
+                          compression=compression, cache_size=planner_cache)
     elif kind == "rts":
         backup = "published" if rts_published else "sparse"
         config = lower = RTSConfig(depth=horizon, observation_samples=budget, gamma=GAMMA, backup=backup)
@@ -389,7 +391,8 @@ def decide(problem, kind, budget, seed, modeled=0, particles=0, particle_filter=
            variant="published", modeled_exact=False, intmcp_opponent="search", ladder=None,
            cache_size=200_000, rts_published=False, certified=None, modeled_options=None,
            compression="stratified", intmcp_uct_c=None, intmcp_record=False, count_work=False,
-           intmcp_model="kernels", intmcp_rollouts="random", intmcp_end_token=False, intmcp_end_diag=False):
+           intmcp_model="kernels", intmcp_rollouts="random", intmcp_end_token=False, intmcp_end_diag=False,
+           planner_cache=4096):
     """One decision of an arm on a stored problem, scored against its exact Q.
 
     ``ladder`` (I-POMCP only): budgets below ``budget`` at which the same tree is also scored, each stage
@@ -401,6 +404,9 @@ def decide(problem, kind, budget, seed, modeled=0, particles=0, particle_filter=
     and nested solves the search really needed; scored after a warm first search, as by default, they are
     zero. The decision and every score are unchanged; the row's ``cpu_seconds`` is then the warm repeat, and
     the cost of the search is the last stage's ``cpu_seconds``. The row carries ``work_counted``.
+
+    ``planner_cache`` (I-POMCP): entries of the planner's stores of exact posteriors and chance laws, recorded in
+    the row when not the default; it changes memory and CPU only.
 
     ``certified``: non-default ``PlannerConfig`` options of i's own planner (``_planner``), recorded in the row.
     ``modeled_options``: the same for every modeled level. With them the row also carries bi-level soundness's
@@ -523,9 +529,13 @@ def decide(problem, kind, budget, seed, modeled=0, particles=0, particle_filter=
         if kind != "mcts":
             raise ValueError("Exact modeled levels are an I-POMCP arm")
         row["modeled"] = "exact"
+    if planner_cache != 4096:
+        if kind != "mcts":
+            raise ValueError("The planner's store size is an I-POMCP option")
+        row["planner_cache"] = planner_cache
     planner = _planner(physics, kind, seed, budget, horizon, level, modeled or budget, particles,
                        particle_filter, modeled_exact, cache_size, wide, rts_published, certified,
-                       modeled_options, compression)
+                       modeled_options, compression, planner_cache)
     try:
         for action, observation in steps_taken:
             planner.update_root(action, observation)
@@ -608,7 +618,7 @@ def _stage(simulations, scores, cpu_seconds, q):
     if scores.heuristic_branches:
         stage |= _heuristic(scores)
     if q is not None:
-        stage["loss"] = _loss(greedy_policy(scores.values, TIE_TOLERANCE if scores.exact else 0.0), q)
+        stage["loss"] = _loss(decision_policy(scores.values, bounds, scores.exact), q)
         stage["bounds_contain_reference"] = all(
             lo - 1e-9 <= q[str(a)] <= hi + 1e-9 for a, (lo, hi) in bounds.items())
     return stage
@@ -701,12 +711,16 @@ def build_parser():
                      help="solve every modeled level exactly (I-POMCP searches only at i's root)")
     dec.add_argument("--reference-cache", type=int, default=200_000,
                      help="with --modeled-exact: entries of the exact solver's caches (memory against CPU)")
+    dec.add_argument("--planner-cache", type=int, default=4096,
+                     help="I-POMCP: entries of the planner's stores of exact posteriors and chance laws (memory against "
+                          "CPU; values unchanged)")
     dec.add_argument("--rts-published", action="store_true",
                      help="IPF + RTS exactly as Doshi and Gmytrasiewicz (2009) publish it: their filter, backup and exact level 0")
     dec.add_argument("--ladder", type=int, nargs="+",
                      help="I-POMCP: also score the same tree at these smaller budgets (anytime intervals)")
     dec.add_argument("--frontier-bounds", choices=FRONTIER_BOUNDS, default="scalar",
-                     help="I-POMCP certified intervals: scalar (default) or belief-dependent I-FIB")
+                     help="I-POMCP certified intervals: scalar (default), belief-dependent I-FIB (ifib), or I-FIB with "
+                          "the known law of a level-0 opponent (ifib-level0)")
     dec.add_argument("--scoring", choices=SCORING, default="legacy",
                      help="I-POMCP scoring of unsampled branches: legacy (default) or probability-weighted")
     dec.add_argument("--exact-tail", action="store_true",
@@ -727,7 +741,7 @@ def build_parser():
                      help="with the gap outcome rule, without --profile: open (largest upper bound among undecided "
                           "actions); the profile sets it")
     dec.add_argument("--profile", choices=profile.PROFILES,
-                     help="certified: --frontier-bounds ifib --scoring pw --exact-tail --prune --selection iemax "
+                     help="certified: --frontier-bounds ifib-level0 --scoring pw --exact-tail --prune --selection iemax "
                           "--outcome gap --root-rule open (an explicit --selection ucb returns to the sampled rule)")
     dec.add_argument("--profile-off", nargs="+", choices=profile.OFF_COMPONENTS, default=None,
                      help="with --profile: switch these components off, in i's planner and every modeled level "
@@ -782,7 +796,7 @@ def main():
                      certified_options(args), modeled_options(args), args.compression,
                      args.intmcp_uct_c, args.intmcp_record, args.count_work, args.intmcp_model,
                      args.intmcp_rollouts, intmcp_end_token=args.intmcp_end_token,
-                     intmcp_end_diag=args.intmcp_end_diag)
+                     intmcp_end_diag=args.intmcp_end_diag, planner_cache=args.planner_cache)
         row["total_cpu_seconds"] = time.process_time() - started
     _write(args.out, row)
 

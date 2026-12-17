@@ -50,7 +50,9 @@ class PlannerConfig:
         frontier_bounds: Bounds on what search left unknown, used by certified
             scoring. ``"scalar"`` (default) is the horizon-only range of
             ``chance_scoring._Span``; ``"ifib"`` is the belief-dependent
-            interactive fast-informed bound of ``frontier_bounds``.
+            interactive fast-informed bound of ``frontier_bounds``;
+            ``"ifib-level0"`` is the same bound with the known law of a level-0
+            opponent averaged instead of bounded.
         scoring: ``"legacy"`` (default) keeps an action's whole search value
             when one of its observation branches was never sampled at three or
             more steps to go; ``"pw"`` weights every branch by its exact
@@ -165,6 +167,11 @@ class PlannerConfig:
                 raise ValueError("A gap-directed outcome rule needs the root rule 'open'")
 
     @property
+    def level0_law(self):
+        """True when the tables carry the known law of a level-0 opponent (``frontier_bounds.FrontierBounds``)."""
+        return self.frontier_bounds == "ifib-level0"
+
+    @property
     def certified_search(self):
         """True when search runs ``_simulate_certified`` instead of the legacy descent."""
         return (
@@ -177,7 +184,7 @@ class PlannerConfig:
         )
 
 
-FRONTIER_BOUNDS = ("scalar", "ifib")
+FRONTIER_BOUNDS = ("scalar", "ifib", "ifib-level0")
 SCORING = ("legacy", "pw")
 SELECTIONS = ("ucb", "iemax")
 PREDICTIONS = ("argmax", "plausible")

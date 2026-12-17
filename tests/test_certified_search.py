@@ -89,11 +89,14 @@ CONFIGS = [
     dict(frontier_bounds="ifib", exact_tail=True),
     dict(frontier_bounds="ifib", prune=True),
     dict(frontier_bounds="ifib", prune=True, leaf_eval="bound"),
+    dict(CERTIFIED, frontier_bounds="ifib-level0"),
+    dict(frontier_bounds="ifib-level0", prune=True),
 ]
 # The gap-directed outcome rule: every soundness test below also runs under each of these.
 DIRECTED = [
     dict(CERTIFIED, selection="iemax", outcome="gap", root_rule="open"),
     dict(frontier_bounds="ifib", prune=True, selection="iemax", outcome="gap", root_rule="open"),
+    dict(CERTIFIED, frontier_bounds="ifib-level0", selection="iemax", outcome="gap", root_rule="open"),
 ]
 
 
@@ -181,6 +184,67 @@ def test_certified_options_need_belief_dependent_bounds():
     assert PlannerConfig(10, 3, 10, frontier_bounds="ifib").certified_search is False
 
 
+@pytest.mark.parametrize("depth", [2, 3])
+def test_two_steps_to_go_need_no_posterior_when_the_opponent_is_at_level_0(depth):
+    # The tables of a level-0 opponent hold the exact values with two steps to go, so certified search and
+    # scoring take them from the history's own belief: beliefs are updated down to two steps to go and no
+    # further, and the decision is the one that the exact tail finds with the beliefs of the last step.
+    decisions, updates = [], []
+    for tables in ("ifib", "ifib-level0"):
+        planner = tiger(0.4, depth, 400, joint=True, **dict(DIRECTED[0], frontier_bounds=tables))
+        deepest = []
+        original = planner._history_successor
+
+        def counting(model, action, observation, original=original, deepest=deepest):
+            deepest.append(1)
+            return original(model, action, observation)
+
+        planner._history_successor = counting
+        decisions.append(planner.policy_for(planner.model()))
+        updates.append(len(deepest))
+        assert planner._resolved(planner.root)
+        check_every_history(planner)
+    assert decisions[0] == decisions[1]
+    assert updates[1] < updates[0] and (depth > 2 or updates[1] == 0)
+
+
+def test_a_settled_decision_plays_every_optimal_action_although_a_pruned_one_has_no_score():
+    # At p = 0.5 of the coordination game the two doors tie. Their scored values differ in the last bits and the
+    # third action was ruled out without a score, so the scores alone are not marked exact; the intervals settle
+    # the decision, and the agent plays the exact solution's law.
+    from ipomdp.planning.policy import decision_policy
+
+    values = {"OL": 3.0, "OR": 3.0 + 1e-13}
+    bounds = {"L": (-9.0, 1.0), "OL": (3.0, 3.0), "OR": (3.0 + 1e-13, 3.0 + 1e-13)}
+    assert decision_policy(values, bounds, exact=False) == {"OL": 0.5, "OR": 0.5}
+    # While an interval is open the largest scored value decides, without a tolerance ...
+    bounds["OL"] = (2.0, 3.5)
+    assert decision_policy(values, bounds, exact=False) == {"OR": 1.0}
+    # ... and exactly scored values tie within the tolerance of the exact solution.
+    assert decision_policy(values, bounds, exact=True) == {"OL": 0.5, "OR": 0.5}
+
+
+def test_bounds_of_a_history_stay_inside_the_interval_it_inherited():
+    from ipomdp.planning.node import CertifiedState
+
+    planner = tiger(0.5, 3, 40, **DIRECTED[0])
+
+    def tightened(lo, hi):
+        cert = CertifiedState(1.0, 4.0)
+        planner._tighten(cert, lo, hi)
+        return cert.lo, cert.hi
+
+    assert tightened(2.0, 3.0) == (2.0, 3.0)
+    assert tightened(0.0, 3.0) == (1.0, 3.0)
+    assert tightened(2.0, 9.0) == (2.0, 4.0)
+    assert tightened(4.0 + 1e-12, 4.0 + 1e-12) == (4.0, 4.0)  # rounding never crosses a bound
+    for crossing in ((5.0, 6.0), (-2.0, 0.0)):  # impossible with exact beliefs: an error, not a certificate
+        with pytest.raises(ArithmeticError, match="crossed"):
+            tightened(*crossing)
+    planner._exact_beliefs = False  # a compressed belief is another belief: the nearest end is kept
+    assert tightened(5.0, 6.0) == (4.0, 4.0) and tightened(-2.0, 0.0) == (1.0, 1.0)
+
+
 def test_a_lazy_frontier_is_scored_without_its_belief():
     # Scoring computes one belief update per expanded child of an unsolved
     # expanded history, and none for frontiers or below solved histories.
@@ -224,21 +288,24 @@ def _nodes(root):
 @pytest.mark.parametrize("options", [CONFIGS[0], CONFIGS[2]])
 def test_a_root_solved_at_expansion_still_decides(options):
     # When an action's bounds close at the largest upper bound before any search (UAV problem
-    # s4_k3: spotting for certain), the root is solved at expansion; it must still decide.
+    # s4_k3: spotting for certain), the root is solved at expansion; it must still decide. Here the
+    # tables are given L's exact value, which every other action's value is far below.
     from ipomdp.planning.frontier_bounds import NodeBounds
 
     planner = tiger(0.5, 3, 200, **options)
     model = planner.model()
     frontier = planner._bounds_for(planner.solver_bank.search_model(model))
     original = frontier.node_bounds
+    exact = BestResponseReference(planner.pomdp_model, planner.solver_bank, GAMMA).q_values(model, 3)
+    top = exact["L"]
+    assert all(value < top - 1.0 for action, value in exact.items() if action != "L")
 
     def closing(belief_model, r, bank):
         nb = original(belief_model, r, bank)
         if r != 3:
             return nb
-        top = max(nb.q_hi.values()) + 1.0
         q_lo = dict(nb.q_lo, L=top)
-        q_hi = dict(nb.q_hi, L=top)
+        q_hi = {a: min(hi, top - 1.0) for a, hi in nb.q_hi.items()} | {"L": top}
         return NodeBounds(q_lo, q_hi, nb.branch_lo, nb.branch_hi)
 
     frontier.node_bounds = closing
