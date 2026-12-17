@@ -68,3 +68,15 @@ Package 3.
 - Decision: the filter's policy provider is a context trait (belief::Ctx) instead of a stored closure, since a modeled policy (the exact
   solver) updates beliefs with the same filter. Caches are keyed by content and keep the first object, without size limits, except the exact
   solver's value and branch caches, which are cleared when they reach --reference-cache entries (cost only).
+
+## Dec 17, morning
+
+- Package 6 equal up to 60 s on every IPF list (commit 875d4fe).
+- Package 7 (rust/src/planner.rs: our planner with `--profile certified`, modeled levels resolved and predicted by their plausible sets,
+  the I-FIB tables, probability-weighted scoring, the deviation bound, the wide prior): every mcts list equal up to 60 s. Written from the
+  committed Python (main 0543d98); the level-1 option the owner is adding is not in it yet.
+- make_gates.py matched rows to problems by (domain, level, horizon, seed, steps, digest); problems with a given history share that key,
+  so 5,572 rows of mcts_wide had another problem's file. Rows now pick the problem their file name gives. verify.py got `--recheck`
+  (runs today's Python on a row that differs from the stored one).
+- Package 9: the episode command plays our planner too; 30 of 30 episodes of the other arms were equal before that.
+- Still to run: the dear rows (above 60 s) of every list, SPEED.md, the owner's level-1 option.

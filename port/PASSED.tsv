@@ -44,3 +44,15 @@ date	commit	gate	rows chosen	equal	in the list	Python CPU-s	port CPU-s
 2026-12-17 02:53	67bbc56+changes	ipf_uav	up to 60 s	999	1100	20097	794.4
 2026-12-17 02:54	67bbc56+changes	ipf_wumpus	up to 60 s	329	538	10888	531.6
 2026-12-17 02:55	67bbc56+changes	ipf_pe	up to 60 s	39	300	1573	134.4
+2026-12-17 03:06	875d4fe+changes	mcts_tiger	first 5	5	324	17	1.8
+2026-12-17 03:06	875d4fe+changes	mcts_uav	first 5	5	2124	8	0.4
+2026-12-17 03:06	875d4fe+changes	mcts_rc	first 5	5	61	0	0.0
+2026-12-17 03:06	875d4fe+changes	mcts_wumpus	first 5	5	619	5	0.7
+2026-12-17 03:06	875d4fe+changes	mcts_pe	first 5	5	200	98	10.9
+2026-12-17 03:08	875d4fe+changes	mcts_tiger	up to 60 s	278	324	8530	846.0
+2026-12-17 03:13	875d4fe+changes	mcts_uav	up to 60 s	1025	2124	25608	1651.4
+2026-12-17 03:13	875d4fe+changes	mcts_rc	up to 60 s	61	61	54	5.1
+2026-12-17 03:14	875d4fe+changes	mcts_wumpus	up to 60 s	228	619	3211	355.4
+2026-12-17 03:15	875d4fe+changes	mcts_pe	up to 60 s	72	200	2509	271.6
+2026-12-17 03:26	875d4fe+changes	mcts_wide	up to 60 s, 76 rechecked with today's Python	6194	6254	37279	3493.9
+2026-12-17 03:38	875d4fe+changes	mcts_wide	up to 60 s	6194	6254	37279	3266.7

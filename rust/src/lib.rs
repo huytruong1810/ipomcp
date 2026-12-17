@@ -11,6 +11,7 @@ pub mod intmcp_pe;
 pub mod dump;
 pub mod num;
 pub mod physics;
+pub mod planner;
 pub mod pyval;
 pub mod rts;
 pub mod run;

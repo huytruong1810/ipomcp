@@ -16,6 +16,7 @@ use crate::intmcp::{Agent, Options};
 use crate::intmcp_pe::PursuitAgent;
 use crate::physics::{make_physics, Physics};
 use crate::rng::PyRandom;
+use crate::planner::Planner;
 use crate::rts::Rts;
 use crate::run::{cpu_seconds, greedy_policy, Args, GAMMA};
 
@@ -36,6 +37,7 @@ enum Arm {
     Pursuit(Box<PursuitAgent>),
     Rts { rts: Box<Rts>, model: Rc<Model> },
     Exact { bank: Box<Exact>, model: Rc<Model>, horizon: usize },
+    Mcts(Box<Planner>),
 }
 
 enum Failure {
@@ -74,6 +76,11 @@ impl Arm {
                 let model = crate::rts::build(&rts, physics, level).map_err(|e| e.to_string())?;
                 Ok(Arm::Rts { rts: Box::new(rts), model })
             }
+            Some("mcts") => {
+                crate::planner::check_flags(&args)?;
+                let planner = Planner::new(physics.clone(), level, horizon, budget, args.int("modeled", 0) as usize, args.int("particles", 0) as usize, seed)?;
+                Ok(Arm::Mcts(Box::new(planner)))
+            }
             other => Err(format!("unimplemented: episode arm --planner {other:?}")),
         }
     }
@@ -109,6 +116,12 @@ impl Arm {
                 };
                 tolerance = 0.0;
             }
+            Arm::Mcts(planner) => {
+                return match planner.decide() {
+                    Ok((policy, _, _)) => Ok(policy),
+                    Err(e) => Err(self.status(e)),
+                };
+            }
             Arm::Exact { bank, model, horizon } => {
                 let (model, horizon) = (model.clone(), *horizon);
                 values = match bank.q_values(&model, horizon) {
@@ -136,6 +149,7 @@ impl Arm {
                 Ok(())
             }
             Arm::Rts { rts, model } => rts.update(model, action, observation, Some(false)).map(|p| *model = belief::model(&model.frame, Some(p.belief))),
+            Arm::Mcts(planner) => planner.update(action, observation),
             Arm::Exact { bank, model, .. } => {
                 belief::update(&mut **bank, model, action, observation, Some(false)).map(|p| *model = belief::model(&model.frame, Some(p.belief)))
             }

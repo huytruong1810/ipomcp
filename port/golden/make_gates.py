@@ -53,7 +53,8 @@ for folder in REFS:
         r = json.loads(path.read_text())
         if r.get("ended") or "digest" not in r:
             continue
-        problems.setdefault(key(r, r["seed"]), (path.relative_to(R), r.get("prior")))
+        # Problems with a given history (wide prior) share the key of their prior; the rows name them, see below.
+        problems.setdefault(key(r, r["seed"]), []).append((path.relative_to(R), r.get("prior")))
         if "q" not in r:
             continue
         flags = f"reference --domain {r['domain']} --level {r['level']} --horizon {r['horizon']} --seed {r['seed']} --steps {r['steps']}"
@@ -77,7 +78,14 @@ for folder in ROWS:
         if "planner" not in r:
             skipped["not a decision"] += 1
             continue
-        problem, prior = problems.get(key(r, r["problem_seed"]), (None, None))
+        candidates = problems.get(key(r, r["problem_seed"]), [])
+        if len(candidates) > 1:
+            # The row's file is named after its problem's file (M128_h2_047.json gives M128_h2_047_n64_100.json).
+            candidates = [c for c in candidates if path.name.startswith(c[0].stem + "_")]
+            if len(candidates) != 1:
+                skipped["problem file not certain"] += 1
+                continue
+        problem, prior = candidates[0] if candidates else (None, None)
         if problem is None:
             skipped["no problem file found"] += 1
             continue

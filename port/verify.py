@@ -7,6 +7,10 @@ Python run took at most S CPU seconds. The program is called with the list's fla
 that differs (its number for port/trace.sh and the fields, never a value), stops after ten of them, and adds a line to port/PASSED.tsv
 when every row is equal; only then the exit status is 0.
 
+--recheck: a row that differs from the stored one is run again with today's Python (the reference in src/), and the port's row is
+compared with that one instead. Such a row is printed as STALE (the stored row came from older code) and counts as equal when the two
+agree; the PASSED.tsv line then says how many rows were rechecked.
+
 Not compared: CPU seconds, and the diagnostics that only Python writes (IGNORED).
 """
 import argparse
@@ -66,6 +70,7 @@ def main():
     parser.add_argument("--first", type=int)
     parser.add_argument("--up-to", type=float)
     parser.add_argument("--jobs", type=int, default=1)
+    parser.add_argument("--recheck", action="store_true")
     args = parser.parse_args()
     failed = 0
     for gate in args.gates:
@@ -83,15 +88,29 @@ def main():
                 run = subprocess.run(command, capture_output=True, text=True)
                 if not out.exists():
                     return f"no row (exit {run.returncode}) {run.stderr.strip()[-200:]}"
-                return ", ".join(differences(json.loads((R / path).read_text()), json.loads(out.read_text())))
+                new = json.loads(out.read_text())
+                stored = differences(json.loads((R / path).read_text()), new)
+                if not stored or not args.recheck:
+                    return ", ".join(stored)
+                today = Path(folder) / "python.json"
+                command = [*os.environ["PORT_PYTHON"].split(), "-m", "ipomdp.experiments.reachable_decisions", *flags.split(),
+                           "--out", str(today)] + (["--problem", str(R / problem)] if problem != "-" else [])
+                run = subprocess.run(command, capture_output=True, text=True)
+                if not today.exists():
+                    return f"stored: {', '.join(stored)}; today's Python wrote no row (exit {run.returncode})"
+                now = differences(json.loads(today.read_text()), new)
+                return ("STALE " + ", ".join(stored)) if not now else f"stored: {', '.join(stored)}; today: {', '.join(now)}"
 
-        before, compared, bad, python = children_seconds(), 0, 0, 0.0
+        before, compared, bad, stale, python = children_seconds(), 0, 0, 0, 0.0
         with ThreadPoolExecutor(args.jobs) as pool:
             futures = [pool.submit(check, row) for row in rows]
             for number, (row, future) in enumerate(zip(rows, futures), 1):
                 difference = future.result()
                 compared, python = compared + 1, python + float(row[0])
-                if difference:
+                if difference.startswith("STALE "):
+                    stale += 1
+                    print(f"STALE row {number} {row[1]}: {difference[6:]}", flush=True)
+                elif difference:
                     bad += 1
                     print(f"DIFFERENT row {number} {row[1]}: {difference}", flush=True)
                 if bad == STOP_AFTER:
@@ -100,9 +119,11 @@ def main():
                         waiting.cancel()
                     break
         port = children_seconds() - before
-        print(f"{gate}: {compared - bad} of {compared} equal ({total} in the list); CPU-s Python {python:.0f}, port {port:.1f}", flush=True)
+        rechecked = f", {stale} of them equal to today's Python only" if stale else ""
+        print(f"{gate}: {compared - bad} of {compared} equal{rechecked} ({total} in the list); CPU-s Python {python:.0f}, port {port:.1f}",
+              flush=True)
         if compared and not bad:
-            record(gate, args, compared, total, python, port)
+            record(gate, args, compared, total, python, port, stale)
         failed += bad + (compared == 0)
     sys.exit(1 if failed else 0)
 
@@ -112,13 +133,15 @@ def children_seconds():
     return usage.ru_utime + usage.ru_stime
 
 
-def record(gate, args, compared, total, python, port):
+def record(gate, args, compared, total, python, port, stale=0):
     """Adds one line to port/PASSED.tsv."""
     def git(*words):
         return subprocess.run(["git", *words], capture_output=True, text=True).stdout.strip()
 
     commit = git("rev-parse", "--short", "HEAD") + ("+changes" if git("status", "--porcelain", "--", "rust") else "")
     chosen = f"first {args.first}" if args.first else f"up to {args.up_to:g} s" if args.up_to else "all"
+    if stale:
+        chosen += f", {stale} rechecked with today's Python"
     path = Path(__file__).parent / "PASSED.tsv"
     if not path.exists():
         path.write_text("date\tcommit\tgate\trows chosen\tequal\tin the list\tPython CPU-s\tport CPU-s\n")

@@ -7,6 +7,7 @@ use crate::run::{Args, Problem};
 pub fn decide(problem: Problem, planner: &str, args: &Args) -> Result<Map<String, J>, String> {
     match planner {
         "rts" => crate::rts::decide(&problem, args),
+        "mcts" => crate::planner::decide(&problem, args),
         _ => Err(format!("unimplemented: --planner {planner}")),
     }
 }
