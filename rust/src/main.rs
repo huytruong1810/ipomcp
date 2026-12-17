@@ -5,6 +5,13 @@ use ipomcp::rng::PyRandom;
 
 fn main() -> io::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(command @ ("decide" | "reference")) = args.first().map(String::as_str) {
+        if let Err(error) = ipomcp::run::main_command(command, &args[1..]) {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let mut out = BufWriter::new(io::stdout().lock());
     match args[..] {

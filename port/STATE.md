@@ -50,3 +50,8 @@ Package 3.
   asks for it right after the transition.
 
 ## Open questions
+
+## Dec 16, late
+- Package 3 (I-NTMCP, our kernels) passed up to 60 s: tiger 83, rc 82, uav 1654, wumpus 305 rows equal; first 20 equal again after the model refactor. Dearer rows not yet run.
+- Package 8 (I-NTMCP on the authors' PE model, rust/src/intmcp_pe.rs) equal on the first 5 of 400 rows; the rest of the list not yet run.
+- Next: run intmcp_pe in full and the dearer I-NTMCP rows in the background, then package 4 (beliefs). Packages 4 to 7, 9 and section 7 (SPEED.md, batch) not started; exact.rs, decide.rs, batch.rs are stubs.

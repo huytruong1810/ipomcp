@@ -313,7 +313,7 @@ impl RunnerChaser {
     }
 }
 
-fn grid_move(loc: i64, action: usize, height: i64, width: i64, blocked: &[i64]) -> i64 {
+pub fn grid_move(loc: i64, action: usize, height: i64, width: i64, blocked: &[i64]) -> i64 {
     let (mut row, mut col) = (loc / width, loc % width);
     match action {
         0 => row = (row - 1).max(0),

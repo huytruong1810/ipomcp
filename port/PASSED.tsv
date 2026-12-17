@@ -1,0 +1,14 @@
+date	commit	gate	rows chosen	equal	in the list	Python CPU-s	port CPU-s
+2026-12-16 22:31	1cc23bd+changes	intmcp_tiger	first 3	3	112	5	0.0
+2026-12-16 22:31	1cc23bd+changes	intmcp_rc	first 3	3	244	2	0.0
+2026-12-16 22:31	1cc23bd+changes	intmcp_uav	first 3	3	2224	5	0.0
+2026-12-16 22:31	1cc23bd+changes	intmcp_wumpus	first 3	3	757	9	0.1
+2026-12-16 22:31	1cc23bd+changes	intmcp_tiger	up to 60 s	83	112	1436	10.9
+2026-12-16 22:31	1cc23bd+changes	intmcp_rc	up to 60 s	82	244	2008	6.9
+2026-12-16 22:33	1cc23bd+changes	intmcp_uav	up to 60 s	1654	2224	35187	248.1
+2026-12-16 22:34	1cc23bd+changes	intmcp_wumpus	up to 60 s	305	757	7625	38.7
+2026-12-16 22:35	1cc23bd+changes	intmcp_pe	first 5	5	400	5	0.0
+2026-12-16 22:35	1cc23bd+changes	intmcp_tiger	first 20	20	112	49	0.5
+2026-12-16 22:35	1cc23bd+changes	intmcp_rc	first 20	20	244	44	0.3
+2026-12-16 22:35	1cc23bd+changes	intmcp_uav	first 20	20	2224	36	0.3
+2026-12-16 22:35	1cc23bd+changes	intmcp_wumpus	first 20	20	757	73	0.6
