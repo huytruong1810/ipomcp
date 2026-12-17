@@ -79,8 +79,8 @@ def test_the_plausible_set_contains_the_exact_optimal_set_at_every_checkpoint(p,
     seen = []
     original = module.plausible_policy
 
-    def spying(bounds, tie):
-        result = original(bounds, tie)
+    def spying(bounds, *tolerances):
+        result = original(bounds, *tolerances)
         seen.append(set(result[0]))
         return result
 

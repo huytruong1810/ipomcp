@@ -64,7 +64,7 @@ from dataclasses import asdict
 from ipomdp.belief.finite_belief import MentalModel
 from ipomdp.belief.finite_filter import FiniteInteractiveFilter
 from ipomdp.belief.frame import AgentFrame
-from ipomdp.planning.chance_scoring import deviation_bound, exact_two_step, score_tree
+from ipomdp.planning.chance_scoring import deviation_bound, exact_two_step, score_tree, tighten
 from ipomdp.planning.config import SCORING_FIELDS, PlannerConfig
 from ipomdp.planning.exploration import PUCT_TEMPERATURE, SELECTORS
 from ipomdp.planning.generative_model import InteractiveGenerativeModel
@@ -73,10 +73,11 @@ from ipomdp.planning.planner import Planner
 from ipomdp.planning.policy import (
     TIE_TOLERANCE,
     decision_policy,
-    greedy_policy,
     plausible_policy,
     plausible_sets,
+    rounding_allowance,
     sample_policy,
+    scored_policy,
 )
 
 
@@ -89,7 +90,13 @@ class IPOMCPPlanner(Planner):
             pomdp_model, solver_key.agent_id, config.exploration
         )
         self._frontier_bounds = None
-        self._exact_beliefs = type(solver_bank.search_filter) is FiniteInteractiveFilter
+        # What rounding can explain: between two actions in a set test, and, with exact beliefs, between
+        # two intervals of one value (chance_scoring.tighten; compressed beliefs can differ by more).
+        self._rounding = rounding_allowance(
+            pomdp_model.reward_bounds(solver_key.agent_id), config.gamma, config.depth
+        )
+        exact_beliefs = type(solver_bank.search_filter) is FiniteInteractiveFilter
+        self._gap = self._rounding if exact_beliefs else math.inf
         # One absolute tolerance per search under a gap-directed outcome rule (_tolerance); None otherwise.
         self._epsilon = None
         if config.outcome != "sample":
@@ -102,11 +109,10 @@ class IPOMCPPlanner(Planner):
         self.search_values = {}
         self.recommendation_values = {}
         self.scores = None
+        # Whether its certified intervals settled the decision (policy.decision_policy).
+        self.settled = None
         self.belief = None
         self.initial_belief = None
-        # Whether the last modeled solve's scores were exact; ``policy_for(modeled=True)`` sets it and
-        # ``modeled_solution`` reads it straight after, to report that solve as resolved.
-        self._modeled_exact = None
 
     @property
     def reads_charges(self):
@@ -141,7 +147,7 @@ class IPOMCPPlanner(Planner):
         self.root = POMCPNode()
         self.search_values = {}
         self.recommendation_values = {}
-        self.scores = None
+        self.scores = self.settled = None
 
     # ------------------------------------------------------------------ #
     # Decisions
@@ -151,43 +157,45 @@ class IPOMCPPlanner(Planner):
         return sample_policy(self.policy_for(self.model(belief)), self.rng)
 
     def policy_for(self, model, modeled=False):
-        """The decision at ``model``'s belief (``policy.decision_policy``); ``modeled``: a flat modeled solve's greedy policy."""
+        """The decision at ``model``'s belief (``policy.decision_policy``); ``modeled``: the policy of ``modeled_solution``."""
+        if modeled:
+            return self.modeled_solution(model)[0]
         if any(self.pomdp_model.is_terminal(atom.state) for atom, _ in model.belief.mass):
             raise ValueError("Condition on public continuation before requesting a policy")
-        if modeled and self.config.modeled_resolution is not None:
-            return self.modeled_solution(model)[0]
-        if modeled:
-            _, scores = self._search(model, self.config.modeled_simulations)
-            self._modeled_exact = scores.exact
-            return _modeled_policy(scores)
         node, scores = self.solver_bank.charged(lambda: self._search(model, self.config.simulations, bounds=True))
         self.root = node
         self.search_values = dict(node.action_values)
         self.recommendation_values = dict(scores.values)
         self.scores = scores
-        return decision_policy(scores.values, scores.bounds, scores.exact)
+        policy, self.settled = decision_policy(scores)
+        return policy
 
     def modeled_solution(self, model):
         """(policy, resolved, delta_hat) of this planner as a modeled agent at ``model`` (bi-level soundness, THEORY.md).
 
-        Without ``modeled_resolution``: today's modeled policy, resolved only
-        when its scores are exact (then it is the exact law). With it: one tree
-        grown until its widened intervals resolve (``_resolved_search``); the
-        prediction is uniform over the plausible actions (``"plausible"``) or
-        the greedy policy (``"argmax"``, resolved only if it equals the
-        plausible law).
+        Without ``modeled_resolution``: the greedy policy of a flat search of
+        the cap. With it: one tree grown until its widened intervals resolve
+        (``_resolved_search``); the prediction is uniform over the plausible
+        actions (``"plausible"``) or the greedy policy (``"argmax"``). A greedy
+        policy counts as resolved only if intervals settle the optimal actions
+        and it plays all of them; a flat search without intervals needs exact
+        scores for that.
         """
-        rule = self.config.modeled_resolution
-        if rule is None:
-            policy = self.policy_for(model, modeled=True)
-            exact = self._modeled_exact
-            return policy, exact, 0.0 if exact else 1.0
         if any(self.pomdp_model.is_terminal(atom.state) for atom, _ in model.belief.mass):
             raise ValueError("Condition on public continuation before requesting a policy")
-        scores, plausible, resolved, delta = self._resolved_search(model, rule)
-        if self.config.modeled_prediction == "plausible":
-            return plausible, resolved, delta
-        policy = _modeled_policy(scores)
+        rule = self.config.modeled_resolution
+        if rule is not None:
+            scores, plausible, resolved, delta = self._resolved_search(model, rule)
+            if self.config.modeled_prediction == "plausible":
+                return plausible, resolved, delta
+        else:
+            _, scores = self._search(model, self.config.modeled_simulations)
+            bounds, resolved = scores.bounds, False
+            if bounds is None and scores.exact:
+                bounds = {a: (value, value) for a, value in scores.values.items()}
+            if bounds is not None:
+                plausible, resolved, _ = plausible_policy(bounds, rounding=self._rounding)
+        policy = scored_policy(scores)
         exact_law = resolved and set(policy) == set(plausible)
         return policy, exact_law, 0.0 if exact_law else 1.0
 
@@ -211,7 +219,7 @@ class IPOMCPPlanner(Planner):
                 a: (scores.bounds[a][0] - deviation[a], scores.bounds[a][1] + deviation[a])
                 for a in self.actions
             }
-            plausible, resolved, delta = plausible_policy(widened, rule.tie)
+            plausible, resolved, delta = plausible_policy(widened, rule.tie, self._rounding)
             m_lo = max(lo for lo, _ in widened.values())
             m_hi = max(hi for _, hi in widened.values())
             narrow = rule.rel_width > 0 and (m_hi - m_lo) / width <= rule.rel_width
@@ -228,8 +236,11 @@ class IPOMCPPlanner(Planner):
         search stops once the root is resolved), the root actions pruned, and
         the belief updates and nested policy solves computed since the search
         started (cache misses). If the search has to be repeated because a
-        modeled level turned out unresolved (``SolverBank.charged``), the CPU
-        and the counts include the searches that were given up.
+        modeled level turned out unresolved (``SolverBank.charged``), the rows
+        are those of the last tree, at every stage with the levels charged that
+        the whole ladder found unresolved. ``sims_run`` counts that tree's
+        simulations; ``sims_total``, the CPU and the other counts include the
+        searches that were given up.
         """
         if max(checkpoints) != self.config.simulations:
             raise ValueError("The last checkpoint must be the configured budget")
@@ -238,10 +249,10 @@ class IPOMCPPlanner(Planner):
         def misses():
             return bank.search_filter.advance.cache_info().misses, bank._cached_policy.cache_info().misses
 
-        started, (updates0, solves0) = time.process_time(), misses()
+        started, (updates0, solves0), given_up = time.process_time(), misses(), 0
 
         def stages():
-            nonlocal updates0, solves0
+            nonlocal updates0, solves0, given_up
             tree, rows = self._tree(model, self.config.simulations), []
             for simulations in sorted(checkpoints):
                 scores = tree.grow(simulations, bounds=True)
@@ -250,6 +261,7 @@ class IPOMCPPlanner(Planner):
                 updates, solves = misses()
                 work = dict(
                     sims_run=tree.simulations_run,
+                    sims_total=given_up + tree.simulations_run,
                     pruned_root=sorted(map(str, cert.pruned)) if cert is not None else [],
                     updates=updates - updates0,
                     nested_solves=solves - solves0,
@@ -257,6 +269,7 @@ class IPOMCPPlanner(Planner):
                 rows.append((simulations, scores, cpu, work))
             # A repeat starts from cleared caches, whose counters start again at 0.
             updates0, solves0 = updates0 - updates, solves0 - solves
+            given_up += tree.simulations_run
             return rows
 
         return bank.charged(stages)
@@ -530,7 +543,9 @@ class IPOMCPPlanner(Planner):
         if depth == 0:
             # Pruning under a gap rule removes only actions that are not plausible (_prune), so the
             # plausible actions are all unpruned; the set is formed from the stop test's own sets.
-            _, plausible = plausible_sets({a: (cert.q_lo[a], cert.q_hi[a]) for a in self.actions})
+            _, plausible = plausible_sets(
+                {a: (cert.q_lo[a], cert.q_hi[a]) for a in self.actions}, rounding=self._rounding
+            )
             contenders = [a for a in self.actions if a in plausible]
             unsettled = [a for a in contenders if width(a) > self._tolerance(cert.q_hi[a])]
             if unsettled:
@@ -553,7 +568,7 @@ class IPOMCPPlanner(Planner):
             if not node.action_values:
                 node.action_values.update(self._leaf_values(model))
             value = max(node.action_values.values())
-            cert.lo = cert.hi = value
+            self._tighten(cert, value, value)
             cert.solved = True
             return
         cert.law = {action: dict(bank.continuation_law(model, action)) for action in self.actions}
@@ -607,8 +622,11 @@ class IPOMCPPlanner(Planner):
             else:
                 lows.append(cert.branch_lo[action][observation])
                 highs.append(cert.branch_hi[action][observation])
-        cert.q_lo[action] = max(cert.q_lo[action], reward + gamma * math.fsum(lows))
-        cert.q_hi[action] = min(cert.q_hi[action], reward + gamma * math.fsum(highs))
+        cert.q_lo[action], cert.q_hi[action] = tighten(
+            (cert.q_lo[action], cert.q_hi[action]),
+            (reward + gamma * math.fsum(lows), reward + gamma * math.fsum(highs)),
+            self._gap,
+        )
         if self.config.prune:
             self._prune(cert)
         self._close(node)
@@ -622,12 +640,14 @@ class IPOMCPPlanner(Planner):
             # Gap-directed rules: an action is removed only when the stop test no longer counts it as
             # possibly optimal. A tighter rule could remove an action the stop test still waits for,
             # which would then never be refined.
-            _, plausible = plausible_sets({a: (cert.q_lo[a], cert.q_hi[a]) for a in cert.q_hi})
+            _, plausible = plausible_sets(
+                {a: (cert.q_lo[a], cert.q_hi[a]) for a in cert.q_hi}, rounding=self._rounding
+            )
             cert.pruned.update(a for a in cert.q_hi if a not in plausible)
             return
         best = max(cert.q_lo.values())
         for action, upper in cert.q_hi.items():
-            if upper < best - _slack(best):
+            if upper < best - _slack(best) - self._rounding:
                 cert.pruned.add(action)
 
     def _close(self, node):
@@ -648,22 +668,8 @@ class IPOMCPPlanner(Planner):
                     node.action_values[action] = cert.q_lo[action]
 
     def _tighten(self, cert, lo, hi):
-        """Put [lo, hi], computed from the history's own belief, inside the interval the history already has.
-
-        The first interval comes from the parent's belief. With exact beliefs
-        both contain the same value, so they meet, and the result is their
-        intersection. A compressed belief is another belief than the one the
-        parent's bounds hold for, and the two intervals can then be disjoint;
-        the result is the nearest end of the inherited one, so that bounds
-        never cross and the histories above keep nested intervals. That value
-        is no farther from any point of the inherited interval than [lo, hi]
-        is, so the compression slack (THEORY.md) covers it as it covers [lo, hi].
-        """
-        if cert.lo is not None:
-            if self._exact_beliefs and (lo > cert.hi + _slack(cert.hi) or hi < cert.lo - _slack(cert.lo)):
-                raise ArithmeticError(f"Certified bounds crossed: [{lo}, {hi}] against [{cert.lo}, {cert.hi}]")
-            lo, hi = min(max(lo, cert.lo), cert.hi), max(min(hi, cert.hi), cert.lo)
-        cert.lo, cert.hi = lo, hi
+        """Put [lo, hi], computed from the history's own belief, inside the interval it has from its parent's belief."""
+        cert.lo, cert.hi = (lo, hi) if cert.lo is None else tighten((cert.lo, cert.hi), (lo, hi), self._gap)
 
     def _resolved(self, node, tie=TIE_TOLERANCE):
         """True when bounds settle which root actions are optimal (within ``tie``)."""
@@ -678,7 +684,9 @@ class IPOMCPPlanner(Planner):
             return True
         # The same sets as a modeled solve's resolution (policy.plausible_sets), so search never
         # stops while the solve's own rule still calls the decision unresolved.
-        certain, plausible = plausible_sets({a: (cert.q_lo[a], cert.q_hi[a]) for a in self.actions}, tie)
+        certain, plausible = plausible_sets(
+            {a: (cert.q_lo[a], cert.q_hi[a]) for a in self.actions}, tie, self._rounding
+        )
         return certain == plausible
 
     # ------------------------------------------------------------------ #
@@ -784,8 +792,3 @@ def seed_config(config):
     search, so it enters the seed.
     """
     return {k: v for k, v in asdict(config).items() if k not in SCORING_FIELDS}
-
-
-def _modeled_policy(scores):
-    """Greedy over scored values; exactly scored values tie within ``TIE_TOLERANCE``, as the exact reference's do."""
-    return greedy_policy(scores.values, TIE_TOLERANCE if scores.exact else 0.0)

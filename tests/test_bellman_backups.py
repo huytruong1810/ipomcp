@@ -67,6 +67,7 @@ def test_simulator_counts_same_observation_with_terminal_and_continuing_outcomes
         expected_rewards=lambda history: (("a", 0.0),),
         stream_seed=lambda *a: 0,
         draw=lambda belief, rng: atom,
+        search_filter=None,
     )
     planner = IPOMCPPlanner(
         SolverKey("i", 1),

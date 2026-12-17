@@ -56,7 +56,6 @@ from ipomdp.analysis import endpoints, figures
 from ipomdp.experiments.suite import COORDINATION, level_matrix, run_suite
 from ipomdp.infra.job_queue import Job, run_queue
 from ipomdp.infra.paths import REPOSITORY_ROOT
-from ipomdp.planning.policy import plausible_sets
 
 PROBLEMS = [(2, 2), (2, 3), (3, 2)]  # (level, horizon)
 SEEDS = (0, 1, 2)
@@ -124,8 +123,7 @@ def check_decisions(out, jobs):
                 bounds = {a: tuple(b) for a, b in stage["bounds"].items()}
                 if not all(lo - TOLERANCE <= q[a] <= hi + TOLERANCE for a, (lo, hi) in bounds.items()):
                     failures.append(f"{path}: stage {stage['budget']} intervals miss the exact values")
-                certain, plausible = plausible_sets(bounds)
-                if certain == plausible:
+                if stage["settled"]:
                     settled_any = True
                     if stage["loss"] is None or stage["loss"] > TOLERANCE:
                         failures.append(f"{path}: stage {stage['budget']} is settled but loses {stage['loss']}")

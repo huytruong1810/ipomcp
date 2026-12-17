@@ -241,6 +241,8 @@ class FrontierBounds:
             if atom.opponent.frame.agent_id != self.other_id:
                 raise ValueError("Bounds were built for another opponent")
             if self.level0 is not None and atom.opponent.frame.level == 0:
+                if atom.opponent.frame.pomdp_model is not self.physics:
+                    raise ValueError("The known law of level 0 belongs to the declared physics")
                 weights.setdefault((atom.state, LEVEL0), []).append(mass)
                 continue
             for other_action, probability in bank.filter.action_distribution(atom.opponent):

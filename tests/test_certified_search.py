@@ -212,16 +212,17 @@ def test_a_settled_decision_plays_every_optimal_action_although_a_pruned_one_has
     # At p = 0.5 of the coordination game the two doors tie. Their scored values differ in the last bits and the
     # third action was ruled out without a score, so the scores alone are not marked exact; the intervals settle
     # the decision, and the agent plays the exact solution's law.
+    from ipomdp.planning.chance_scoring import ChanceScores
     from ipomdp.planning.policy import decision_policy
 
     values = {"OL": 3.0, "OR": 3.0 + 1e-13}
     bounds = {"L": (-9.0, 1.0), "OL": (3.0, 3.0), "OR": (3.0 + 1e-13, 3.0 + 1e-13)}
-    assert decision_policy(values, bounds, exact=False) == {"OL": 0.5, "OR": 0.5}
+    assert decision_policy(ChanceScores(values, False, 0, 0, bounds)) == ({"OL": 0.5, "OR": 0.5}, True)
     # While an interval is open the largest scored value decides, without a tolerance ...
     bounds["OL"] = (2.0, 3.5)
-    assert decision_policy(values, bounds, exact=False) == {"OR": 1.0}
+    assert decision_policy(ChanceScores(values, False, 0, 0, bounds)) == ({"OR": 1.0}, False)
     # ... and exactly scored values tie within the tolerance of the exact solution.
-    assert decision_policy(values, bounds, exact=True) == {"OL": 0.5, "OR": 0.5}
+    assert decision_policy(ChanceScores(values, True, 0, 0, bounds)) == ({"OL": 0.5, "OR": 0.5}, False)
 
 
 def test_bounds_of_a_history_stay_inside_the_interval_it_inherited():
@@ -241,7 +242,7 @@ def test_bounds_of_a_history_stay_inside_the_interval_it_inherited():
     for crossing in ((5.0, 6.0), (-2.0, 0.0)):  # impossible with exact beliefs: an error, not a certificate
         with pytest.raises(ArithmeticError, match="crossed"):
             tightened(*crossing)
-    planner._exact_beliefs = False  # a compressed belief is another belief: the nearest end is kept
+    planner._gap = math.inf  # a compressed belief is another belief: the nearest end is kept
     assert tightened(5.0, 6.0) == (4.0, 4.0) and tightened(-2.0, 0.0) == (1.0, 1.0)
 
 

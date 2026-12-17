@@ -566,8 +566,9 @@ def decide(problem, kind, budget, seed, modeled=0, particles=0, particle_filter=
         row["work_counted"] = True
     if kind == "mcts":
         bounds = planner.scores.bounds
-        row |= dict(exact_root=planner.scores.exact, bounds={str(a): b for a, b in bounds.items()},
-                    bound_width=max(hi - lo for lo, hi in bounds.values()))
+        row |= dict(exact_root=planner.scores.exact, settled=planner.settled,
+                    bounds={str(a): b for a, b in bounds.items()},
+                    bound_width=max(hi - lo for lo, hi in bounds.values()), rounding=planner.scores.rounding)
         if certified:
             row |= _heuristic(planner.scores)
         if compression != "stratified":
@@ -611,14 +612,15 @@ def decide(problem, kind, budget, seed, modeled=0, particles=0, particle_filter=
 def _stage(simulations, scores, cpu_seconds, q):
     """One budget of a ladder: values, certified intervals and, when scored, loss and containment."""
     bounds = scores.bounds
-    stage = dict(budget=simulations, cpu_seconds=cpu_seconds, exact_root=scores.exact,
+    policy, settled = decision_policy(scores)
+    stage = dict(budget=simulations, cpu_seconds=cpu_seconds, exact_root=scores.exact, settled=settled,
                  values={str(a): v for a, v in scores.values.items()},
                  bounds={str(a): b for a, b in bounds.items()},
                  bound_width=max(hi - lo for lo, hi in bounds.values()))
     if scores.heuristic_branches:
         stage |= _heuristic(scores)
     if q is not None:
-        stage["loss"] = _loss(decision_policy(scores.values, bounds, scores.exact), q)
+        stage["loss"] = _loss(policy, q)
         stage["bounds_contain_reference"] = all(
             lo - 1e-9 <= q[str(a)] <= hi + 1e-9 for a, (lo, hi) in bounds.items())
     return stage

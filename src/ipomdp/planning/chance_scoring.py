@@ -107,6 +107,7 @@ from dataclasses import dataclass, field, replace
 
 from ipomdp.belief.compressed_filter import CompressedInteractiveFilter
 from ipomdp.belief.finite_filter import FiniteInteractiveFilter
+from ipomdp.planning.policy import rounding_allowance
 
 
 @dataclass(frozen=True)
@@ -116,7 +117,7 @@ class ChanceScores:
     Attributes:
         values: Q*(root, a) for every action search evaluated at the root.
         exact: True when ``values`` are exact finite-horizon Bellman values of
-            the searched model (see the module docstring).
+            the searched model, up to rounding (see the module docstring).
         fallback_actions: (history, action) pairs that kept their search Q
             because a positive-probability branch was never sampled.
         frontiers: Rollout frontiers whose estimate entered a rescored value.
@@ -125,6 +126,7 @@ class ChanceScores:
         heuristic_branches: Unsampled branches valued by the lower end of their interval
             (``scoring="pw"`` only).
         heuristic_mass: Sum of those branches' probabilities over the tree.
+        rounding: ``policy.rounding_allowance`` of the search, for the set tests on ``bounds``.
     """
 
     values: dict
@@ -134,6 +136,7 @@ class ChanceScores:
     bounds: dict | None = None
     heuristic_branches: int = 0
     heuristic_mass: float = 0.0
+    rounding: float = 0.0
 
 
 @dataclass
@@ -153,6 +156,12 @@ class _Ctx:
     span: object
     frontier: object = None
     scoring: str = "legacy"
+    rounding: float = 0.0
+
+    @property
+    def gap(self):
+        """How far two intervals of one value may miss each other (``tighten``)."""
+        return self.rounding if type(self.bank.search_filter) is FiniteInteractiveFilter else math.inf
 
     def node_bounds(self, model, remaining):
         if self.frontier is None:
@@ -204,11 +213,10 @@ def score_tree(
     if scoring == "pw" and not bounds:
         raise ValueError("Probability-weighted scoring needs bounds")
     tally = _Tally()
-    span = None
-    if bounds:
-        r_min, r_max = model.frame.pomdp_model.reward_bounds(model.frame.agent_id)
-        span = _Span(r_min, r_max, gamma, depth)
-    ctx = _Ctx(bank, successor, gamma, tally, span, frontier if bounds else None, scoring)
+    r_min, r_max = model.frame.pomdp_model.reward_bounds(model.frame.agent_id)
+    span = _Span(r_min, r_max, gamma, depth) if bounds else None
+    rounding = rounding_allowance((r_min, r_max), gamma, depth)
+    ctx = _Ctx(bank, successor, gamma, tally, span, frontier if bounds else None, scoring, rounding)
     values, exact, intervals = _action_values(root, model, depth, ctx)
     if span is not None and depth > 1:
         # Actions certified search pruned (or never tried) still get intervals,
@@ -224,11 +232,26 @@ def score_tree(
         intervals,
         tally.heuristic_branches,
         math.fsum(tally.heuristic_mass),
+        rounding,
     )
 
 
-def _intersect(first, second):
-    return (max(first[0], second[0]), min(first[1], second[1]))
+def tighten(inherited, interval, gap):
+    """``interval`` put inside ``inherited``, two intervals for one value (THEORY.md, "Nested intervals").
+
+    The result is their intersection or, when they are disjoint, the end of
+    ``inherited`` nearest to ``interval``, so that ends never cross and the
+    histories above keep nested intervals. With exact beliefs two such
+    intervals can miss each other only by rounding, and a ``gap`` wider than
+    that is an error. A compressed belief is another belief than the one its
+    parent's bounds hold for, so there the intervals may be disjoint (``gap``
+    infinite); the result is no farther from any point of ``inherited`` than
+    ``interval`` is, so the compression slack covers it as it covers ``interval``.
+    """
+    (floor, ceiling), (lo, hi) = inherited, interval
+    if lo > ceiling + gap or hi < floor - gap:
+        raise ArithmeticError(f"Certified bounds crossed: [{lo}, {hi}] against [{floor}, {ceiling}]")
+    return min(max(lo, floor), ceiling), max(min(hi, ceiling), floor)
 
 
 def exact_two_step(model, action, bank, successor, gamma):
@@ -256,10 +279,10 @@ def _untried_interval(node, model, remaining, action, reward, ctx):
     )
     nb = ctx.node_bounds(model, remaining)
     if nb is not None:
-        interval = _intersect(interval, (nb.q_lo[action], nb.q_hi[action]))
+        interval = tighten(interval, (nb.q_lo[action], nb.q_hi[action]), ctx.gap)
     cert = node.cert
     if cert is not None and cert.expanded and action in cert.q_hi:
-        interval = _intersect(interval, (cert.q_lo[action], cert.q_hi[action]))
+        interval = tighten((cert.q_lo[action], cert.q_hi[action]), interval, ctx.gap)
     return interval
 
 
@@ -269,7 +292,7 @@ def _frontier_child(node, remaining, ctx):
     cert = node.cert
     interval = None
     if ctx.span is not None:
-        interval = _intersect((ctx.span.lo[remaining], ctx.span.hi[remaining]), (cert.lo, cert.hi))
+        interval = tighten((cert.lo, cert.hi), (ctx.span.lo[remaining], ctx.span.hi[remaining]), ctx.gap)
     value = node.rollout_value
     if ctx.scoring == "pw":
         value = min(max(value, interval[0]), interval[1])
@@ -283,8 +306,9 @@ def _value(node, model, remaining, ctx):
         value = max(dict(bank.expected_rewards(model)).values())
         return value, True, (value, value)
     if node.cert is not None and node.cert.solved:
-        # Certified search closed this history's bounds: its value is exact.
-        return node.cert.lo, True, (node.cert.lo, node.cert.hi)
+        # Certified search closed this history's bounds. Closed is not yet exact: their width may be
+        # up to the search's closing tolerance, and the value is exact only if rounding explains it.
+        return node.cert.lo, node.cert.hi - node.cert.lo <= ctx.rounding, (node.cert.lo, node.cert.hi)
     if not node.action_values:
         if node.rollout_value is None:
             raise ValueError("History node has neither action nor rollout estimates")
@@ -292,9 +316,9 @@ def _value(node, model, remaining, ctx):
         interval = None if span is None else (span.lo[remaining], span.hi[remaining])
         nb = ctx.node_bounds(model, remaining)
         if nb is not None:
-            interval = _intersect(interval, (max(nb.q_lo.values()), max(nb.q_hi.values())))
+            interval = tighten(interval, (max(nb.q_lo.values()), max(nb.q_hi.values())), ctx.gap)
         if interval is not None and node.cert is not None and node.cert.lo is not None:
-            interval = _intersect(interval, (node.cert.lo, node.cert.hi))
+            interval = tighten((node.cert.lo, node.cert.hi), interval, ctx.gap)
         value = node.rollout_value
         if ctx.scoring == "pw":
             value = min(max(value, interval[0]), interval[1])
@@ -310,7 +334,7 @@ def _value(node, model, remaining, ctx):
                 highs.append(untried[1])
         interval = (max(lows), max(highs))
         if node.cert is not None and node.cert.lo is not None:
-            interval = _intersect(interval, (node.cert.lo, node.cert.hi))
+            interval = tighten((node.cert.lo, node.cert.hi), interval, ctx.gap)
     return max(values.values()), exact, interval
 
 
@@ -399,7 +423,7 @@ def _action_values(node, model, remaining, ctx):
             if cert is not None and cert.expanded and action in cert.q_hi:
                 # Certified search's own bounds on this action (refreshed from deeper histories than
                 # the tree may still hold as nodes) are sound too: keep the tighter of the two.
-                intervals[action] = _intersect(intervals[action], (cert.q_lo[action], cert.q_hi[action]))
+                intervals[action] = tighten((cert.q_lo[action], cert.q_hi[action]), intervals[action], ctx.gap)
         if not fallback:
             value = rewards[action] + gamma * math.fsum(terms)
             if ctx.scoring == "pw":

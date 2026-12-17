@@ -120,7 +120,7 @@ class SolverBank:
         self._cumulative_mass = lru_cache(maxsize=16384)(self._cumulative)
         self.expected_rewards = lru_cache(maxsize=65536)(self._expected_rewards)
         self.continuation_law = lru_cache(maxsize=cache_size)(self._continuation_law)
-        self._frontier_bounds = {}
+        self._frontier_bounds, self._observation_orders = {}, {}
         # Groundedness in bi-level soundness (THEORY.md): the levels at which some modeled solve ended unresolved so far, the
         # levels among them that modeled solutions are charged for (``charge_unresolved``), and the levels of the solutions
         # that read those charges.
@@ -334,9 +334,12 @@ class SolverBank:
         (``planning.chance_scoring``) integrates in place of the empirical
         observation counts. The opponents' private observations and updates
         are not enumerated, because the agent's own observation does not
-        depend on them.
+        depend on them. The pairs come in the order of the domain's
+        ``get_all_observations``: search takes the first of equally urgent
+        branches, and two equal beliefs may list their atoms differently.
         """
         frame, physics = model.frame, model.frame.pomdp_model
+        order = self._observation_order(physics, frame.agent_id)
         terms = {}
         for atom, mass in model.belief.mass:
             if physics.is_terminal(atom.state):
@@ -356,8 +359,15 @@ class SolverBank:
                         terms.setdefault(observation, []).append(
                             mass * probability * transition_mass * likelihood
                         )
-        law = ((o, math.fsum(weights)) for o, weights in terms.items())
+        law = ((o, math.fsum(terms[o])) for o in sorted(terms, key=order.__getitem__))
         return tuple((o, p) for o, p in law if p > 0)
+
+    def _observation_order(self, physics, agent_id):
+        """{observation: position} in the domain's own list, built once per (physics, agent)."""
+        key = (physics, agent_id)
+        if key not in self._observation_orders:
+            self._observation_orders[key] = {o: k for k, o in enumerate(physics.get_all_observations(agent_id))}
+        return self._observation_orders[key]
 
     def frontier_bounds(self, model, gamma, depth, level0_law=False):
         """The shared ``FrontierBounds`` of ``model``'s agent (``planning.frontier_bounds``).
