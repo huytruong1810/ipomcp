@@ -4,12 +4,33 @@ Continue from here after a break. `port/PASSED.tsv` lists what has been verified
 
 ## Plan
 
+One crate, one binary (`rust/`). Modules, in the order they are built:
+
+| Module | Python | Package |
+|---|---|---|
+| `pyval.rs` | `stable_value`, `repr`, JSON of domain values | 2 |
+| `domains.rs` | `domains/` as native kernels (`Native` trait), agent 0 = "i", 1 = "j" | 2 |
+| `physics.rs` | `Tables<D>`: states and observations interned in the order met, laws memoized per (state, joint action); `dyn Physics` for the planners | 2 |
+| `dump.rs` | the texts of `port/golden/*.py` | 2, 4 |
+| `intmcp/` | `baselines/intmcp.py`, the authors' `tree/nst.py`, histories as tries | 3 |
+| `belief.rs` | models, beliefs (own atom order + content id), digests, canonical order | 4 |
+| `filter.rs` | exact, compressed and published particle filters | 4, 6 |
+| `ctx.rs` | the solver bank: one context per decision owning every cache; solvers dispatched by (agent, level) | 5 |
+| `exact.rs` | `reference/best_response.py`, `exact_agent.py`, `reference` command | 5 |
+| `rts.rs` | `baselines/rts.py` | 6 |
+| `mcts/` | `planning/` | 7 |
+| `intmcp/pe.rs` | `baselines/intmcp_pe.py`, the authors' `envs/pe/` | 8 |
+| `episodes.rs` | `experiments/online_episodes.py` | 9 |
+| `batch.rs` | `ipomcp batch` | 7 (section 7) |
+
+Order of work: 2, 3, 4, 5, 6, 7, 8, 9, then speed and memory, then the batch command and SPEED.md.
+
 ## Packages
 
 | | Package | State |
 |---|---|---|
 | 1 | Random streams and sums | passed |
-| 2 | Domains and canonical texts | |
+| 2 | Domains and canonical texts | passed: `check.sh domain` equal for uav, tiger-joint, rc-cap3, rc-cap4, rc-cap7, pe-r2-c26, pe-r59-c35, wumpus3 20000 |
 | 3 | I-NTMCP on our domains, `decide` | |
 | 4 | Beliefs, digests, filters | |
 | 5 | Exact solver, `reference` | |
@@ -21,6 +42,11 @@ Continue from here after a break. `port/PASSED.tsv` lists what has been verified
 
 ## In progress
 
+Package 3.
+
 ## Decided differently from the design, and why
+
+- Rewards are stored with each transition outcome (`Trans { to, p, r: [r_i, r_j] }`): every domain's reward is a function of (s, a, s'), and every caller
+  asks for it right after the transition.
 
 ## Open questions

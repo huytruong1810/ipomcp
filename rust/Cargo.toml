@@ -11,6 +11,9 @@ trace = []
 # float_roundtrip: without it a parsed float can be one bit off. preserve_order: rows keep Python's field order.
 serde_json = { version = "1.0.154", features = ["float_roundtrip", "preserve_order"] }
 sha2 = "0.11.1"
+rustc-hash = "2.1.3"
+indexmap = "2.14.2"
+libc = "0.2.191"
 
 [profile.release]
 debug = 1

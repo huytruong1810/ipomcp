@@ -9,6 +9,8 @@ fn main() -> io::Result<()> {
     let mut out = BufWriter::new(io::stdout().lock());
     match args[..] {
         ["dump", "primitives"] => dump_primitives(&mut out)?,
+        ["dump", "domain", name] => ipomcp::dump::domain(&mut out, name, usize::MAX)?,
+        ["dump", "domain", name, limit] => ipomcp::dump::domain(&mut out, name, limit.parse().unwrap())?,
         _ => {
             eprintln!("usage: ipomcp dump primitives");
             std::process::exit(2);
