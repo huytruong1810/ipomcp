@@ -107,3 +107,6 @@ date	commit	gate	rows chosen	equal	in the list	Python CPU-s	port CPU-s
 2026-12-17 07:54	4c9dd59+changes bin 897a9364eb83718c	ab_new.tsv	first 60	60	2492	0	35.7
 2026-12-17 08:05	4c9dd59+changes bin 897a9364eb83718c	ab_wumpus8.tsv	all	8	8	0	75.5
 2026-12-17 08:05	4c9dd59+changes bin d55d966deaf6a9cd	ab_new.tsv	first 100, new fields searches failed_in	100	2492	0	56.5
+2026-12-17 08:19	c200464 bin eee8022f83f969ce	curves_20261216/checks/jobs_intmcp_all.tsv	all	1880	1880	0	242.4
+2026-12-17 08:29	c200464 bin eee8022f83f969ce	ab_wumpus8.tsv	all, new fields searches failed_in	8	8	0	73.1
+2026-12-17 08:29	c200464 bin eee8022f83f969ce	ab_extra.tsv	all, new fields searches failed_in	3	3	0	24.0

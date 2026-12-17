@@ -1,6 +1,6 @@
 """Runs `ipomcp batch` on rows of gate lists and checks every row against the stored one, as verify.py does (field names only).
 
-    port/batch_check.sh GATE [GATE ...] [--first N | --up-to SECONDS] [--threads N]
+    port/batch_check.sh GATE [GATE ...] (gate lists or job tables, as in verify.py) [--first N | --up-to SECONDS] [--threads N]
 
 The batch is run twice on the same output file: the second run must find every task done and add nothing.
 """
@@ -13,7 +13,7 @@ import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
-from verify import GATES, R, differences  # noqa: E402
+from verify import GATES, R, differences, job_table  # noqa: E402
 
 
 def main():
@@ -23,10 +23,11 @@ def main():
     parser.add_argument("--first", type=int)
     parser.add_argument("--up-to", type=float)
     parser.add_argument("--threads", type=int, default=1)
+    parser.add_argument("--allow-extra", action="append", default=[], help="as in verify.py")
     args = parser.parse_args()
     stored, lines = {}, []
     for gate in args.gates:
-        rows = [line.split("\t") for line in (GATES / f"{gate}.tsv").read_text().splitlines()]
+        rows = job_table(gate) if gate.endswith(".tsv") else [line.split("\t") for line in (GATES / f"{gate}.tsv").read_text().splitlines()]
         rows = [r for r in rows if args.up_to is None or float(r[0]) <= args.up_to][: args.first]
         for cpu, path, problem, flags in rows:
             words = flags.split() + (["--problem", str(R / problem)] if problem != "-" else [])
@@ -52,7 +53,7 @@ def main():
             bad += 1
             print(f"MISSING {tag}")
             continue
-        difference = differences(json.loads(stored[tag].read_text()), found[tag])
+        difference = differences(json.loads(stored[tag].read_text()), found[tag], args.allow_extra)
         if difference:
             bad += 1
             print(f"DIFFERENT {tag}: {', '.join(difference)}")
