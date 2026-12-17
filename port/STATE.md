@@ -60,7 +60,7 @@ Package 3.
 - Packages 3 and 8 passed in full (all 3,737 I-NTMCP rows of the five lists equal), with the binary of 55e013b.
 - `ipomcp batch TASKS OUT.jsonl --threads N [--planner P] [--files]` works for I-NTMCP (rust/src/batch.rs); `port/batch_check.sh` checks it
   against stored rows (150 of 150 equal, a second run adds nothing). Job tables (GROUP, OUTPUT, COMMAND, ...) are read as they are; the tag is OUTPUT.
-- Package 4 written (rust/src/belief.rs: frames, models, beliefs with content ids, digests, exact and compressed filters; `dump beliefs`), not yet checked.
+- Package 4 passed: check.sh beliefs equal for uav 2 0 3, uav 2 1 5, tiger-joint 3 0 2, wumpus3 2 1 3, rc-cap7 2 1 6, pe-r2-c26 2 0 4.
 - Package 5 written (rust/src/exact.rs: exact solver, `reference`), not yet checked.
 - Order of work from the owner (LOG, Dec 17 02:03): batch, then packages 4, 5, 6, 9, and 7 last.
 - Decision: the filter's policy provider is a context trait (belief::Ctx) instead of a stored closure, since a modeled policy (the exact
