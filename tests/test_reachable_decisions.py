@@ -4,6 +4,7 @@ import json
 
 import pytest
 
+from ipomdp.belief.finite_belief import FiniteBelief, MentalModel
 from ipomdp.domains.tiger import JointTigerModel
 from ipomdp.experiments import profile, reachable_decisions as rd
 from ipomdp.planning.config import PlannerConfig
@@ -121,6 +122,47 @@ def test_a_cold_decision_is_the_same_decision_at_its_full_cost():
         rd.decide(problem, "intmcp", 10, seed=0, cold=True)
     again = json.loads(json.dumps(rd.reference("tiger-joint", 2, 3, seed=1, steps=1, cold=True)))
     assert again.pop("cold") and {**again, "reference_cpu_seconds": 0} == {**problem, "reference_cpu_seconds": 0}
+
+
+def stores(x, path="planner", seen=None):
+    """{path: entries} of every ``lru_cache`` and every growing table that is reached from a planner through its objects."""
+    seen = set() if seen is None else seen
+    if id(x) in seen:
+        return {}
+    seen.add(id(x))
+    if hasattr(x, "cache_info"):
+        return {path: x.cache_info().currsize} | stores(x.__wrapped__, path, seen)
+    if hasattr(x, "__self__") and not isinstance(x, type) and type(x).__module__ == "builtins":
+        return stores(x.__self__, path, seen)
+    if isinstance(x, dict):
+        found = {path: len(x)} if path.rsplit(".", 1)[-1] in {"_kernels", "_qbar", "_alpha", "_losses"} else {}
+        for value in x.values():
+            found |= stores(value, path + "[]", seen)
+        return found
+    if not type(x).__module__.startswith("ipomdp") or isinstance(x, (FiniteBelief, MentalModel)) or ".domains." in type(x).__module__:
+        return {}
+    found = {}
+    for name, value in vars(x).items() if hasattr(x, "__dict__") else ():
+        found |= stores(value, f"{path}.{name}", seen)
+    return found
+
+
+@pytest.mark.parametrize("kind, options", [("mcts", CERTIFIED), ("mcts", CERTIFIED | dict(particles=16)), ("mcts", CERTIFIED | dict(particles=16, compression="head-tail")),
+                                           ("mcts", dict(modeled_exact=True)), ("rts", dict(particles=20, rts_published=True)), ("exact", {})])
+def test_forgetting_leaves_no_store_filled(kind, options):
+    physics = rd.make_physics("tiger-joint")
+    if kind == "exact":
+        planner = rd.build_exact_agent("i", "j", 2, physics, rd.nested_levels(2), 3, rd.GAMMA, seed=0)
+    else:
+        options = dict(particles=0, modeled_exact=False, rts_published=False, certified=None, modeled_options=None, compression="stratified") | options
+        planner = rd._planner(physics, kind, 0, 100 if kind == "mcts" else 2, 3, 2, 400, options["particles"], "sampled", options["modeled_exact"], 1000, None, options["rts_published"],
+                              options["certified"], options["modeled_options"], options["compression"])
+    planner.update_root("L", ("GL", "S"))
+    planner.policy_for(planner.model())
+    filled = stores(planner)
+    assert len(filled) >= 9 and sum(size > 0 for size in filled.values()) >= 6
+    planner.solver_bank.forget()
+    assert {path: size for path, size in stores(planner).items() if size} == {}
 
 
 class Tagged(JointTigerModel):

@@ -427,8 +427,9 @@ class SolverBank:
     def forget(self):
         """Drop everything computed so far: every store, the state tables of the bounds, and the values of exact solvers.
 
-        What is left is what a decision starts from: the domain, the agents' beliefs, and the levels known to be
-        unresolved, on which those beliefs may rest. Results never change; the next decision pays for all of its work.
+        What is left is what a decision starts from: the domain with its kernels, its prior and the order of its
+        observations; the agents' beliefs; and the levels known to be unresolved, on which those beliefs may rest.
+        Results never change; the next decision pays for all of its work.
         """
         for bounds in self._frontier_bounds.values():
             bounds.clear_tables()

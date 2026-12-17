@@ -176,6 +176,10 @@ class PublishedParticleFilter(ParticleInteractiveFilter):
         super().__init__(policy, particles, seed, cache_size, smoothing)
         self.exact = FiniteInteractiveFilter(policy, cache_size, max_branches=10_000_000)
 
+    def clear_caches(self):
+        super().clear_caches()
+        self.exact.clear_caches()
+
     def initial_belief(self, rows):
         exact = FiniteBelief(tuple(rows))
         if all(atom.opponent.frame.level == 0 for atom, _ in exact.mass):
