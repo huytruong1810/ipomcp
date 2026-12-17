@@ -206,7 +206,30 @@ def test_a_lost_belief_keeps_the_searches_that_ended_before_it(monkeypatch):
     assert any(row["failed_in"] == "updates" and [m["reason"] for m in row["searches"]["updates"]["modeled"]] == ["budget"] for row in lost)
     plain = rd.decide(dict(domain="tagged", level=2, horizon=3, seed=0, steps=1, digest="", history=[["L", next(t for t, row in enumerate(rows) if "failure" in row)]]),
                       "mcts", 10, seed=0, modeled=3, particles=16)
-    assert plain["failure"] and not {"failed_in", "failed_cpu_seconds", "searches"} & set(plain)  # rows without certificates stay as they were
+    assert plain["failure"] and plain["failed_in"] in ("updates", "decision") and "searches" not in plain  # no searches without certificates
+
+
+@pytest.mark.parametrize("phase", ["updates", "decision"])
+def test_ipf_rts_records_where_and_after_how_long_it_lost_its_belief(monkeypatch, phase):
+    """Every planner, not only ours: the phase that was running and its CPU (a gap found in review). With 16 particles for
+    32 equally likely numbers, a real observation of a number that no particle holds is lost in the updates; a loss inside the search
+    is made by the test, since the published filter rarely loses a simulated observation on so small a game."""
+    from ipomdp.baselines.rts import RTSPlanner
+    from ipomdp.belief.finite_filter import UnsupportedObservation
+
+    monkeypatch.setattr(rd, "make_physics", lambda name: Tagged(together_safe=40.0))
+    if phase == "decision":
+        def lose(self, model, modeled=False):
+            sum(i * i for i in range(200_000))  # some CPU in the phase
+            raise UnsupportedObservation("a simulated observation that no particle explains")
+        monkeypatch.setattr(RTSPlanner, "policy_for", lose)
+    rows = [rd.decide(dict(domain="tagged", level=2, horizon=2, seed=0, steps=1, digest="", history=[["L", tag]]),
+                      "rts", 2, seed=0, particles=16, rts_published=True, cold=True) for tag in range(32)]
+    lost = [row for row in rows if row.get("failed_in") == phase]
+    assert lost and all(row["loss"] is None and row["failure"] and "searches" not in row and row["failed_cpu_seconds"] >= 0 for row in lost)
+    if phase == "decision":  # every row that got through its real update lost its belief in the search, after the CPU spent there
+        assert all("failure" in row for row in rows) and all(row["failed_cpu_seconds"] > 0 for row in lost)
+        assert any(row["failed_in"] == "updates" for row in rows)
 
 
 def test_counting_work_needs_a_ladder():

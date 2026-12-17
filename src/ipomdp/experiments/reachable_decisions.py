@@ -418,8 +418,9 @@ def decide(problem, kind, budget, seed, modeled=0, particles=0, particle_filter=
 
     ``searches`` (rows of I-POMCP with certified or modeled options) says why the searches of each phase ended
     (``IPOMCPPlanner.take_searches``): ``updates``, the replay; ``ladder``, if there is one; ``decision``. A belief that
-    explains no observation ends the row in the phase ``failed_in``, after ``failed_cpu_seconds`` in that phase, with the
-    searches that had ended by then.
+    explains no observation, in a real update or inside a search, ends the row of any planner in the phase ``failed_in``,
+    after ``failed_cpu_seconds`` in that phase (the phase is the one that was running, never read from the error's text);
+    rows with ``searches`` keep the searches that had ended by then.
 
     ``planner_cache`` (I-POMCP): entries of the planner's stores of exact posteriors and chance laws, recorded in
     the row when not the default; it changes memory and CPU only.
@@ -602,9 +603,9 @@ def decide(problem, kind, budget, seed, modeled=0, particles=0, particle_filter=
             stages = climb()
     except UnsupportedObservation as error:
         # A sampled belief can lose every world that explains an observation (counted as not optimal).
-        row |= dict(failure=str(error), loss=None)
+        row |= dict(failure=str(error), loss=None, failed_in=phase, failed_cpu_seconds=end())
         if certified or modeled_options:
-            row |= dict(failed_in=phase, failed_cpu_seconds=end(), searches=searches)
+            row["searches"] = searches
         return row
     if "q_shared" in problem:
         row["loss_shared"] = _loss(policy, problem["q_shared"])
