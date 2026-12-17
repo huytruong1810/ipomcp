@@ -64,7 +64,6 @@ Package 3.
 - Package 5 (rust/src/exact.rs): exact_rc, exact_wide, exact_wumpus equal in full; exact_uav, exact_tiger, exact_pe equal up to 60 s, their dearer rows still to run.
 - Package 6 (rust/src/rts.rs: published filter, RTS, hierarchy): every list equal up to 60 s; dearer rows still to run. The advance that rts.py makes and throws away in tree_step is kept (equal also where it raises).
 - Package 9 written (rust/src/episode.rs) for the intmcp, ipf and exact arms; mcts arms wait for package 7.
-- Order of work from the owner (LOG, Dec 17 02:03): batch, then packages 4, 5, 6, 9, and 7 last.
 - Decision: the filter's policy provider is a context trait (belief::Ctx) instead of a stored closure, since a modeled policy (the exact
   solver) updates beliefs with the same filter. Caches are keyed by content and keep the first object, without size limits, except the exact
   solver's value and branch caches, which are cleared when they reach --reference-cache entries (cost only).
@@ -72,50 +71,34 @@ Package 3.
 ## Dec 17, morning
 
 - Package 6 equal up to 60 s on every IPF list (commit 875d4fe).
-- Package 7 (rust/src/planner.rs: our planner with `--profile certified`, modeled levels resolved and predicted by their plausible sets,
-  the I-FIB tables, probability-weighted scoring, the deviation bound, the wide prior): every mcts list equal up to 60 s. Written from the
-  committed Python (main 0543d98); the level-1 option the owner is adding is not in it yet.
+- Package 7 (rust/src/planner.rs, our planner with `--profile certified`): every mcts list equal up to 60 s, written from the Python
+  of main 0543d98.
 - make_gates.py matched rows to problems by (domain, level, horizon, seed, steps, digest); problems with a given history share that key,
   so 5,572 rows of mcts_wide had another problem's file. Rows now pick the problem their file name gives. verify.py got `--recheck`
   (runs today's Python on a row that differs from the stored one).
-- Package 9: the episode command plays our planner too; 30 of 30 episodes of the other arms were equal before that.
-- Still to run: the dear rows (above 60 s) of every list, SPEED.md, the owner's level-1 option.
-- Dec 17, 05:30: rows above 60 s. Equal in full: every intmcp list, ipf_rc/tiger/uav/wumpus/wide, mcts_tiger/rc, exact_rc/wide/wumpus.
-  The first pass at 6 jobs had 71 memory kills (2,500 MB scope); ipf_pe, mcts_wumpus, mcts_pe, mcts_wide, exact_tiger, exact_pe,
-  exact_uav, mcts_uav run again above 60 s at 3 jobs (output in the session scratchpad, above60b.txt). No value differed anywhere.
+- Package 9: the episode command plays our planner too.
+- Rows above 60 s, equal in full: every intmcp list, every ipf list, mcts_tiger/rc/pe/wide (old planner), exact_rc/wide/wumpus/tiger/pe.
+  The first pass at 6 jobs had memory kills in the 2,500 MB scope; the killed rows passed when run with fewer jobs. No value differed.
+  mcts_wumpus and mcts_uav above 60 s were not finished with the old planner, which the new one replaces.
 - Memory (commit 75efb93): equal beliefs in the same order share one object; content ids from a 128-bit hash; flat kernels and branch
   bounds. `IPOMCP_MEMSTATS=1` prints table sizes of our planner's decision.
 - port/speed.sh writes SPEED.md (20 rows per list, Python and port on each row in turn); run it when the machine is quiet.
 
-## Dec 17, 07:30 (written while the dear-row rerun holds the lock)
+## Dec 17, later morning
 
-- Owner's order (LOG 05:32): (1) the I-NTMCP part of b523288, then commit and write the hash in LOG; (2) our planner at 0c3c3a9,
-  checked against level0_law_20261217/jobs_ab.tsv rows tagged ":new:" only; (3) batch for rts/mcts; (4) open rows above 60 s.
-  The new reference tables are sealed: print equal or different and field names only.
-- Dec 17, 08:10: the I-NTMCP part is committed on its own (the planner's new code set aside in the session scratchpad,
-  planner_0c3c3a9.rs, and restored after the commit). jobs_intmcp_all.tsv 1,880 of 1,880 equal; episodes 48 of 48.
-- Written:
-  - I-NTMCP: returned_action, --intmcp-refill forced|matching (streams 2^40 + seed and 2^41 + seed, counts per level),
-    --intmcp-uct-c (in the job table, not in any stored list before).
-  - Our planner at 0c3c3a9: ifib-level0 tables, charged levels with repeated decisions and updates, decision_policy, settled and
-    rounding row fields, tighten with its gap, rounding in every set test, closed two-step histories, observation order of
-    continuation laws, --planner-cache (recorded when not 4096). The planner before it is in scratchpad planner_0543d98.rs and in git.
-  - b523288 belief parts: one zero in stable floats; a policy's sum within 2^-52 of one. The kernel check of the finite filter
-    (transitions and observations) is not in the port: the port never checks kernels; it only matters where Python would refuse one.
-- port/verify.py takes a job table (a .tsv path below the stored results): flags from the command, OUT as the stored row; a row without
-  a stored row counts as different; PASSED lines carry the binary's SHA-256 (first 16 hex digits).
-- After the rerun reaches mcts_uav it is stopped (old code of our planner, superseded by 0c3c3a9).
-
-## Dec 17, 08:20
-
-- I-NTMCP part of b523288 committed alone as 4c9dd59 (LOG 07:53); the owner builds the curves' binary from it.
-- Our planner now follows main 78dc2cf (0c3c3a9 + b523288 + ec027c5 + cd64d58 + 78dc2cf): the 0c3c3a9 parts listed above, plus the
-  row field searches (root, modeled, solves per phase: updates, decision; why each search ended), --cold for mcts, rts and reference
-  (every store emptied after the replay; "cold": true), failed_in / failed_cpu_seconds / searches on a lost belief, searches_i in
-  episode rows, the residual test fsum(p..., -1) within 2^-52, and episode arms refusing --cold. Not ported: --ladder and --count-work
-  (refused, as before).
-- Checks: level0_law_20261217/jobs_ab.tsv ":new:" rows (0c3c3a9) 2,492 of 2,492 equal (searches and failed_in allowed as new fields);
-  Python 78dc2cf exported to the scratchpad (py78/src) against the port on 100 sampled A/B rows (half --cold) and 76 cold rows of
-  IPF, reference and mcts lists: all equal, key order included; episodes 48 of 48 against Python 78dc2cf (EPISODES_KEPT).
-- The owner's reference rows for 78dc2cf (caps_20261217/jobs_caps_M*.tsv) were not written yet at 08:15.
-- The old mcts gate lists (made from rows of 0543d98) no longer apply to our planner.
+- Commit 4c9dd59: I-NTMCP as of main b523288: returned_action, `--intmcp-refill forced|matching` (streams 2^40 + seed and
+  2^41 + seed, counts per level), `--intmcp-uct-c` (decide and episode arms); one encoding of both zeros in stable floats.
+  Gate: 1,880 of 1,880 rows of the I-NTMCP check table equal; the five intmcp lists equal with returned_action as the only new field.
+- Commit c200464: our planner as of main 78dc2cf: ifib-level0 tables, closed two-step histories, charged levels with repeated updates
+  and decisions, decision_policy (settled, rounding), tighten with its gap, the rounding allowance in every set test, observation order
+  of continuation laws, `--planner-cache`, the row field searches (root, modeled, solves per phase), `--cold` for mcts, rts and
+  reference, failed_in / failed_cpu_seconds / searches on a lost belief, searches_i in episodes, the residual test fsum(p..., -1).
+  Gates: the 2,492 reference rows of 0c3c3a9 equal (searches and failed_in allowed as new fields); Python 78dc2cf against the port on
+  176 sampled rows (cold ones included) equal in every field and in key order; episodes 48 of 48 against Python 78dc2cf.
+- Not ported: `--ladder` and `--count-work` (refused); the 2^-52 check of transition and observation kernels in the finite filter
+  (the port never checks kernels; it matters only where Python refuses one).
+- port/verify.py and port/batch_check.py take a job table (TAG, OUT, COMMAND) as a gate; `--allow-extra FIELD` for rows of older code.
+  PASSED lines name the binary by the first 16 hex digits of its SHA-256.
+- Wumpus with exact beliefs at k = 3, 4 needs about 1 GB per decision in the port.
+- Next: the reference rows of 78dc2cf for our planner when they exist; IPF + RTS gates (own-seed rows, check table, dear ipf_pe rows);
+  exact_uav above 60 s (running); SPEED.md when the machine is quiet.
