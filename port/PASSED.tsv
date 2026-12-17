@@ -17,3 +17,30 @@ date	commit	gate	rows chosen	equal	in the list	Python CPU-s	port CPU-s
 2026-12-17 02:06	55e013b+changes	intmcp_rc	all	244	244	53777	314.2
 2026-12-17 02:12	55e013b+changes	intmcp_wumpus	all	757	757	145395	1811.3
 2026-12-17 02:20	55e013b+changes	intmcp_uav	all	2224	2224	93876	3161.0
+2026-12-17 02:24	67bbc56	exact_rc	first 5	5	61	0	0.0
+2026-12-17 02:24	67bbc56	exact_wide	first 5	5	1715	1	0.1
+2026-12-17 02:24	67bbc56	exact_wumpus	first 5	5	335	10	4.5
+2026-12-17 02:24	67bbc56	exact_uav	first 5	5	1604	6	0.3
+2026-12-17 02:24	67bbc56	exact_tiger	first 5	5	28	371	14.1
+2026-12-17 02:24	67bbc56	exact_pe	first 5	5	100	283	12.9
+2026-12-17 02:24	67bbc56	exact_rc	up to 60 s	27	61	192	11.8
+2026-12-17 02:27	67bbc56	exact_wide	up to 60 s	1342	1715	16494	1097.0
+2026-12-17 02:29	67bbc56	exact_wumpus	up to 60 s	201	335	5526	565.0
+2026-12-17 02:32	67bbc56	exact_uav	up to 60 s	1173	1604	27794	1209.5
+2026-12-17 02:32	67bbc56	exact_tiger	up to 60 s	1	28	11	0.3
+2026-12-17 02:32	67bbc56	exact_pe	up to 60 s	3	100	160	7.4
+2026-12-17 02:33	67bbc56	exact_rc	all	61	61	2539	103.8
+2026-12-17 02:45	67bbc56+changes	exact_wide	all	1715	1715	92178	4506.2
+2026-12-17 02:49	67bbc56+changes	exact_wumpus	all	335	335	15757	1205.1
+2026-12-17 02:50	67bbc56+changes	ipf_wide	first 5	5	1122	1	0.2
+2026-12-17 02:50	67bbc56+changes	ipf_rc	first 5	5	183	0	0.0
+2026-12-17 02:50	67bbc56+changes	ipf_tiger	first 5	5	84	83	4.3
+2026-12-17 02:50	67bbc56+changes	ipf_uav	first 5	5	1100	8	0.5
+2026-12-17 02:50	67bbc56+changes	ipf_wumpus	first 5	5	538	19	1.3
+2026-12-17 02:50	67bbc56+changes	ipf_pe	first 5	5	300	143	12.1
+2026-12-17 02:50	67bbc56+changes	ipf_wide	up to 60 s	1122	1122	1320	104.6
+2026-12-17 02:50	67bbc56+changes	ipf_rc	up to 60 s	102	183	1987	88.7
+2026-12-17 02:50	67bbc56+changes	ipf_tiger	up to 60 s	28	84	1105	62.9
+2026-12-17 02:53	67bbc56+changes	ipf_uav	up to 60 s	999	1100	20097	794.4
+2026-12-17 02:54	67bbc56+changes	ipf_wumpus	up to 60 s	329	538	10888	531.6
+2026-12-17 02:55	67bbc56+changes	ipf_pe	up to 60 s	39	300	1573	134.4

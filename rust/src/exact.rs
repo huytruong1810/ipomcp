@@ -204,7 +204,7 @@ fn nested_levels(level: usize) -> Vec<Vec<(usize, f64)>> {
 }
 
 /// `build_exact_agent(...)`: the initial belief of every (agent, level) up to i's level; returns i's model.
-fn build(physics: &Rc<dyn Physics>, level: usize) -> Rc<Model> {
+pub fn build(physics: &Rc<dyn Physics>, level: usize) -> Rc<Model> {
     let nested = nested_levels(level);
     let prior = physics.initial();
     let mut beliefs: FxHashMap<(usize, usize), Option<Rc<belief::Belief>>> = FxHashMap::default();
@@ -263,7 +263,7 @@ fn opponent_models(physics: &Rc<dyn Physics>, m_count: usize, w0: f64) -> Vec<(R
     models
 }
 
-fn prior_rows(physics: &Rc<dyn Physics>, m_count: usize, w0: f64) -> Vec<(u32, Rc<Model>, f64)> {
+pub fn prior_rows(physics: &Rc<dyn Physics>, m_count: usize, w0: f64) -> Vec<(u32, Rc<Model>, f64)> {
     let models = opponent_models(physics, m_count, w0);
     let mut rows = Vec::new();
     for &(s, p) in physics.initial().iter() {

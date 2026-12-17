@@ -12,6 +12,13 @@ fn main() -> io::Result<()> {
         }
         return Ok(());
     }
+    if args.first().map(String::as_str) == Some("episode") {
+        if let Err(error) = ipomcp::episode::main(&args[1..]) {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
     if args.first().map(String::as_str) == Some("batch") {
         if let Err(error) = ipomcp::batch::main(&args[1..]) {
             eprintln!("{error}");

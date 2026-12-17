@@ -61,7 +61,9 @@ Package 3.
 - `ipomcp batch TASKS OUT.jsonl --threads N [--planner P] [--files]` works for I-NTMCP (rust/src/batch.rs); `port/batch_check.sh` checks it
   against stored rows (150 of 150 equal, a second run adds nothing). Job tables (GROUP, OUTPUT, COMMAND, ...) are read as they are; the tag is OUTPUT.
 - Package 4 passed: check.sh beliefs equal for uav 2 0 3, uav 2 1 5, tiger-joint 3 0 2, wumpus3 2 1 3, rc-cap7 2 1 6, pe-r2-c26 2 0 4.
-- Package 5 written (rust/src/exact.rs: exact solver, `reference`), not yet checked.
+- Package 5 (rust/src/exact.rs): exact_rc, exact_wide, exact_wumpus equal in full; exact_uav, exact_tiger, exact_pe equal up to 60 s, their dearer rows still to run.
+- Package 6 (rust/src/rts.rs: published filter, RTS, hierarchy): every list equal up to 60 s; dearer rows still to run. The advance that rts.py makes and throws away in tree_step is kept (equal also where it raises).
+- Package 9 written (rust/src/episode.rs) for the intmcp, ipf and exact arms; mcts arms wait for package 7.
 - Order of work from the owner (LOG, Dec 17 02:03): batch, then packages 4, 5, 6, 9, and 7 last.
 - Decision: the filter's policy provider is a context trait (belief::Ctx) instead of a stored closure, since a modeled policy (the exact
   solver) updates beliefs with the same filter. Caches are keyed by content and keep the first object, without size limits, except the exact

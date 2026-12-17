@@ -185,17 +185,57 @@ fn chaser_observation(value: &V) -> u32 {
     walls.iter().enumerate().fold(0, |bits, (k, w)| bits | bit(w) << k) | bit(&items[1]) << 4 | bit(&items[2]) << 5
 }
 
+/// `INTMCPPursuitAgent`: the authors' planner for the chaser i, fed the kernels' history. The briefing step gives the initial observation;
+/// no search runs before it.
+pub struct PursuitAgent {
+    pub agent: Agent,
+    physics: std::rc::Rc<dyn crate::physics::Physics>,
+    initial: Option<u32>,
+}
+
+impl PursuitAgent {
+    /// `pursuit_agent(physics, level, budget, horizon, gamma, seed, variant="rejection", rollouts)`
+    pub fn new(physics: std::rc::Rc<dyn crate::physics::Physics>, level: usize, budget: usize, horizon: usize, seed: i64, rollouts: &str) -> Result<PursuitAgent, String> {
+        let domain = physics.name().to_string();
+        let parts: Vec<&str> = domain.split('-').collect();
+        let (runner, chaser) = match parts[..] {
+            ["pe", r, c] => (r[1..].parse::<i64>().map_err(|e| e.to_string())?, c[1..].parse::<i64>().map_err(|e| e.to_string())?),
+            _ => return Err(format!("unimplemented: I-NTMCP on the authors' model for {domain}")),
+        };
+        let mut module = PyRandom::from_int(seed);
+        module.choice(RUNNER_START_LOCS);
+        module.choice(CHASER_START_LOCS);
+        let pe = PeModel::new(runner, chaser);
+        let policies = match rollouts {
+            "published" => [Rollout::Pesp { hist: 0, loc: FIRST_END_LOC, prev: -1, updates: 0 }, Rollout::Random],
+            "random" => [Rollout::Random, Rollout::Random],
+            other => return Err(format!("unknown rollouts {other}")),
+        };
+        let agent = Agent::with_model(Model::Authors(pe), module, [4, 4], CHASER, policies, -100.0, 100.0, level, budget, horizon, GAMMA, false);
+        Ok(PursuitAgent { agent, physics, initial: None })
+    }
+
+    pub fn search(&mut self) {
+        if let Some(initial) = self.initial {
+            self.agent.search_from(initial);
+        }
+    }
+
+    pub fn update_root(&mut self, action: usize, observation: u32) {
+        let obs = chaser_observation(&self.physics.obs_value(observation));
+        if self.initial.is_none() {
+            self.initial = Some(obs);
+        } else {
+            self.agent.update_root(action, obs);
+        }
+    }
+}
+
 /// `decide` with `--intmcp-model authors` (i the chaser).
 pub fn decide(problem: &Problem, args: &Args) -> Result<Map<String, J>, String> {
     let budget = args.int("budget", 0);
     let seed = args.int("seed", 0);
     let rollouts = args.str_or("intmcp-rollouts", "random");
-    let domain = problem.json["domain"].as_str().unwrap();
-    let parts: Vec<&str> = domain.split('-').collect();
-    let (runner, chaser) = match parts[..] {
-        ["pe", r, c] => (r[1..].parse::<i64>().map_err(|e| e.to_string())?, c[1..].parse::<i64>().map_err(|e| e.to_string())?),
-        _ => return Err(format!("unimplemented: I-NTMCP on the authors' model for {domain}")),
-    };
     let mut row = row_head(problem, "intmcp", budget, seed, args.int("modeled", 0), args.int("particles", 0));
     row.insert("intmcp_variant".into(), J::from("rejection"));
     row.insert("intmcp_model".into(), J::from("authors"));
@@ -203,39 +243,19 @@ pub fn decide(problem: &Problem, args: &Args) -> Result<Map<String, J>, String> 
         row.insert("intmcp_rollouts".into(), J::from(rollouts));
     }
     let started = cpu_seconds();
-    let mut module = PyRandom::from_int(seed);
-    module.choice(RUNNER_START_LOCS);
-    module.choice(CHASER_START_LOCS);
-    let pe = PeModel::new(runner, chaser);
-    let policies = match rollouts {
-        "published" => [Rollout::Pesp { hist: 0, loc: FIRST_END_LOC, prev: -1, updates: 0 }, Rollout::Random],
-        "random" => [Rollout::Random, Rollout::Random],
-        other => return Err(format!("unknown rollouts {other}")),
-    };
-    let model = Model::Authors(pe);
-    let mut agent = Agent::with_model(model, module, [4, 4], CHASER, policies, -100.0, 100.0, problem.level, budget as usize, problem.horizon, GAMMA, false);
-    // The first search, before the briefing, has nothing to decide; the briefing's observation is the authors' initial one.
-    let physics = &problem.physics;
-    let mut initial = None;
-    let mut search_cpu = 0.0;
-    let mut values = vec![];
+    let mut agent = PursuitAgent::new(problem.physics.clone(), problem.level, budget as usize, problem.horizon, seed, rollouts)?;
+    agent.search();
     for &(a, o) in &problem.history {
-        let obs = chaser_observation(&physics.obs_value(o));
-        if initial.is_none() {
-            initial = Some(obs);
-        } else {
-            agent.update_root(a, obs);
-        }
-        agent.search_from(initial.unwrap());
-        search_cpu = agent.search_cpu_seconds;
-        values = agent.values.clone();
+        agent.update_root(a, o);
+        agent.search();
     }
     let total = cpu_seconds() - started;
-    if initial.is_none() {
+    if agent.initial.is_none() {
         return Err("ValueError: A policy requires finite action values (no step after the briefing)".into());
     }
+    let values = agent.agent.values.clone();
     let policy = greedy_policy(&values, 0.0);
     let _ = action_map;
-    finish_intmcp(&mut row, problem, &policy, &values, search_cpu, total, &agent.forced_shares);
+    finish_intmcp(&mut row, problem, &policy, &values, agent.agent.search_cpu_seconds, total, &agent.agent.forced_shares);
     Ok(row)
 }

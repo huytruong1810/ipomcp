@@ -1,0 +1,505 @@
+//! IPF + RTS as published (`--planner rts --rts-published`): `baselines/rts.py` with the published backup, `PublishedParticleFilter`
+//! (`belief/particle_filter.py`), the hierarchy of `experiments/bootstrapper.py`, and every level-1 model solved exactly.
+//!
+//! One bank per decision: the published filter (its exact inner filter for level-1 beliefs), the exact level-1 solver, and the RTS
+//! solvers of the levels above, which differ only in their agent.
+
+use std::rc::Rc;
+
+use indexmap::IndexMap;
+use rustc_hash::FxHashMap;
+use serde_json::{Map, Value as J};
+
+use crate::belief::{self, Error, Model, Posterior};
+use crate::exact::{Exact, TIE_TOLERANCE};
+use crate::num::fsum;
+use crate::physics::Physics;
+use crate::pyval::json_str;
+use crate::rng::PyRandom;
+use crate::run::{action_map, cpu_seconds, greedy_policy, loss, row_head, Args, Problem, GAMMA};
+
+type Key = (u32, u32, u32, u8);
+
+pub struct Rts {
+    physics: Rc<dyn Physics>,
+    depth: usize,
+    samples: usize,
+    gamma: f64,
+    particles: usize,
+    seed: i64,
+    /// The exact level-1 solver; its filter is the published filter's exact inner filter.
+    exact: Exact,
+    updates: FxHashMap<Key, Posterior>,
+    advances: FxHashMap<Key, Rc<Model>>,
+    policies: FxHashMap<u32, Rc<[(usize, f64)]>>,
+    rewards: FxHashMap<u32, Rc<[f64]>>,
+    /// `stable_value(settings)`, compact.
+    settings: String,
+}
+
+fn terminal_code(terminal: Option<bool>) -> u8 {
+    match terminal {
+        None => 2,
+        Some(t) => t as u8,
+    }
+}
+
+fn quoted(text: &str) -> String {
+    let mut out = String::new();
+    json_str(&mut out, text);
+    out
+}
+
+fn sample(rng: &mut PyRandom, weights: &[f64]) -> usize {
+    rng.choices(weights, 1)[0]
+}
+
+impl Rts {
+    pub fn new(physics: Rc<dyn Physics>, depth: usize, samples: usize, particles: usize, seed: i64, cache_size: usize) -> Rts {
+        let gamma = GAMMA;
+        let settings = format!(
+            "[\"dict\",[[\"config\",[\"dict\",[[\"backup\",\"published\"],[\"depth\",{depth}],[\"gamma\",[\"float\",\"{}\"]],[\"observation_samples\",{samples}]]]],[\"planner\",\"RTS\"]]]",
+            crate::num::float_hex(gamma)
+        );
+        Rts {
+            exact: Exact::new(physics.clone(), depth, gamma, 10_000_000, cache_size),
+            physics,
+            depth,
+            samples,
+            gamma,
+            particles,
+            seed,
+            updates: FxHashMap::default(),
+            advances: FxHashMap::default(),
+            policies: FxHashMap::default(),
+            rewards: FxHashMap::default(),
+            settings,
+        }
+    }
+
+    // ------------------------------------------------------------ the bank
+
+    /// `filter.action_distribution(opponent)`: uniform at level 0, the exact law at level 1, the RTS policy above.
+    fn action_distribution(&mut self, opponent: &Rc<Model>) -> Result<Rc<[(usize, f64)]>, Error> {
+        let frame = &opponent.frame;
+        if frame.level == 0 {
+            let n = frame.physics.n_actions(frame.agent);
+            return Ok((0..n).map(|a| (a, 1.0 / n as f64)).collect());
+        }
+        if let Some(p) = self.policies.get(&opponent.cid) {
+            return Ok(p.clone());
+        }
+        let policy = if frame.level == 1 {
+            let q = self.exact.q_values(opponent, self.depth)?;
+            greedy_policy(&q.iter().copied().enumerate().collect::<Vec<_>>(), TIE_TOLERANCE)
+        } else {
+            let values = self.values(opponent)?;
+            greedy_policy(&values.iter().copied().enumerate().collect::<Vec<_>>(), 0.0)
+        };
+        let p: Rc<[(usize, f64)]> = belief::checked(&policy, "Policy")?.into();
+        self.policies.insert(opponent.cid, p.clone());
+        Ok(p)
+    }
+
+    /// `SolverBank.expected_rewards(model)`
+    fn expected_rewards(&mut self, model: &Rc<Model>) -> Result<Rc<[f64]>, Error> {
+        if let Some(r) = self.rewards.get(&model.cid) {
+            return Ok(r.clone());
+        }
+        let physics = self.physics.clone();
+        let me = model.frame.agent;
+        let n = physics.n_actions(me);
+        let mut terms: Vec<Vec<f64>> = vec![Vec::new(); n];
+        let b = model.belief.clone().unwrap();
+        for (state, opponent, mass) in b.mass.iter() {
+            if physics.terminal(*state) {
+                continue;
+            }
+            let law = self.action_distribution(opponent)?;
+            for &(other_action, probability) in law.iter() {
+                for (action, slot) in terms.iter_mut().enumerate() {
+                    let mut joint = [0; 2];
+                    joint[me] = action;
+                    joint[opponent.frame.agent] = other_action;
+                    for t in physics.transition(*state, joint).iter() {
+                        slot.push(mass * probability * t.p * t.r[me]);
+                    }
+                }
+            }
+        }
+        let r: Rc<[f64]> = terms.into_iter().map(fsum).collect();
+        self.rewards.insert(model.cid, r.clone());
+        Ok(r)
+    }
+
+    fn rng(&self, labels: &str) -> PyRandom {
+        PyRandom::from_text(&belief::digest_text(&format!("[{},{labels}]", self.seed)))
+    }
+
+    // ------------------------------------------------------------ the published filter
+
+    /// `PublishedParticleFilter.initial_belief(rows)`: exact if every opponent is level 0, else N draws.
+    pub fn initial_belief(&self, rows: Vec<(u32, Rc<Model>, f64)>) -> Result<Rc<belief::Belief>, Error> {
+        let exact = belief::from_rows(rows)?;
+        if exact.mass.iter().all(|a| a.1.frame.level == 0) {
+            return Ok(exact);
+        }
+        let (order, d) = belief::canonical_and_digest(&exact);
+        let mut rng = self.rng(&format!("\"initial-published\",\"{d}\""));
+        let weights: Vec<f64> = order.iter().map(|&k| exact.mass[k].2).collect();
+        let drawn = rng.choices(&weights, self.particles);
+        belief::from_rows(drawn.into_iter().map(|i| {
+            let (s, m, _) = &exact.mass[order[i]];
+            (*s, m.clone(), 1.0)
+        }))
+    }
+
+    /// `filter.update(model, action, observation, terminal=...)`
+    pub fn update(&mut self, model: &Rc<Model>, action: usize, observation: u32, terminal: Option<bool>) -> Result<Posterior, Error> {
+        let key = (model.cid, action as u32, observation, terminal_code(terminal));
+        if let Some(p) = self.updates.get(&key) {
+            return Ok(p.clone());
+        }
+        let posterior = if model.frame.level == 1 {
+            belief::update(&mut self.exact, model, action, observation, terminal)?
+        } else {
+            self.published_update(model, action, observation, terminal)?
+        };
+        self.updates.insert(key, posterior.clone());
+        Ok(posterior)
+    }
+
+    /// `filter.advance(...)`
+    fn advance(&mut self, model: &Rc<Model>, action: usize, observation: u32, terminal: Option<bool>) -> Result<Rc<Model>, Error> {
+        let key = (model.cid, action as u32, observation, terminal_code(terminal));
+        if let Some(m) = self.advances.get(&key) {
+            return Ok(m.clone());
+        }
+        let b = self.update(model, action, observation, terminal)?.belief;
+        let next = belief::model(&model.frame, Some(b));
+        self.advances.insert(key, next.clone());
+        Ok(next)
+    }
+
+    fn published_update(&mut self, model: &Rc<Model>, action: usize, observation: u32, terminal: Option<bool>) -> Result<Posterior, Error> {
+        let frame = model.frame.clone();
+        if frame.level == 0 {
+            return Err(Error::Other("ValueError: Uniform-random L0 has no belief to update".into()));
+        }
+        let physics = self.physics.clone();
+        let me = frame.agent;
+        let other = 1 - me;
+        let b = model.belief.clone().unwrap();
+        let (order, d) = belief::canonical_and_digest(&b);
+        let terminal_text = match terminal {
+            None => "null",
+            Some(true) => "true",
+            Some(false) => "false",
+        };
+        let mut rng = self.rng(&format!(
+            "\"update-published\",\"{d}\",{},{},{},{terminal_text}",
+            quoted(["i", "j"][me]),
+            quoted(physics.action_name(me, action)),
+            physics.obs_value(observation).stable(false)
+        ));
+        // `_particles`: the counts of an N-particle multiset, else N draws.
+        let weights: Vec<f64> = order.iter().map(|&k| b.mass[k].2).collect();
+        let total = fsum(weights.iter().copied());
+        let n = self.particles;
+        let counts: Vec<f64> = weights.iter().map(|w| w / total * n as f64).collect();
+        let rounded: Vec<f64> = counts.iter().map(|c| c.round_ties_even()).collect();
+        let particles: Vec<usize> = if rounded.iter().sum::<f64>() == n as f64 && counts.iter().zip(&rounded).all(|(c, r)| (c - r).abs() < 1e-6) {
+            order.iter().zip(&rounded).flat_map(|(&k, &r)| std::iter::repeat_n(k, r as usize)).collect()
+        } else {
+            rng.choices(&weights, n).into_iter().map(|i| order[i]).collect()
+        };
+        let mut rows: Vec<(u32, Rc<Model>, f64)> = Vec::new();
+        for k in particles {
+            let (state, opponent, _) = &b.mass[k];
+            let law = self.action_distribution(opponent)?;
+            let w: Vec<f64> = law.iter().map(|x| x.1).collect();
+            let other_action = law[sample(&mut rng, &w)].0;
+            let mut joint = [0; 2];
+            joint[me] = action;
+            joint[other] = other_action;
+            let transitions = physics.transition(*state, joint);
+            let following = if transitions.len() == 1 {
+                transitions[0].to
+            } else {
+                let w: Vec<f64> = transitions.iter().map(|t| t.p).collect();
+                transitions[sample(&mut rng, &w)].to
+            };
+            let ended = physics.terminal(following);
+            if terminal.is_some_and(|x| x != ended) {
+                continue;
+            }
+            let weight = physics.observe(following, joint, me).iter().find(|o| o.0 == observation).map_or(0.0, |o| o.1);
+            if weight == 0.0 {
+                continue;
+            }
+            if opponent.frame.level == 0 || ended {
+                rows.push((following, opponent.clone(), weight));
+                continue;
+            }
+            for &(private, p_private) in physics.observe(following, joint, other).iter() {
+                if p_private <= 0.0 {
+                    continue;
+                }
+                let nested = match self.update(opponent, other_action, private, Some(false)) {
+                    Ok(p) => p.belief,
+                    Err(Error::Unsupported(_)) => continue,
+                    Err(e) => return Err(e),
+                };
+                rows.push((following, belief::model(&opponent.frame, Some(nested)), weight * p_private));
+            }
+        }
+        if rows.is_empty() {
+            return Err(Error::Unsupported(format!(
+                "{}: no particle explains action={}, observation={}",
+                frame.repr(),
+                crate::pyval::py_str_repr(physics.action_name(me, action)),
+                physics.obs_value(observation).repr()
+            )));
+        }
+        let evidence = fsum(rows.iter().map(|r| r.2)) / n as f64;
+        let weights: Vec<f64> = rows.iter().map(|r| r.2).collect();
+        let drawn = rng.choices(&weights, n);
+        let belief = belief::from_rows(drawn.into_iter().map(|i| (rows[i].0, rows[i].1.clone(), 1.0)))?;
+        Ok(Posterior { belief, evidence })
+    }
+
+    // ------------------------------------------------------------ the RTS solver
+
+    /// `RTSPlanner.policy_for(model)`'s values: the published RTS lookahead from the model's belief.
+    pub fn values(&mut self, model: &Rc<Model>) -> Result<Vec<f64>, Error> {
+        let b = model.belief.clone().unwrap();
+        if b.mass.iter().any(|a| self.physics.terminal(a.0)) {
+            return Err(Error::Other("ValueError: Condition on public continuation before requesting a policy".into()));
+        }
+        let d = belief::digest_of(&b);
+        let text = format!("[{},{},{},\"{d}\",{}]", self.seed, quoted(["i", "j"][model.frame.agent]), model.frame.level, self.settings);
+        let mut rng = PyRandom::from_text(&belief::digest_text(&text));
+        self.q_values(model, self.depth, &mut rng)
+    }
+
+    fn q_values(&mut self, model: &Rc<Model>, remaining: usize, rng: &mut PyRandom) -> Result<Vec<f64>, Error> {
+        let rewards = self.expected_rewards(model)?;
+        if remaining == 1 {
+            return Ok(rewards.to_vec());
+        }
+        let mut values = Vec::with_capacity(rewards.len());
+        for (action, &reward) in rewards.iter().enumerate() {
+            let continuation = self.continuation(model, action, remaining, rng)?;
+            values.push(reward + self.gamma * continuation);
+        }
+        Ok(values)
+    }
+
+    /// `_observation_laws(model, action)`: {o: P(o, continuing | b, a)}, summed in canonical order.
+    fn observation_law(&mut self, model: &Rc<Model>, action: usize) -> Result<IndexMap<u32, f64>, Error> {
+        let physics = self.physics.clone();
+        let me = model.frame.agent;
+        let b = model.belief.clone().unwrap();
+        let (order, _) = belief::canonical_and_digest(&b);
+        let total = fsum(order.iter().map(|&k| b.mass[k].2));
+        let mut law: IndexMap<u32, f64> = IndexMap::new();
+        for &k in &order {
+            let (state, opponent, w) = &b.mass[k];
+            let other = opponent.frame.agent;
+            let policy = self.action_distribution(opponent)?;
+            for &(other_action, p_other) in policy.iter() {
+                let mut joint = [0; 2];
+                joint[me] = action;
+                joint[other] = other_action;
+                for t in physics.transition(*state, joint).iter() {
+                    if physics.terminal(t.to) {
+                        continue;
+                    }
+                    for &(observation, p_obs) in physics.observe(t.to, joint, me).iter() {
+                        *law.entry(observation).or_insert(0.0) += w / total * p_other * t.p * p_obs;
+                    }
+                }
+            }
+        }
+        Ok(law)
+    }
+
+    /// `_weighted_continuation` with the published backup.
+    fn continuation(&mut self, model: &Rc<Model>, action: usize, remaining: usize, rng: &mut PyRandom) -> Result<f64, Error> {
+        let law = self.observation_law(model, action)?;
+        let physics = self.physics.clone();
+        let me = model.frame.agent;
+        let b = model.belief.clone().unwrap();
+        let (order, _) = belief::canonical_and_digest(&b);
+        let weights: Vec<f64> = order.iter().map(|&k| b.mass[k].2).collect();
+        let mut chosen: Vec<u32> = Vec::new();
+        for i in rng.choices(&weights, self.samples) {
+            // `tree_step(particle, action, ...)`
+            let (state, opponent, _) = &b.mass[order[i]];
+            let other = opponent.frame.agent;
+            let policy = self.action_distribution(opponent)?;
+            let w: Vec<f64> = policy.iter().map(|x| x.1).collect();
+            let other_action = policy[sample(rng, &w)].0;
+            let mut joint = [0; 2];
+            joint[me] = action;
+            joint[other] = other_action;
+            let transitions = physics.transition(*state, joint);
+            let following = if transitions.len() == 1 {
+                transitions[0].to
+            } else {
+                let w: Vec<f64> = transitions.iter().map(|t| t.p).collect();
+                transitions[sample(rng, &w)].to
+            };
+            let terminal = physics.terminal(following);
+            if opponent.frame.level > 0 && !terminal {
+                let law = physics.observe(following, joint, other);
+                let private = if law.len() == 1 {
+                    law[0].0
+                } else {
+                    let w: Vec<f64> = law.iter().map(|x| x.1).collect();
+                    law[sample(rng, &w)].0
+                };
+                // The advanced model is not used (rts.py throws it away), but an unsupported advance ends the decision there.
+                self.advance(opponent, other_action, private, Some(false))?;
+            }
+            if terminal {
+                continue;
+            }
+            let own = physics.observe(following, joint, me);
+            let observation = if own.len() == 1 {
+                own[0].0
+            } else {
+                let w: Vec<f64> = own.iter().map(|x| x.1).collect();
+                own[sample(rng, &w)].0
+            };
+            if !chosen.contains(&observation) {
+                chosen.push(observation);
+            }
+        }
+        let mut total = 0.0;
+        for observation in chosen {
+            let posterior = self.update(model, action, observation, Some(false))?;
+            let successor = belief::model(&model.frame, Some(posterior.belief));
+            let q = self.q_values(&successor, remaining - 1, rng)?;
+            let mut best = q[0];
+            for &v in &q[1..] {
+                if v > best {
+                    best = v;
+                }
+            }
+            total += law[&observation] * best;
+        }
+        Ok(total)
+    }
+}
+
+/// `HierarchyBuilder.build`: the initial belief of every (agent, level) up to i's level, by the published filter.
+pub fn build(rts: &Rts, physics: &Rc<dyn Physics>, level: usize) -> Result<Rc<Model>, Error> {
+    let mut beliefs: FxHashMap<(usize, usize), Option<Rc<belief::Belief>>> = FxHashMap::default();
+    fn create(
+        rts: &Rts,
+        who: usize,
+        lvl: usize,
+        physics: &Rc<dyn Physics>,
+        beliefs: &mut FxHashMap<(usize, usize), Option<Rc<belief::Belief>>>,
+    ) -> Result<(), Error> {
+        if beliefs.contains_key(&(who, lvl)) {
+            return Ok(());
+        }
+        if lvl == 0 {
+            beliefs.insert((who, 0), None);
+            return Ok(());
+        }
+        let other = 1 - who;
+        for (a, b) in [(who, other), (other, who)] {
+            let _ = b;
+            for lower in 0..lvl {
+                create(rts, a, lower, physics, beliefs)?;
+            }
+        }
+        // nested_levels: one level below, weight 1.
+        let lower = lvl - 1;
+        let opponent = belief::model(&belief::frame(other, lower, physics), beliefs[&(other, lower)].clone());
+        let rows = physics.initial().iter().map(|&(s, p)| (s, opponent.clone(), p * 1.0 / 1.0)).collect();
+        beliefs.insert((who, lvl), Some(rts.initial_belief(rows)?));
+        Ok(())
+    }
+    create(rts, 0, level, physics, &mut beliefs)?;
+    Ok(belief::model(&belief::frame(0, level, physics), beliefs[&(0, level)].clone()))
+}
+
+/// `decide` with `--planner rts --rts-published`.
+pub fn decide(problem: &Problem, args: &Args) -> Result<Map<String, J>, String> {
+    if !args.has("rts-published") || args.str_or("particle-filter", "sampled") != "sampled" {
+        return Err("unimplemented: IPF + RTS other than --rts-published with the sampled filter".into());
+    }
+    let budget = args.int("budget", 0);
+    let seed = args.int("seed", 0);
+    let particles = args.int("particles", 0);
+    if particles == 0 {
+        return Err("unimplemented: IPF + RTS with exact beliefs".into());
+    }
+    if problem.json.contains_key("q_shared") {
+        return Err("unimplemented: q_shared rows".into());
+    }
+    let physics = problem.physics.clone();
+    let mut row = row_head(problem, "rts", budget, seed, args.int("modeled", 0), particles);
+    row.insert("particle_filter".into(), J::from("sampled"));
+    row.insert("rts_variant".into(), J::from("published"));
+    let wide = match problem.json.get("prior") {
+        None | Some(J::Null) => None,
+        Some(p) => {
+            if p["kind"] != "wide" || problem.level != 2 {
+                return Err(format!("ValueError: Unknown prior {p}"));
+            }
+            Some((p["M"].as_u64().unwrap() as usize, p.get("w0").and_then(J::as_f64).unwrap_or(0.0)))
+        }
+    };
+    if let Some(p) = problem.json.get("prior").filter(|p| !p.is_null()) {
+        row.insert("prior".into(), p.clone());
+    }
+    let mut rts = Rts::new(physics.clone(), problem.horizon, budget as usize, particles as usize, seed, args.int("reference-cache", 200_000) as usize);
+    let failure = |row: &mut Map<String, J>, e: Error| -> Result<Map<String, J>, String> {
+        match e {
+            Error::Unsupported(text) => {
+                row.insert("failure".into(), J::from(text));
+                row.insert("loss".into(), J::Null);
+                Ok(row.clone())
+            }
+            other => Err(other.to_string()),
+        }
+    };
+    let mut model = match build(&rts, &physics, problem.level) {
+        Ok(m) => m,
+        Err(e) => return failure(&mut row, e),
+    };
+    if let Some((m_count, w0)) = wide {
+        let exact = belief::from_rows(crate::exact::prior_rows(&physics, m_count, w0)).map_err(|e| e.to_string())?;
+        if Some(&*belief::digest_of(&exact)) != problem.json["prior_digest"].as_str() {
+            return Err("ValueError: The rebuilt wide prior does not match the problem's prior digest".into());
+        }
+        let rows = crate::exact::prior_rows(&physics, m_count, w0);
+        let b = rts.initial_belief(rows).map_err(|e| e.to_string())?;
+        model = belief::model(&model.frame, Some(b));
+    }
+    for &(action, observation) in &problem.history {
+        match rts.update(&model, action, observation, Some(false)) {
+            Ok(p) => model = belief::model(&model.frame, Some(p.belief)),
+            Err(e) => return failure(&mut row, e),
+        }
+    }
+    let started = cpu_seconds();
+    let values = match rts.values(&model) {
+        Ok(v) => v,
+        Err(e) => return failure(&mut row, e),
+    };
+    let cpu = cpu_seconds() - started;
+    let values: Vec<(usize, f64)> = values.into_iter().enumerate().collect();
+    let policy = greedy_policy(&values, 0.0);
+    row.insert("loss".into(), loss(&*physics, &policy, &problem.q));
+    row.insert("policy".into(), action_map(&*physics, &policy));
+    row.insert("values".into(), action_map(&*physics, &values));
+    row.insert("cpu_seconds".into(), J::from(cpu));
+    row.insert("root_support".into(), J::from(model.belief.as_ref().unwrap().mass.len()));
+    Ok(row)
+}

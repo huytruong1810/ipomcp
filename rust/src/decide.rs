@@ -4,6 +4,9 @@ use serde_json::{Map, Value as J};
 
 use crate::run::{Args, Problem};
 
-pub fn decide(_problem: Problem, planner: &str, _args: &Args) -> Result<Map<String, J>, String> {
-    Err(format!("unimplemented: --planner {planner}"))
+pub fn decide(problem: Problem, planner: &str, args: &Args) -> Result<Map<String, J>, String> {
+    match planner {
+        "rts" => crate::rts::decide(&problem, args),
+        _ => Err(format!("unimplemented: --planner {planner}")),
+    }
 }
