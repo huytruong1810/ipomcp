@@ -1,6 +1,6 @@
 """Runs a program on stored decisions and checks that every field comes out as Python stored it, bit for bit.
 
-    port/verify.sh GATE [GATE ...] [--first N | --up-to SECONDS] [--jobs J]
+    port/verify.sh GATE [GATE ...] [--first N | --up-to SECONDS] [--above SECONDS] [--jobs J] [--recheck]
 
 GATE is a list of golden/data/gates (see make_gates.py), e.g. intmcp_uav. --first N takes the N cheapest rows, --up-to S the rows whose
 Python run took at most S CPU seconds. The program is called with the list's flags plus --problem and --out. Prints one line per row
@@ -69,6 +69,7 @@ def main():
     parser.add_argument("--binary", required=True)
     parser.add_argument("--first", type=int)
     parser.add_argument("--up-to", type=float)
+    parser.add_argument("--above", type=float, help="only the rows whose Python run took more than this many CPU seconds")
     parser.add_argument("--jobs", type=int, default=1)
     parser.add_argument("--recheck", action="store_true")
     args = parser.parse_args()
@@ -76,7 +77,8 @@ def main():
     for gate in args.gates:
         rows = [line.split("\t") for line in (GATES / f"{gate}.tsv").read_text().splitlines()]
         total = len(rows)
-        rows = [r for r in rows if args.up_to is None or float(r[0]) <= args.up_to][: args.first]
+        rows = [r for r in rows if args.up_to is None or float(r[0]) <= args.up_to]
+        rows = [r for r in rows if args.above is None or float(r[0]) > args.above][: args.first]
 
         def check(row):
             cpu, path, problem, flags = row
@@ -140,6 +142,8 @@ def record(gate, args, compared, total, python, port, stale=0):
 
     commit = git("rev-parse", "--short", "HEAD") + ("+changes" if git("status", "--porcelain", "--", "rust") else "")
     chosen = f"first {args.first}" if args.first else f"up to {args.up_to:g} s" if args.up_to else "all"
+    if args.above is not None:
+        chosen = f"above {args.above:g} s" + ("" if chosen == "all" else ", " + chosen)
     if stale:
         chosen += f", {stale} rechecked with today's Python"
     path = Path(__file__).parent / "PASSED.tsv"
