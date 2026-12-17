@@ -80,3 +80,9 @@ Package 3.
   (runs today's Python on a row that differs from the stored one).
 - Package 9: the episode command plays our planner too; 30 of 30 episodes of the other arms were equal before that.
 - Still to run: the dear rows (above 60 s) of every list, SPEED.md, the owner's level-1 option.
+- Dec 17, 05:30: rows above 60 s. Equal in full: every intmcp list, ipf_rc/tiger/uav/wumpus/wide, mcts_tiger/rc, exact_rc/wide/wumpus.
+  The first pass at 6 jobs had 71 memory kills (2,500 MB scope); ipf_pe, mcts_wumpus, mcts_pe, mcts_wide, exact_tiger, exact_pe,
+  exact_uav, mcts_uav run again above 60 s at 3 jobs (output in the session scratchpad, above60b.txt). No value differed anywhere.
+- Memory (commit 75efb93): equal beliefs in the same order share one object; content ids from a 128-bit hash; flat kernels and branch
+  bounds. `IPOMCP_MEMSTATS=1` prints table sizes of our planner's decision.
+- port/speed.sh writes SPEED.md (20 rows per list, Python and port on each row in turn); run it when the machine is quiet.
