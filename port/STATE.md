@@ -100,5 +100,8 @@ Package 3.
 - port/verify.py and port/batch_check.py take a job table (TAG, OUT, COMMAND) as a gate; `--allow-extra FIELD` for rows of older code.
   PASSED lines name the binary by the first 16 hex digits of its SHA-256.
 - Wumpus with exact beliefs at k = 3, 4 needs about 1 GB per decision in the port.
-- Next: the reference rows of 78dc2cf for our planner when they exist; IPF + RTS gates (own-seed rows, check table, dear ipf_pe rows);
-  exact_uav above 60 s (running); SPEED.md when the machine is quiet.
+- Release 11 (main a004ca3): every planner's failure row records failed_in and failed_cpu_seconds; in the port for IPF + RTS
+  (our planner had it). Python a004ca3 against the port: 53 IPF rows that fail (cold ones included) and 40 mcts rows, all equal.
+- Every exact list is now equal in full (exact_uav above 60 s: 431 of 431; exact_pe's last row passed alone).
+- Next: the reference rows of release 11 for our planner when they exist; IPF + RTS gates (own-seed rows, check table);
+  SPEED.md when the machine is quiet.

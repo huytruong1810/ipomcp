@@ -111,3 +111,4 @@ date	commit	gate	rows chosen	equal	in the list	Python CPU-s	port CPU-s
 2026-12-17 08:29	c200464 bin eee8022f83f969ce	ab_wumpus8.tsv	all, new fields searches failed_in	8	8	0	73.1
 2026-12-17 08:29	c200464 bin eee8022f83f969ce	ab_extra.tsv	all, new fields searches failed_in	3	3	0	24.0
 2026-12-17 08:33	fe6e68f bin eee8022f83f969ce	exact_pe_one	all	1	1	10967	174.4
+2026-12-17 09:39	823c337 bin eee8022f83f969ce	exact_uav	above 60 s	431	1604	258347	7789.4

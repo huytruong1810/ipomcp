@@ -495,10 +495,19 @@ pub fn decide(problem: &Problem, args: &Args) -> Result<Map<String, J>, String> 
     if cold {
         row.insert("cold".into(), J::Bool(true));
     }
+    // A lost belief records the phase that was running ("updates", the replay, or "decision") and its CPU seconds.
+    let phase_failure = |row: &mut Map<String, J>, e: Error, phase: &str, started: f64| {
+        let elapsed = cpu_seconds() - started;
+        let mut out = failure(row, e)?;
+        out.insert("failed_in".into(), J::from(phase));
+        out.insert("failed_cpu_seconds".into(), J::from(elapsed));
+        Ok::<_, String>(out)
+    };
+    let started = cpu_seconds();
     for &(action, observation) in &problem.history {
         match rts.update(&model, action, observation, Some(false)) {
             Ok(p) => model = belief::model(&model.frame, Some(p.belief)),
-            Err(e) => return failure(&mut row, e),
+            Err(e) => return phase_failure(&mut row, e, "updates", started),
         }
     }
     if cold {
@@ -507,7 +516,7 @@ pub fn decide(problem: &Problem, args: &Args) -> Result<Map<String, J>, String> 
     let started = cpu_seconds();
     let values = match rts.values(&model) {
         Ok(v) => v,
-        Err(e) => return failure(&mut row, e),
+        Err(e) => return phase_failure(&mut row, e, "decision", started),
     };
     let cpu = cpu_seconds() - started;
     let values: Vec<(usize, f64)> = values.into_iter().enumerate().collect();
