@@ -61,11 +61,12 @@ def plausible_sets(bounds, tie=TIE_TOLERANCE, rounding=0.0):
 
     ``rounding`` (``rounding_allowance``) keeps this true for the computed numbers: every comparison of two
     actions is made against the claim by that much, so an action whose distance to the best one differs from
-    the tolerance by less than rounding can decide is plausible and not certain.
+    the tolerance by less than rounding can decide is plausible and not certain. The two ends of a closed
+    interval may cross by as much; a wider crossing is an error.
     """
     if not bounds:
         raise ValueError("Plausible sets need at least one interval")
-    if not all(lo <= hi for lo, hi in bounds.values()):
+    if not all(lo <= hi + rounding for lo, hi in bounds.values()):
         raise ArithmeticError(f"Some interval's lower end lies above its upper end: {bounds}")
     m_lo = max(lo for lo, _ in bounds.values())
     m_hi = max(hi for _, hi in bounds.values())

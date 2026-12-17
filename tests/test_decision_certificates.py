@@ -91,8 +91,12 @@ def test_the_allowance_leaves_ties_and_a_single_best_action_alone():
     assert plausible_sets(tied, rounding=rounding) == ({"a", "b"}, {"a", "b"})
     # However large the allowance, an action whose rivals are far below it needs no comparison with itself.
     assert plausible_sets({"a": (5.0, 5.0), "b": (-3.0, 1.0)}, rounding=1.0) == ({"a"}, {"a"})
-    with pytest.raises(ArithmeticError, match="above its upper end"):
-        plausible_sets({"a": (1.0, 0.5), "b": (2.0, 2.0)})
+    # The ends of a closed interval may cross by a rounding, and by no more.
+    crossed = {"a": (1.0 + 1e-15, 1.0), "b": (0.0, 0.5)}
+    assert plausible_sets(crossed, rounding=rounding) == ({"a"}, {"a"})
+    for bounds, allowance in ((crossed, 0.0), ({"a": (1.0, 0.5), "b": (2.0, 2.0)}, rounding)):
+        with pytest.raises(ArithmeticError, match="above its upper end"):
+            plausible_sets(bounds, rounding=allowance)
 
 
 class Cancel(Game):

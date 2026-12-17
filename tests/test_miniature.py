@@ -26,11 +26,11 @@ def test_the_checker_reports_intervals_that_miss_and_settled_stages_that_lose(tm
     reference.write_text(json.dumps({"q": {"L": 1.0, "OL": -5.0, "OR": 2.0}}))
     stages = [
         # Settled on OR, the exact maximizer, and contains every value: fine.
-        dict(budget=10, loss=0.0, bounds={"L": [0.5, 1.5], "OL": [-6, -4], "OR": [2.0, 2.0]}),
+        dict(budget=10, loss=0.0, settled=True, bounds={"L": [0.5, 1.5], "OL": [-6, -4], "OR": [2.0, 2.0]}),
         # Misses OL's exact value (-5 is outside [-4, -3]).
-        dict(budget=30, loss=0.0, bounds={"L": [0.5, 1.5], "OL": [-4, -3], "OR": [2.0, 2.0]}),
+        dict(budget=30, loss=0.0, settled=True, bounds={"L": [0.5, 1.5], "OL": [-4, -3], "OR": [2.0, 2.0]}),
         # Settled (OR certain) but the stage's decision lost 1.
-        dict(budget=100, loss=1.0, bounds={"L": [0.5, 1.5], "OL": [-6, -4], "OR": [2.0, 2.0]}),
+        dict(budget=100, loss=1.0, settled=True, bounds={"L": [0.5, 1.5], "OL": [-6, -4], "OR": [2.0, 2.0]}),
     ]
     row = tmp_path / "row.json"
     row.write_text(json.dumps(dict(level=2, horizon=2, problem_seed=0, steps=0, loss=0.0, ladder=stages)))
