@@ -55,18 +55,30 @@ impl Arm {
             return Ok(Arm::Exact { bank: Box::new(bank), model, horizon });
         }
         let args = Args::parse(flags);
+        if ["ladder", "count-work", "intmcp-record", "intmcp-end-diag", "intmcp-refill"].iter().any(|f| args.has(f)) {
+            return Err("ValueError: An episode arm takes no ladder, work count, record or diagnostic".into());
+        }
         let budget = args.int("budget", 0) as usize;
         match args.get("planner") {
             Some("intmcp") => {
                 if args.str_or("intmcp-variant", "published") != "rejection" {
                     return Err("unimplemented: an I-NTMCP variant other than rejection".into());
                 }
+                let mut ignored = serde_json::Map::new();
+                let uct_c = crate::run::uct_c(&args, &mut ignored)?;
                 if args.str_or("intmcp-model", "kernels") == "authors" {
-                    let agent = PursuitAgent::new(physics.clone(), level, budget, horizon, seed, args.str_or("intmcp-rollouts", "random"))?;
+                    let mut agent = PursuitAgent::new(physics.clone(), level, budget, horizon, seed, args.str_or("intmcp-rollouts", "random"))?;
+                    if let Some(c) = uct_c {
+                        agent.agent.set_uct_c(c);
+                    }
                     return Ok(Arm::Pursuit(Box::new(agent)));
                 }
                 let opts = Options { end_token: args.has("intmcp-end-token"), end_diag: false };
-                Ok(Arm::Intmcp(Box::new(Agent::new(physics.clone(), level, budget, horizon, GAMMA, seed, opts))))
+                let mut agent = Agent::new(physics.clone(), level, budget, horizon, GAMMA, seed, opts);
+                if let Some(c) = uct_c {
+                    agent.set_uct_c(c);
+                }
+                Ok(Arm::Intmcp(Box::new(agent)))
             }
             Some("rts") => {
                 if !args.has("rts-published") || args.str_or("particle-filter", "sampled") != "sampled" || args.int("particles", 0) == 0 {
@@ -104,7 +116,7 @@ impl Arm {
                 tolerance = 0.0;
             }
             Arm::Pursuit(agent) => {
-                agent.search();
+                let _ = agent.search();
                 values = agent.agent.values.clone();
                 tolerance = 0.0;
             }

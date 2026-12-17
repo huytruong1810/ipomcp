@@ -109,7 +109,7 @@ impl V {
             V::Float(x) => {
                 out.push_str("[\"float\"");
                 out.push_str(sep);
-                json_str(out, &float_hex(*x));
+                json_str(out, &float_hex(*x + 0.0)); // one zero: -0.0 is written as 0.0
                 out.push(']');
             }
             V::Seq(items) => {

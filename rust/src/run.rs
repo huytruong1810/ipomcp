@@ -148,6 +148,17 @@ pub fn write_row(path: &Path, row: &Map<String, J>) -> std::io::Result<()> {
     std::fs::rename(tmp, path)
 }
 
+/// `--intmcp-uct-c`: the exploration constant, recorded in the row when given.
+pub fn uct_c(args: &Args, row: &mut Map<String, J>) -> Result<Option<f64>, String> {
+    if !args.has("intmcp-uct-c") {
+        return Ok(None);
+    }
+    let text = args.str_or("intmcp-uct-c", "");
+    let c: f64 = text.parse().map_err(|_| format!("bad --intmcp-uct-c {text}"))?;
+    row.insert("intmcp_uct_c".into(), J::from(c));
+    Ok(Some(c))
+}
+
 /// `decide` with `--planner intmcp`.
 pub fn decide_intmcp(problem: &Problem, args: &Args) -> Result<Map<String, J>, String> {
     let budget = args.int("budget", 0);
@@ -173,11 +184,16 @@ pub fn decide_intmcp(problem: &Problem, args: &Args) -> Result<Map<String, J>, S
     let opts = crate::intmcp::Options { end_token, end_diag };
     let physics = problem.physics.clone();
     let mut agent = crate::intmcp::Agent::new(physics.clone(), problem.level, budget as usize, problem.horizon, GAMMA, seed, opts);
+    if let Some(c) = uct_c(args, &mut row)? {
+        agent.set_uct_c(c);
+    }
+    start_refill(&mut row, &mut agent, args, seed)?;
     agent.search();
     for &(a, o) in &problem.history {
         agent.update_root(a, o);
         agent.search();
     }
+    end_refill(&mut row, &agent);
     let total = cpu_seconds() - started;
     let policy = greedy_policy(&agent.values, 0.0);
     if end_diag {
@@ -187,11 +203,51 @@ pub fn decide_intmcp(problem: &Problem, args: &Args) -> Result<Map<String, J>, S
         diag.insert("forced_shares".into(), J::from(agent.forced_shares.clone()));
         row.insert("intmcp_end_diag".into(), J::Object(diag));
     }
-    finish_intmcp(&mut row, problem, &policy, &agent.values, agent.search_cpu_seconds, total, &agent.forced_shares);
+    let returned = agent.returned.map(|a| physics.action_name(0, a).to_string());
+    finish_intmcp(&mut row, problem, &policy, &agent.values, returned, agent.search_cpu_seconds, total, &agent.forced_shares);
     Ok(row)
 }
 
-pub fn finish_intmcp(row: &mut Map<String, J>, problem: &Problem, policy: &[(usize, f64)], values: &[(usize, f64)], search: f64, total: f64, forced: &[f64]) {
+/// `--intmcp-refill MODE`: `control_refill` on the agent's trees, and the row's `intmcp_refill` (filled in by `end_refill`).
+pub fn start_refill(row: &mut Map<String, J>, agent: &mut crate::intmcp::Agent, args: &Args, seed: i64) -> Result<(), String> {
+    let Some(mode) = args.get("intmcp-refill") else { return Ok(()) };
+    agent.control_refill(mode, seed)?;
+    row.insert("intmcp_refill".into(), J::Null);
+    Ok(())
+}
+
+pub fn end_refill(row: &mut Map<String, J>, agent: &crate::intmcp::Agent) {
+    let Some(refill) = &agent.refill else { return };
+    let levels = refill
+        .counts
+        .iter()
+        .map(|c| {
+            let mut m = Map::new();
+            for (k, v) in [
+                ("level", c.level as u64),
+                ("refills", c.refills),
+                ("missing", c.missing),
+                ("disagree", c.disagree),
+                ("ended", c.ended),
+                ("bad_first", c.bad_first),
+                ("proposals", c.proposals),
+                ("kept", c.kept),
+                ("inherited", c.inherited),
+            ] {
+                m.insert(k.into(), J::from(v));
+            }
+            J::Object(m)
+        })
+        .collect();
+    let mut value = Map::new();
+    value.insert("mode".into(), J::from(if refill.matching { "matching" } else { "forced" }));
+    value.insert("levels".into(), J::Array(levels));
+    row.insert("intmcp_refill".into(), J::Object(value));
+}
+
+/// The end of an I-NTMCP row; `returned` is `str()` of what the last search returned ("None" when it searched nothing).
+#[allow(clippy::too_many_arguments)]
+pub fn finish_intmcp(row: &mut Map<String, J>, problem: &Problem, policy: &[(usize, f64)], values: &[(usize, f64)], returned: Option<String>, search: f64, total: f64, forced: &[f64]) {
     let physics = &*problem.physics;
     if problem.json.contains_key("q_shared") {
         unimplemented!("q_shared rows (reachable_decisions.py:500)");
@@ -199,6 +255,7 @@ pub fn finish_intmcp(row: &mut Map<String, J>, problem: &Problem, policy: &[(usi
     row.insert("loss".into(), loss(physics, policy, &problem.q));
     row.insert("policy".into(), action_map(physics, policy));
     row.insert("values".into(), action_map(physics, values));
+    row.insert("returned_action".into(), J::from(returned.unwrap_or_else(|| "None".into())));
     row.insert("cpu_seconds".into(), J::from(search));
     row.insert("history_cpu_seconds".into(), J::from(total - search));
     let max = forced.iter().copied().fold(None, |m: Option<f64>, x| Some(match m { Some(m) => crate::num::max(m, x), None => x }));

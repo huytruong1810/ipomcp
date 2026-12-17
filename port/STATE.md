@@ -86,3 +86,22 @@ Package 3.
 - Memory (commit 75efb93): equal beliefs in the same order share one object; content ids from a 128-bit hash; flat kernels and branch
   bounds. `IPOMCP_MEMSTATS=1` prints table sizes of our planner's decision.
 - port/speed.sh writes SPEED.md (20 rows per list, Python and port on each row in turn); run it when the machine is quiet.
+
+## Dec 17, 07:30 (written while the dear-row rerun holds the lock)
+
+- Owner's order (LOG 05:32): (1) the I-NTMCP part of b523288, then commit and write the hash in LOG; (2) our planner at 0c3c3a9,
+  checked against level0_law_20261217/jobs_ab.tsv rows tagged ":new:" only; (3) batch for rts/mcts; (4) open rows above 60 s.
+  The new reference tables are sealed: print equal or different and field names only.
+- Dec 17, 08:10: the I-NTMCP part is committed on its own (the planner's new code set aside in the session scratchpad,
+  planner_0c3c3a9.rs, and restored after the commit). jobs_intmcp_all.tsv 1,880 of 1,880 equal; episodes 48 of 48.
+- Written:
+  - I-NTMCP: returned_action, --intmcp-refill forced|matching (streams 2^40 + seed and 2^41 + seed, counts per level),
+    --intmcp-uct-c (in the job table, not in any stored list before).
+  - Our planner at 0c3c3a9: ifib-level0 tables, charged levels with repeated decisions and updates, decision_policy, settled and
+    rounding row fields, tighten with its gap, rounding in every set test, closed two-step histories, observation order of
+    continuation laws, --planner-cache (recorded when not 4096). The planner before it is in scratchpad planner_0543d98.rs and in git.
+  - b523288 belief parts: one zero in stable floats; a policy's sum within 2^-52 of one. The kernel check of the finite filter
+    (transitions and observations) is not in the port: the port never checks kernels; it only matters where Python would refuse one.
+- port/verify.py takes a job table (a .tsv path below the stored results): flags from the command, OUT as the stored row; a row without
+  a stored row counts as different; PASSED lines carry the binary's SHA-256 (first 16 hex digits).
+- After the rerun reaches mcts_uav it is stopped (old code of our planner, superseded by 0c3c3a9).

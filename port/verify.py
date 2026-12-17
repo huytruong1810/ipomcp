@@ -11,9 +11,16 @@ when every row is equal; only then the exit status is 0.
 compared with that one instead. Such a row is printed as STALE (the stored row came from older code) and counts as equal when the two
 agree; the PASSED.tsv line then says how many rows were rechecked.
 
+GATE may also be a job table (a .tsv path under the stored results: TAG, OUT, COMMAND[, PEAK MB]), the form in which the owner hands
+over the reference rows of a run. Each row's flags are read from its Python command (what follows reachable_decisions, without --out;
+--problem is resolved from the repository root), and its stored row is OUT. Every row of the table needs a stored row with the same
+set of fields as the port's; a row without one counts as different. Such reference rows may be sealed: this prints only equal or
+different and field names, never a value.
+
 Not compared: CPU seconds, and the diagnostics that only Python writes (IGNORED).
 """
 import argparse
+import hashlib
 import json
 import os
 import resource
@@ -26,6 +33,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 R = Path(os.environ["PORT_RESULTS"])
+ROOT = Path(os.environ["PORT_MAIN"])
 GATES = Path(__file__).parent / "golden" / "data" / "gates"
 IGNORED = {"cpu_seconds", "history_cpu_seconds", "total_cpu_seconds", "reference_cpu_seconds", "source", "peak_mb",
            "intmcp_predictions", "intmcp_record_stride", "history_given"}
@@ -51,9 +59,9 @@ def clean(value):
     return [{k: v for k, v in s.items() if k not in IGNORED} for s in value]
 
 
-def differences(stored, new):
+def differences(stored, new, extra=()):
     fields = []
-    for k in {*stored, *new} - IGNORED:
+    for k in {*stored, *new} - IGNORED - (({*new} - {*stored}) & set(extra)):
         if k in OPTIONAL and (k not in new or k not in stored):
             continue
         if k not in stored or k not in new:
@@ -72,10 +80,12 @@ def main():
     parser.add_argument("--above", type=float, help="only the rows whose Python run took more than this many CPU seconds")
     parser.add_argument("--jobs", type=int, default=1)
     parser.add_argument("--recheck", action="store_true")
+    parser.add_argument("--allow-extra", action="append", default=[],
+                        help="a field that the port writes and rows of older code lack (e.g. returned_action)")
     args = parser.parse_args()
     failed = 0
     for gate in args.gates:
-        rows = [line.split("\t") for line in (GATES / f"{gate}.tsv").read_text().splitlines()]
+        rows = job_table(gate) if gate.endswith(".tsv") else [line.split("\t") for line in (GATES / f"{gate}.tsv").read_text().splitlines()]
         total = len(rows)
         rows = [r for r in rows if args.up_to is None or float(r[0]) <= args.up_to]
         rows = [r for r in rows if args.above is None or float(r[0]) > args.above][: args.first]
@@ -87,11 +97,13 @@ def main():
                 command = [*args.binary.split(), *flags.split(), "--out", str(out)]
                 if problem != "-":
                     command += ["--problem", str(R / problem)]
+                if not (R / path).exists():
+                    return "no stored row"
                 run = subprocess.run(command, capture_output=True, text=True)
                 if not out.exists():
                     return f"no row (exit {run.returncode}) {run.stderr.strip()[-200:]}"
                 new = json.loads(out.read_text())
-                stored = differences(json.loads((R / path).read_text()), new)
+                stored = differences(json.loads((R / path).read_text()), new, args.allow_extra)
                 if not stored or not args.recheck:
                     return ", ".join(stored)
                 today = Path(folder) / "python.json"
@@ -130,6 +142,32 @@ def main():
     sys.exit(1 if failed else 0)
 
 
+def job_table(path):
+    """Rows (0, OUT, problem, flags) of a job table, with OUT and the problem relative to the stored results."""
+    table = Path(path) if Path(path).is_absolute() else R / path
+    rows = []
+    for line in table.read_text().splitlines():
+        if not line.strip():
+            continue
+        tag, out, command = line.split("\t")[:3]
+        words = command.split("reachable_decisions ", 1)[1].split()
+        flags, problem, k = [], "-", 0
+        while k < len(words):
+            if words[k] == "--out":
+                k += 2
+                continue
+            if words[k] == "--problem":
+                problem = str((ROOT / words[k + 1]).relative_to(R))
+                k += 2
+                continue
+            if words[k] in ("&&", ";", ">", "|"):
+                raise ValueError(f"{tag}: a command that goes on after the decision")
+            flags.append(words[k])
+            k += 1
+        rows.append(["0", str((ROOT / out).relative_to(R)), problem, " ".join(flags)])
+    return rows
+
+
 def children_seconds():
     usage = resource.getrusage(resource.RUSAGE_CHILDREN)
     return usage.ru_utime + usage.ru_stime
@@ -141,11 +179,18 @@ def record(gate, args, compared, total, python, port, stale=0):
         return subprocess.run(["git", *words], capture_output=True, text=True).stdout.strip()
 
     commit = git("rev-parse", "--short", "HEAD") + ("+changes" if git("status", "--porcelain", "--", "rust") else "")
+    binary = Path(args.binary.split()[0])
+    if binary.exists():
+        commit += " bin " + hashlib.sha256(binary.read_bytes()).hexdigest()[:16]
+    if gate.endswith(".tsv") and Path(gate).is_absolute():
+        gate = str(Path(gate).relative_to(R))
     chosen = f"first {args.first}" if args.first else f"up to {args.up_to:g} s" if args.up_to else "all"
     if args.above is not None:
         chosen = f"above {args.above:g} s" + ("" if chosen == "all" else ", " + chosen)
     if stale:
         chosen += f", {stale} rechecked with today's Python"
+    if args.allow_extra:
+        chosen += ", new fields " + " ".join(args.allow_extra)
     path = Path(__file__).parent / "PASSED.tsv"
     if not path.exists():
         path.write_text("date\tcommit\tgate\trows chosen\tequal\tin the list\tPython CPU-s\tport CPU-s\n")

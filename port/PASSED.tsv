@@ -87,3 +87,14 @@ date	commit	gate	rows chosen	equal	in the list	Python CPU-s	port CPU-s
 2026-12-17 05:16	8042e63+changes	exact_wide	first 60	60	1715	38	3.5
 2026-12-17 05:16	8042e63+changes	intmcp_uav	first 60	60	2224	131	2.6
 2026-12-17 05:16	8042e63+changes	intmcp_wumpus	first 60	60	757	339	7.7
+2026-12-17 06:22	5325182	ipf_pe	above 60 s	261	300	216823	11807.0
+2026-12-17 06:55	5325182	mcts_pe	above 60 s	128	200	30904	2478.5
+2026-12-17 06:57	5325182	mcts_wide	above 60 s	60	6254	10414	442.5
+2026-12-17 07:05	5325182+changes	exact_tiger	above 60 s	27	28	52202	1338.9
+2026-12-17 07:49	5325182+changes bin 0ca9415adea69ecb	intmcp_uav	first 30, new fields returned_action	30	2224	57	0.6
+2026-12-17 07:49	5325182+changes bin 0ca9415adea69ecb	intmcp_pe	first 30, new fields returned_action	30	400	56	0.5
+2026-12-17 07:49	5325182+changes bin 0ca9415adea69ecb	intmcp_rc	first 30, new fields returned_action	30	244	149	1.1
+2026-12-17 07:49	5325182+changes bin 0ca9415adea69ecb	intmcp_tiger	first 30, new fields returned_action	30	112	89	1.0
+2026-12-17 07:49	5325182+changes bin 0ca9415adea69ecb	intmcp_wumpus	first 30, new fields returned_action	30	757	124	1.4
+2026-12-17 07:50	5325182+changes bin 0ca9415adea69ecb	curves_20261216/checks/jobs_intmcp_all.tsv	all	1880	1880	0	288.4
+2026-12-17 07:51	5325182+changes bin 40710c6e45ea1d37	curves_20261216/checks/jobs_intmcp_all.tsv	all	1880	1880	0	294.3

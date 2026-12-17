@@ -215,10 +215,11 @@ impl PursuitAgent {
         Ok(PursuitAgent { agent, physics, initial: None })
     }
 
-    pub fn search(&mut self) {
-        if let Some(initial) = self.initial {
-            self.agent.search_from(initial);
-        }
+    /// `search()`: the action it returns, None before the briefing.
+    pub fn search(&mut self) -> Option<usize> {
+        let initial = self.initial?;
+        self.agent.search_from(initial);
+        self.agent.returned
     }
 
     pub fn update_root(&mut self, action: usize, observation: u32) {
@@ -244,11 +245,16 @@ pub fn decide(problem: &Problem, args: &Args) -> Result<Map<String, J>, String> 
     }
     let started = cpu_seconds();
     let mut agent = PursuitAgent::new(problem.physics.clone(), problem.level, budget as usize, problem.horizon, seed, rollouts)?;
-    agent.search();
+    if let Some(c) = crate::run::uct_c(args, &mut row)? {
+        agent.agent.set_uct_c(c);
+    }
+    crate::run::start_refill(&mut row, &mut agent.agent, args, seed)?;
+    let mut returned = agent.search();
     for &(a, o) in &problem.history {
         agent.update_root(a, o);
-        agent.search();
+        returned = agent.search();
     }
+    crate::run::end_refill(&mut row, &agent.agent);
     let total = cpu_seconds() - started;
     if agent.initial.is_none() {
         return Err("ValueError: A policy requires finite action values (no step after the briefing)".into());
@@ -256,6 +262,7 @@ pub fn decide(problem: &Problem, args: &Args) -> Result<Map<String, J>, String> 
     let values = agent.agent.values.clone();
     let policy = greedy_policy(&values, 0.0);
     let _ = action_map;
-    finish_intmcp(&mut row, problem, &policy, &values, agent.agent.search_cpu_seconds, total, &agent.agent.forced_shares);
+    let returned = returned.map(|a| problem.physics.action_name(0, a).to_string());
+    finish_intmcp(&mut row, problem, &policy, &values, returned, agent.agent.search_cpu_seconds, total, &agent.agent.forced_shares);
     Ok(row)
 }

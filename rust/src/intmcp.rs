@@ -112,8 +112,37 @@ pub struct Options {
     pub end_diag: bool,
 }
 
+/// The refill counts of one level (`control_refill`), in the row's order of keys.
+#[derive(Clone, Default)]
+pub struct RefillCounts {
+    pub level: usize,
+    pub refills: u64,
+    pub missing: u64,
+    pub disagree: u64,
+    pub ended: u64,
+    pub bad_first: u64,
+    pub proposals: u64,
+    pub kept: u64,
+    pub inherited: u64,
+}
+
+/// `control_refill(tree, mode, seed)`: the mode, the streams of the repeated proposals (`_RefillStreams`) and the counts per tree.
+pub struct Refill {
+    pub matching: bool,
+    global: PyRandom,
+    model: PyRandom,
+    pub counts: Vec<RefillCounts>,
+}
+
+/// Repeated proposals of the matching refill per missing particle, pooled over one refill.
+const REFILL_PROPOSALS: i64 = 1000;
+
 pub struct Agent {
     model: Model,
+    /// `--intmcp-refill`: None leaves the program alone.
+    pub refill: Option<Refill>,
+    /// What the last `search()` returned.
+    pub returned: Option<usize>,
     trees: Vec<Tree>,
     pub trie: Trie,
     /// `random` at module level: the tree's draws (and every draw of the authors' model).
@@ -189,6 +218,8 @@ impl Agent {
         }
         Agent {
             model,
+            refill: None,
+            returned: None,
             trees,
             trie: Trie::new(),
             module,
@@ -585,6 +616,9 @@ impl Agent {
 
     #[allow(clippy::too_many_arguments)]
     fn rejection_sample(&mut self, t: usize, parent: u32, child: u32, history: u32, num_samples: i64, fail_limit: usize, force: bool) {
+        if force && self.refill.is_some() {
+            return self.controlled_refill(t, parent, child, history, num_samples);
+        }
         let (action, obs) = self.trie.last(history);
         let ego = self.trees[t].ego;
         let (mut count, mut retry) = (0i64, 0usize);
@@ -704,7 +738,91 @@ impl Agent {
         }
     }
 
-    fn get_action(&mut self) {
+    /// `uct_c`: the exploration constant of every tree, in place of the authors' default |r_max - r_min|.
+    pub fn set_uct_c(&mut self, c: f64) {
+        for tree in self.trees.iter_mut() {
+            tree.uct_c = c;
+        }
+    }
+
+    /// `control_refill(self.tree, mode, seed)`: "forced" counts the refill's unchecked draws, "matching" repeats them.
+    pub fn control_refill(&mut self, mode: &str, seed: i64) -> Result<(), String> {
+        let matching = match mode {
+            "forced" => false,
+            "matching" => true,
+            _ => return Err(format!("ValueError: refill must be one of ('forced', 'matching'), not {mode:?}")),
+        };
+        let counts = self.trees.iter().map(|t| RefillCounts { level: t.level + 1, ..Default::default() }).collect();
+        self.refill = Some(Refill {
+            matching,
+            global: PyRandom::from_int((1i64 << 40) + seed),
+            model: PyRandom::from_int((1i64 << 41) + seed),
+            counts,
+        });
+        Ok(())
+    }
+
+    /// The streams of `_RefillStreams` in place of the module's stream and, on our adapter, of the model's own.
+    fn swap_streams(&mut self) {
+        let refill = self.refill.as_mut().unwrap();
+        std::mem::swap(&mut self.module, &mut refill.global);
+        if let Model::Kernels { adapter, .. } = &mut self.model {
+            std::mem::swap(adapter, &mut refill.model);
+        }
+    }
+
+    /// One draw of the authors' sampler: (particle, whether its own observation disagrees, whether it ended the episode).
+    fn refill_draw(&mut self, t: usize, parent: u32, action: u8, obs: u32) -> (Particle, bool, bool) {
+        let ego = self.trees[t].ego;
+        let source = self.sample_particle(t, parent);
+        let joint = self.joint_action(t, &source, action as usize, 0.5);
+        let (next, flag, obs_drawn, _, done) = self.step(source.state, source.ended, joint);
+        let hist = self.extend_joint(source.hist, joint, obs_drawn);
+        (Particle { state: next, hist, ended: flag }, obs_drawn[ego] != obs, done)
+    }
+
+    /// `_controlled(tree, ...)`'s `sample` with `force_sample=True`.
+    fn controlled_refill(&mut self, t: usize, parent: u32, child: u32, history: u32, num_samples: i64) {
+        let (action, obs) = self.trie.last(history);
+        let earlier = self.trie.parent(history);
+        let ego = self.trees[t].ego;
+        let matching = self.refill.as_ref().unwrap().matching;
+        {
+            let c = &mut self.refill.as_mut().unwrap().counts[t];
+            c.refills += 1;
+            c.missing += num_samples as u64;
+        }
+        let mut left = REFILL_PROPOSALS * num_samples;
+        for _ in 0..num_samples.max(0) {
+            let (mut particle, mut disagrees, mut ended) = self.refill_draw(t, parent, action, obs);
+            {
+                let c = &mut self.refill.as_mut().unwrap().counts[t];
+                c.disagree += disagrees as u64;
+                c.ended += ended as u64;
+                c.bad_first += (disagrees || ended) as u64;
+            }
+            if matching && left > 0 && (disagrees || ended) {
+                let authors = particle;
+                self.swap_streams();
+                while left > 0 && (disagrees || ended) {
+                    left -= 1;
+                    self.refill.as_mut().unwrap().counts[t].proposals += 1;
+                    (particle, disagrees, ended) = self.refill_draw(t, parent, action, obs);
+                }
+                self.swap_streams();
+                if disagrees || ended {
+                    particle = authors;
+                }
+            }
+            let inherited = self.trie.parent(particle.hist[ego]) != earlier;
+            let c = &mut self.refill.as_mut().unwrap().counts[t];
+            c.kept += (disagrees || ended) as u64;
+            c.inherited += inherited as u64;
+            self.add_particle(t, child, particle);
+        }
+    }
+
+    fn get_action(&mut self) -> usize {
         let top_level = self.trees[0].level;
         for level in 0..=top_level {
             for _ in 0..self.trees[0].num_sims {
@@ -712,7 +830,7 @@ impl Agent {
             }
         }
         let node = self.traverse(0, self.history);
-        self.action_from_node(0, node, self.history, true);
+        self.action_from_node(0, node, self.history, true)
     }
 
     // ------------------------------------------------------------ INTMCPAgent
@@ -729,7 +847,7 @@ impl Agent {
             self.initial_nested_update(0, &[(self.history, 1.0)]);
             self.started = true;
         }
-        self.get_action();
+        self.returned = Some(self.get_action());
         self.search_cpu_seconds = crate::run::cpu_seconds() - started;
         let root = self.traverse(0, self.history);
         let tree = &self.trees[0];
