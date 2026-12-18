@@ -113,3 +113,11 @@ date	commit	gate	rows chosen	equal	in the list	Python CPU-s	port CPU-s
 2026-12-17 08:33	fe6e68f bin eee8022f83f969ce	exact_pe_one	all	1	1	10967	174.4
 2026-12-17 09:39	823c337 bin eee8022f83f969ce	exact_uav	above 60 s	431	1604	258347	7789.4
 2026-12-17 09:52	7dd4895 bin 3a30180cf970ba06	seeds_ipf.tsv	all, new fields failed_in	1659	1659	0	1611.6
+2026-12-17 17:59	4509691+changes bin 23d8f98dc2a498b4	exact_uav	up to 5 s	268	1604	757	26.5
+2026-12-17 17:59	4509691+changes bin 23d8f98dc2a498b4	exact_rc	up to 5 s	10	61	5	0.4
+2026-12-17 17:59	4509691+changes bin 23d8f98dc2a498b4	exact_wumpus	up to 5 s	12	335	34	12.3
+2026-12-17 18:00	4509691+changes bin 23d8f98dc2a498b4	exact_wide	up to 5 s	594	1715	1465	51.5
+2026-12-17 18:00	4509691+changes bin 23d8f98dc2a498b4	ipf_uav	up to 5 s	62	1100	207	8.9
+2026-12-17 18:00	4509691+changes bin 23d8f98dc2a498b4	ipf_rc	up to 5 s	27	183	3	0.2
+2026-12-17 18:01	4509691+changes bin 23d8f98dc2a498b4	ipf_wide	up to 5 s	1122	1122	1320	79.4
+2026-12-17 18:24	4509691+changes bin 23d8f98dc2a498b4	ipf_wumpus	up to 5 s, new fields failed_in	8	538	31	1.9

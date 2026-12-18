@@ -63,7 +63,7 @@ impl Ctx for Exact {
     }
 }
 
-fn max_first(values: &[f64]) -> f64 {
+pub fn max_first(values: &[f64]) -> f64 {
     let mut best = values[0];
     for &v in &values[1..] {
         if v > best {
@@ -119,25 +119,7 @@ impl Exact {
     /// `_immediate(model)`: E[R | b, a] for every action.
     fn immediate(&mut self, model: &Rc<Model>) -> Result<Vec<f64>, Error> {
         let physics = self.physics.clone();
-        let me = model.frame.agent;
-        let belief = model.belief.clone().unwrap();
-        let mut values = Vec::new();
-        for action in 0..physics.n_actions(me) {
-            let mut terms = Vec::new();
-            for (state, opponent, prior) in belief.mass.iter() {
-                let law = belief::action_distribution(self, opponent)?;
-                for &(other_action, mass) in law.iter() {
-                    let mut joint = [0; 2];
-                    joint[me] = action;
-                    joint[opponent.frame.agent] = other_action;
-                    for t in physics.transition(*state, joint).iter() {
-                        terms.push(prior * mass * t.p * t.r[me]);
-                    }
-                }
-            }
-            values.push(fsum(terms));
-        }
-        Ok(values)
+        immediate(self, &*physics, model)
     }
 
     /// `branches(model, action)` (`_enumerate` with the bank's action law, expanded).
@@ -146,65 +128,93 @@ impl Exact {
             return Ok(b.clone());
         }
         let physics = self.physics.clone();
-        let me = model.frame.agent;
-        let belief = model.belief.clone().unwrap();
-        let mut rewards = Vec::new();
-        let mut terminal_mass = Vec::new();
-        let mut rows: IndexMap<u32, Vec<(u32, Rc<Model>, f64)>> = IndexMap::new();
-        let mut count = 0usize;
-        for (state, opponent, prior) in belief.mass.iter() {
-            let other = opponent.frame.agent;
-            let law = belief::action_distribution(self, opponent)?;
-            for &(other_action, policy_mass) in law.iter() {
-                let mut joint = [0; 2];
-                joint[me] = action;
-                joint[other] = other_action;
-                for t in physics.transition(*state, joint).iter() {
-                    let event = prior * policy_mass * t.p;
-                    rewards.push(event * t.r[me]);
-                    if physics.terminal(t.to) {
-                        terminal_mass.push(event);
-                        continue;
-                    }
-                    let advanced: Vec<(Rc<Model>, f64)> = if opponent.frame.level == 0 {
-                        vec![(opponent.clone(), 1.0)]
-                    } else {
-                        let private = physics.observe(t.to, joint, other);
-                        let mut out = Vec::with_capacity(private.len());
-                        for &(o, p) in private.iter() {
-                            out.push((belief::advance(self, opponent, other_action, o, Some(false))?, p));
-                        }
-                        out
-                    };
-                    let own = physics.observe(t.to, joint, me);
-                    for (next, private_mass) in &advanced {
-                        for &(observation, likelihood) in own.iter() {
-                            count += 1;
-                            if count > ENUMERATION_BRANCHES {
-                                return Err(Error::Budget("Reference branch budget exceeded".into()));
-                            }
-                            rows.entry(observation).or_default().push((t.to, next.clone(), event * private_mass * likelihood));
-                        }
-                    }
-                }
-            }
-        }
-        let mut successors = Vec::with_capacity(rows.len());
-        for (observation, entries) in rows {
-            let p = fsum(entries.iter().map(|e| e.2));
-            successors.push((observation, p, belief::model(&model.frame, Some(belief::from_rows(entries)?))));
-        }
-        let total = fsum(successors.iter().map(|s| s.1).chain(terminal_mass.iter().copied()));
-        if (total - 1.0).abs() > f64::max(1e-12 * f64::max(total.abs(), 1.0), 1e-12) {
-            return Err(Error::Other("ValueError: Reference branches do not conserve probability".into()));
-        }
-        let b = Rc::new(Branches { reward: fsum(rewards), successors });
+        let b = Rc::new(branches(self, &*physics, model, action, ENUMERATION_BRANCHES)?);
         if self.branches.len() >= self.cache_size {
             self.branches.clear();
         }
         self.branches.insert((model.cid, action), b.clone());
         Ok(b)
     }
+}
+
+/// `BestResponseReference._immediate(model)` with `c` the bank (its filter's action laws).
+pub fn immediate<C: Ctx + ?Sized>(c: &mut C, physics: &dyn Physics, model: &Rc<Model>) -> Result<Vec<f64>, Error> {
+    let me = model.frame.agent;
+    let belief = model.belief.clone().unwrap();
+    let mut values = Vec::new();
+    for action in 0..physics.n_actions(me) {
+        let mut terms = Vec::new();
+        for (state, opponent, prior) in belief.mass.iter() {
+            let law = belief::action_distribution(c, opponent)?;
+            for &(other_action, mass) in law.iter() {
+                let mut joint = [0; 2];
+                joint[me] = action;
+                joint[opponent.frame.agent] = other_action;
+                for t in physics.transition(*state, joint).iter() {
+                    terms.push(prior * mass * t.p * t.r[me]);
+                }
+            }
+        }
+        values.push(fsum(terms));
+    }
+    Ok(values)
+}
+
+/// `BestResponseReference.branches(model, action)` with `c` the bank, under its branch budget `max_branches`.
+pub fn branches<C: Ctx + ?Sized>(c: &mut C, physics: &dyn Physics, model: &Rc<Model>, action: usize, max_branches: usize) -> Result<Branches, Error> {
+    let me = model.frame.agent;
+    let belief = model.belief.clone().unwrap();
+    let mut rewards = Vec::new();
+    let mut terminal_mass = Vec::new();
+    let mut rows: IndexMap<u32, Vec<(u32, Rc<Model>, f64)>> = IndexMap::new();
+    let mut count = 0usize;
+    for (state, opponent, prior) in belief.mass.iter() {
+        let other = opponent.frame.agent;
+        let law = belief::action_distribution(c, opponent)?;
+        for &(other_action, policy_mass) in law.iter() {
+            let mut joint = [0; 2];
+            joint[me] = action;
+            joint[other] = other_action;
+            for t in physics.transition(*state, joint).iter() {
+                let event = prior * policy_mass * t.p;
+                rewards.push(event * t.r[me]);
+                if physics.terminal(t.to) {
+                    terminal_mass.push(event);
+                    continue;
+                }
+                let advanced: Vec<(Rc<Model>, f64)> = if opponent.frame.level == 0 {
+                    vec![(opponent.clone(), 1.0)]
+                } else {
+                    let private = physics.observe(t.to, joint, other);
+                    let mut out = Vec::with_capacity(private.len());
+                    for &(o, p) in private.iter() {
+                        out.push((belief::advance(c, opponent, other_action, o, Some(false))?, p));
+                    }
+                    out
+                };
+                let own = physics.observe(t.to, joint, me);
+                for (next, private_mass) in &advanced {
+                    for &(observation, likelihood) in own.iter() {
+                        count += 1;
+                        if count > max_branches {
+                            return Err(Error::Budget("Reference branch budget exceeded".into()));
+                        }
+                        rows.entry(observation).or_default().push((t.to, next.clone(), event * private_mass * likelihood));
+                    }
+                }
+            }
+        }
+    }
+    let mut successors = Vec::with_capacity(rows.len());
+    for (observation, entries) in rows {
+        let p = fsum(entries.iter().map(|e| e.2));
+        successors.push((observation, p, belief::model(&model.frame, Some(belief::from_rows(entries)?))));
+    }
+    let total = fsum(successors.iter().map(|s| s.1).chain(terminal_mass.iter().copied()));
+    if (total - 1.0).abs() > f64::max(1e-12 * f64::max(total.abs(), 1.0), 1e-12) {
+        return Err(Error::Other("ValueError: Reference branches do not conserve probability".into()));
+    }
+    Ok(Branches { reward: fsum(rewards), successors })
 }
 
 /// `nested_levels(level)`: each level k >= 1 models the other agent at level k - 1.

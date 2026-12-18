@@ -1271,6 +1271,97 @@ impl Bank {
         }
         Ok(min(width[r], base + self.gamma * pmax(sums)))
     }
+
+    // ------------------------------------------------------------ compression slack
+
+    /// `compression_bound(root, model, depth, bank, successor, gamma)`: {a: c_H(a)}, the deterministic compression slack.
+    ///
+    /// c_1 = 0, c_r(h, a) = gamma * sum_o P(o, alive | b_h, a) [W_{r-1} eps_{hao} + max_a' c_{r-1}(hao, a')] over the children
+    /// the tree expanded, and over every branch with two steps to go; eps is the mass a head-tail compression replaced.
+    fn compression_bound(&mut self, plan: &Plan, tree: &Tree, root: usize, model: &Rc<Model>) -> Result<Vec<f64>, Error> {
+        let n = self.expected_rewards(model)?.len();
+        if self.filter.compress.is_none() || self.depth < 2 {
+            return Ok(vec![0.0; n]);
+        }
+        if self.filter.head_tail.is_none() {
+            return Err(Error::Other("ValueError: A compression bound needs exact beliefs or head-tail compression (it records its loss)".into()));
+        }
+        let (lo, hi) = self.span(plan.agent);
+        let width: Vec<f64> = (0..=self.depth).map(|r| hi[r] - lo[r]).collect();
+        let depth = self.depth;
+        let mut out = Vec::with_capacity(n);
+        for a in 0..n {
+            out.push(self.slack(tree, Some(root), model, a, depth, &width, n)?);
+        }
+        Ok(out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn slack(&mut self, tree: &Tree, node: Option<usize>, model: &Rc<Model>, action: usize, r: usize, width: &[f64], n: usize) -> Result<f64, Error> {
+        let Some(node) = node else { return Ok(0.0) };
+        if r <= 1 {
+            return Ok(0.0);
+        }
+        let law = self.continuation_law(model, action)?;
+        let mut terms = Vec::new();
+        for &(o, p) in law.iter() {
+            let child = tree.child(node, action, o);
+            if r == 2 {
+                // With two steps to go every branch is valued from its own (compressed) belief, node of the tree or not.
+                let following = self.successor(model, action, o)?;
+                terms.push(p * width[1] * self.filter.loss(following.belief.as_ref().unwrap()));
+                continue;
+            }
+            if !Self::expanded(tree, child) {
+                continue;
+            }
+            let following = self.successor(model, action, o)?;
+            let mut deeper: Option<f64> = None;
+            for a in 0..n {
+                let v = self.slack(tree, child, &following, a, r - 1, width, n)?;
+                if deeper.is_none_or(|d| v > d) {
+                    deeper = Some(v);
+                }
+            }
+            let eps = self.filter.loss(following.belief.as_ref().unwrap());
+            terms.push(p * (width[r - 1] * eps + deeper.unwrap_or(0.0)));
+        }
+        Ok(self.gamma * fsum(terms))
+    }
+
+    /// `BestResponseReference(physics, bank, GAMMA).q_values(model, horizon)`: i's own beliefs enumerated exactly, the
+    /// opponents' laws and nested updates this bank's (branch budget 200,000).
+    fn reference_q(&mut self, model: &Rc<Model>, horizon: usize) -> Result<Vec<f64>, Error> {
+        let mut cache: FxHashMap<(u32, usize), Rc<[f64]>> = FxHashMap::default();
+        self.reference_values(model, horizon, &mut cache).map(|q| q.to_vec())
+    }
+
+    fn reference_values(&mut self, model: &Rc<Model>, horizon: usize, cache: &mut FxHashMap<(u32, usize), Rc<[f64]>>) -> Result<Rc<[f64]>, Error> {
+        if let Some(q) = cache.get(&(model.cid, horizon)) {
+            return Ok(q.clone());
+        }
+        let physics = self.physics.clone();
+        let n = physics.n_actions(model.frame.agent);
+        let q: Rc<[f64]> = match horizon {
+            0 => vec![0.0; n].into(),
+            1 => crate::exact::immediate(self, &*physics, model)?.into(),
+            _ => {
+                let mut values = Vec::with_capacity(n);
+                for action in 0..n {
+                    let branches = crate::exact::branches(self, &*physics, model, action, 200_000)?;
+                    let mut terms = Vec::with_capacity(branches.successors.len());
+                    for (_, p, successor) in branches.successors.iter() {
+                        let q = self.reference_values(successor, horizon - 1, cache)?;
+                        terms.push(p * crate::exact::max_first(&q));
+                    }
+                    values.push(branches.reward + self.gamma * fsum(terms));
+                }
+                values.into()
+            }
+        };
+        cache.insert((model.cid, horizon), q.clone());
+        Ok(q)
+    }
 }
 
 /// `HierarchyBuilder.build` with the bank's filter: i's model at its level.
@@ -1336,9 +1427,12 @@ pub struct Planner {
 }
 
 impl Planner {
-    pub fn new(physics: Rc<dyn Physics>, level: usize, horizon: usize, budget: usize, modeled: usize, particles: usize, seed: i64) -> Result<Planner, String> {
+    pub fn new(physics: Rc<dyn Physics>, level: usize, horizon: usize, budget: usize, modeled: usize, particles: usize, seed: i64, head_tail: bool) -> Result<Planner, String> {
         let cap = if modeled > 0 { modeled } else { budget };
-        let filter = if particles > 0 { FilterState::compressed(particles, seed, None) } else { FilterState::exact(crate::exact::REFERENCE_BRANCHES) };
+        let mut filter = if particles > 0 { FilterState::compressed(particles, seed, None) } else { FilterState::exact(crate::exact::REFERENCE_BRANCHES) };
+        if head_tail {
+            filter = filter.with_head_tail();
+        }
         let own = Config { simulations: budget, modeled_simulations: cap, pilot: None };
         let lower = Config { simulations: cap, modeled_simulations: cap, pilot: Some(50.min(cap)) };
         let bank = Bank::new(physics.clone(), horizon, filter, own, lower, (0, level));
@@ -1394,7 +1488,7 @@ pub fn check_flags(args: &Args) -> Result<(), String> {
     let changed = ["profile-off", "ladder", "count-work", "modeled-exact", "selection", "outcome", "root-rule", "modeled-resolve", "search-particles"];
     if args.str_or("profile", "") != "certified"
         || changed.iter().any(|f| args.has(f))
-        || args.str_or("compression", "stratified") != "stratified"
+        || !matches!(args.str_or("compression", "stratified").as_ref(), "stratified" | "head-tail")
         || args.int("modeled-pilot", 50) != 50
     {
         return Err("unimplemented: our planner other than --profile certified".into());
@@ -1433,6 +1527,13 @@ pub fn decide(problem: &Problem, args: &Args) -> Result<Map<String, J>, String> 
         row.insert("prior".into(), p.clone());
     }
     row.insert("certified".into(), J::Object(certified_json()));
+    let head_tail = args.str_or("compression", "stratified") == "head-tail";
+    if head_tail {
+        if particles == 0 {
+            return Err("ValueError: Head-tail compression is an I-POMCP arm with particles".into());
+        }
+        row.insert("compression".into(), J::from("head-tail"));
+    }
     let mut modeled_options = Map::new();
     let cap = if modeled > 0 { modeled } else { budget };
     modeled_options.insert("modeled_resolution".into(), J::from(format!("ModeledResolution(pilot={}, rel_width=0.0, tie=1e-09)", 50.min(cap))));
@@ -1444,7 +1545,7 @@ pub fn decide(problem: &Problem, args: &Args) -> Result<Map<String, J>, String> 
     if planner_cache != 4096 {
         row.insert("planner_cache".into(), J::from(planner_cache));
     }
-    let mut planner = Planner::new(physics.clone(), problem.level, problem.horizon, budget as usize, modeled as usize, particles as usize, seed)?;
+    let mut planner = Planner::new(physics.clone(), problem.level, problem.horizon, budget as usize, modeled as usize, particles as usize, seed, head_tail)?;
     if let Some((m_count, w0)) = wide {
         let rows = crate::exact::prior_rows(&physics, m_count, w0);
         let b = planner.bank.filter.initial_belief(rows).map_err(|e| e.to_string())?;
@@ -1524,18 +1625,36 @@ pub fn decide(problem: &Problem, args: &Args) -> Result<Map<String, J>, String> 
     row.insert("searches".into(), J::Object(searches));
     let plan = planner.bank.plan(0);
     let model = planner.model.clone();
+    if head_tail {
+        // Outside the decision's try in Python as well: an error here ends the program.
+        let slack = planner.bank.compression_bound(&plan, &tree, 0, &model).map_err(|e| e.to_string())?;
+        row.insert("compression_slack".into(), J::Object(slack.iter().enumerate().map(|(a, &v)| (names(a), J::from(v))).collect()));
+        row.insert("max_loss".into(), J::from(planner.bank.filter.max_loss()));
+        let widened: Vec<(usize, (f64, f64))> = scores.bounds.iter().map(|(&a, &(lo, hi))| (a, (lo - slack[a], hi + slack[a]))).collect();
+        row.insert("bounds_compression_widened".into(), J::Object(widened.iter().map(|&(a, b)| (names(a), pair(b))).collect()));
+        // The searched model (this bank's opponent laws and nested filter) without compressing i's own belief below the root.
+        let searched = planner.bank.reference_q(&model, problem.horizon).map_err(|e| e.to_string())?;
+        row.insert("q_searched_uncompressed".into(), J::Object(searched.iter().enumerate().map(|(a, &v)| (names(a), J::from(v))).collect()));
+        let within = |value: &dyn Fn(usize) -> f64| scores.bounds.iter().all(|(&a, &(lo, hi))| lo - slack[a] - 1e-9 <= value(a) && value(a) <= hi + slack[a] + 1e-9);
+        row.insert("bounds_compression_widened_contain_searched".into(), J::Bool(within(&|a| searched[a])));
+        if let Some(q) = &problem.q {
+            let value = |a: usize| q.iter().find(|(k, _)| k == p.action_name(0, a)).unwrap().1;
+            row.insert("bounds_compression_widened_contain_reference".into(), J::Bool(within(&value)));
+        }
+    }
     // Outside the decision's try in Python: an error here ends the program.
     let deviation = planner.bank.deviation_bound(&plan, &tree, 0, &model).map_err(|e| e.to_string())?;
-    let widened: Vec<(f64, f64)> = (0..plan.n).map(|a| (scores.bounds[&a].0 - deviation[a], scores.bounds[&a].1 + deviation[a])).collect();
+    // In the order of `bounds` (evaluated actions, then untried), as Python builds the dict from bounds.items().
+    let widened: Vec<(usize, (f64, f64))> = scores.bounds.iter().map(|(&a, &(lo, hi))| (a, (lo - deviation[a], hi + deviation[a]))).collect();
     row.insert("deviation".into(), J::Object(deviation.iter().enumerate().map(|(a, &d)| (names(a), J::from(d))).collect()));
-    row.insert("bounds_widened".into(), J::Object(widened.iter().enumerate().map(|(a, &b)| (names(a), pair(b))).collect()));
+    row.insert("bounds_widened".into(), J::Object(widened.iter().map(|&(a, b)| (names(a), pair(b))).collect()));
     row.insert("model_certified".into(), J::Bool(planner.bank.unresolved.is_empty()));
     row.insert("unresolved_levels".into(), J::Array(planner.bank.unresolved.iter().map(|&l| J::from(l)).collect()));
     if let Some(q) = &problem.q {
         let value = |a: usize| q.iter().find(|(k, _)| k == p.action_name(0, a)).unwrap().1;
-        let contains = |bounds: &[(f64, f64)]| bounds.iter().enumerate().all(|(a, b)| b.0 - 1e-9 <= value(a) && value(a) <= b.1 + 1e-9);
+        let contains = |bounds: &[(usize, (f64, f64))]| bounds.iter().all(|&(a, b)| b.0 - 1e-9 <= value(a) && value(a) <= b.1 + 1e-9);
         row.insert("bounds_widened_contain_reference".into(), J::Bool(contains(&widened)));
-        let bounds: Vec<(f64, f64)> = (0..plan.n).map(|a| scores.bounds[&a]).collect();
+        let bounds: Vec<(usize, (f64, f64))> = scores.bounds.iter().map(|(&a, &b)| (a, b)).collect();
         row.insert("bounds_contain_reference".into(), J::Bool(contains(&bounds)));
     }
     Ok(row)

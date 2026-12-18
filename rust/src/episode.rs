@@ -100,7 +100,10 @@ impl Arm {
             }
             Some("mcts") => {
                 crate::planner::check_flags(&args)?;
-                let planner = Planner::new(physics.clone(), level, horizon, budget, args.int("modeled", 0) as usize, args.int("particles", 0) as usize, seed)?;
+                if args.str_or("compression", "stratified") != "stratified" {
+                    return Err("unimplemented: head-tail compression in episodes".into());
+                }
+                let planner = Planner::new(physics.clone(), level, horizon, budget, args.int("modeled", 0) as usize, args.int("particles", 0) as usize, seed, false)?;
                 Ok(Arm::Mcts(Box::new(planner)))
             }
             other => Err(format!("unimplemented: episode arm --planner {other:?}")),

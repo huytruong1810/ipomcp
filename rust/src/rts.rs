@@ -451,6 +451,9 @@ pub fn decide(problem: &Problem, args: &Args) -> Result<Map<String, J>, String> 
     if problem.json.contains_key("q_shared") {
         return Err("unimplemented: q_shared rows".into());
     }
+    if args.str_or("compression", "stratified") != "stratified" {
+        return Err("ValueError: Head-tail compression is an I-POMCP arm with particles".into());
+    }
     let physics = problem.physics.clone();
     let mut row = row_head(problem, "rts", budget, seed, args.int("modeled", 0), particles);
     row.insert("particle_filter".into(), J::from("sampled"));

@@ -42,7 +42,7 @@ STOP_AFTER = 10
 
 
 def same(a, b):
-    """Equal types and values; floats by their 64 bits."""
+    """Equal types and values, dicts with their keys in the same order; floats by their 64 bits."""
     if type(a) is not type(b):
         return False
     if isinstance(a, float):
@@ -50,7 +50,7 @@ def same(a, b):
     if isinstance(a, list):
         return len(a) == len(b) and all(map(same, a, b))
     if isinstance(a, dict):
-        return a.keys() == b.keys() and all(same(a[k], b[k]) for k in a)
+        return list(a) == list(b) and all(same(a[k], b[k]) for k in a)
     return a == b
 
 
@@ -68,6 +68,9 @@ def differences(stored, new, extra=()):
             fields.append(("missing " if k in stored else "extra ") + k)
         elif not same(*((clean(stored[k]), clean(new[k])) if k == "ladder" else (stored[k], new[k]))):
             fields.append(k)
+    shared = [k for k in stored if k in new and k not in IGNORED]
+    if shared != [k for k in new if k in stored and k not in IGNORED]:
+        fields.append("(order of the fields)")
     return sorted(fields)
 
 

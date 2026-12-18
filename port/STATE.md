@@ -106,3 +106,15 @@ Package 3.
 - IPF + RTS own-seed rows: 1,659 of 1,659 equal (commit 7dd4895).
 - Next: the reference rows of release 11 for our planner when they exist; the IPF + RTS check table when it exists;
   SPEED.md (port/speed.py now names the Python it ran; it retries while the host lacks memory).
+
+## Dec 17, afternoon
+
+- Fixed: `bounds_widened` was written in action order; Python writes it in the order of `bounds` (evaluated actions, then untried). Values
+  were equal. verify.py now compares the order of keys inside every field and the order of the fields.
+- New: `--compression head-tail` for our planner with particles (belief.rs `head_tail`, losses per compressed belief, cleared with the
+  filter's caches; planner.rs `compression_bound` and the reference of the searched model over the bank's laws; row fields
+  `compression`, `compression_slack`, `max_loss`, `bounds_compression_widened`, `q_searched_uncompressed`,
+  `bounds_compression_widened_contain_searched`, `..._contain_reference`). IPF + RTS and exact beliefs refuse it as Python does;
+  episodes refuse it.
+- Checked against Python release 11 on beliefs of our own: 49 head-tail rows equal (44 with a recorded loss), 2 refusals alike,
+  1 not compared (Python above 2.5 GB); 27 rows without compression equal; exact and IPF lists equal up to 5 s.

@@ -327,6 +327,38 @@ pub fn stratified_draws(weights: &[f64], count: usize, rng: &mut PyRandom) -> Ve
     draws
 }
 
+/// `head_tail(weighted_atoms, count, tail, rng)`: (index into `weights`, mass) of the compressed belief, and its loss.
+///
+/// The `count - tail` heaviest atoms keep their exact masses (ties in the order given); the rest, of mass epsilon (the loss),
+/// is replaced by `tail` stratified draws from it, each of mass epsilon / tail; with `tail` 0 the head is renormalized.
+pub fn head_tail(weights: &[f64], count: usize, tail: usize, rng: &mut PyRandom) -> (Vec<(usize, f64)>, f64) {
+    assert!(count >= 1 && tail < count, "Need 0 <= tail < count");
+    let total = fsum(weights.iter().copied());
+    let normalized: Vec<f64> = weights.iter().map(|w| w / total).collect();
+    if normalized.len() <= count {
+        return (normalized.into_iter().enumerate().collect(), 0.0);
+    }
+    // `sorted(key=-w)` is stable: ties keep the given order.
+    let mut order: Vec<usize> = (0..normalized.len()).collect();
+    order.sort_by(|&a, &b| (-normalized[a]).partial_cmp(&-normalized[b]).unwrap());
+    let mut in_head = vec![false; normalized.len()];
+    for &i in &order[..count - tail] {
+        in_head[i] = true;
+    }
+    let head: Vec<usize> = (0..normalized.len()).filter(|&i| in_head[i]).collect();
+    let rest: Vec<usize> = (0..normalized.len()).filter(|&i| !in_head[i]).collect();
+    let loss = fsum(rest.iter().map(|&i| normalized[i]));
+    if tail == 0 {
+        let kept = fsum(head.iter().map(|&i| normalized[i]));
+        return (head.into_iter().map(|i| (i, normalized[i] / kept)).collect(), loss);
+    }
+    let rest_weights: Vec<f64> = rest.iter().map(|&i| normalized[i]).collect();
+    let draws = stratified_draws(&rest_weights, tail, rng);
+    let mut rows: Vec<(usize, f64)> = head.into_iter().map(|i| (i, normalized[i])).collect();
+    rows.extend(draws.into_iter().map(|k| (rest[k], loss / tail as f64)));
+    (rows, loss)
+}
+
 #[derive(Clone)]
 pub struct Posterior {
     pub belief: Rc<Belief>,
@@ -341,6 +373,10 @@ type UpdateKey = (u32, u32, u32, u8);
 pub struct FilterState {
     pub max_branches: usize,
     pub compress: Option<(usize, i64)>,
+    /// `compression == "head-tail"`: the tail's draws (`particles // 4`); None for stratified compression.
+    pub head_tail: Option<usize>,
+    /// `_losses`: per compressed belief (content id), the largest mass a head-tail compression replaced to form it.
+    losses: std::cell::RefCell<FxHashMap<u32, f64>>,
     updates: FxHashMap<UpdateKey, Posterior>,
     advances: FxHashMap<UpdateKey, Rc<Model>>,
     policies: FxHashMap<u32, Rc<[(usize, f64)]>>,
@@ -382,6 +418,23 @@ impl FilterState {
         FilterState { max_branches: max_branches.unwrap_or(10_000 * particles), compress: Some((particles, seed)), ..Default::default() }
     }
 
+    /// `compression="head-tail"`: the heaviest atoms exact, `particles // 4` draws for the rest, the loss recorded.
+    pub fn with_head_tail(mut self) -> FilterState {
+        let (n, _) = self.compress.expect("head-tail compression needs the compressed filter");
+        self.head_tail = Some(n / 4);
+        self
+    }
+
+    /// `loss(belief)`: the mass a head-tail compression replaced to produce `belief` (0 if it was not compressed).
+    pub fn loss(&self, belief: &Belief) -> f64 {
+        self.losses.borrow().get(&belief.cid).copied().unwrap_or(0.0)
+    }
+
+    /// `max(_losses.values(), default=0.0)`
+    pub fn max_loss(&self) -> f64 {
+        self.losses.borrow().values().fold(0.0, |m, &v| if v > m { v } else { m })
+    }
+
     /// `initial_belief(rows)`
     pub fn initial_belief(&self, rows: Vec<(u32, Rc<Model>, f64)>) -> Result<Rc<Belief>, Error> {
         let belief = from_rows(rows)?;
@@ -397,6 +450,18 @@ impl FilterState {
         let (order, d) = canonical_and_digest(&belief);
         let mut rng = PyRandom::from_text(&digest_text(&format!("[{seed},\"{label}\",\"{d}\"]")));
         let weights: Vec<f64> = order.iter().map(|&k| belief.mass[k].2).collect();
+        if let Some(tail) = self.head_tail {
+            let (rows, loss) = head_tail(&weights, n, tail, &mut rng);
+            let rows = rows.into_iter().map(|(i, w)| {
+                let (s, m, _) = &belief.mass[order[i]];
+                (*s, m.clone(), w)
+            });
+            let compressed = from_rows(rows).expect("a head-tail compression");
+            let mut losses = self.losses.borrow_mut();
+            let kept = losses.get(&compressed.cid).copied().unwrap_or(0.0);
+            losses.insert(compressed.cid, if loss > kept { loss } else { kept });
+            return compressed;
+        }
         let draws = stratified_draws(&weights, n, &mut rng);
         let rows = draws.into_iter().map(|i| {
             let (s, m, _) = &belief.mass[order[i]];
@@ -413,6 +478,7 @@ impl FilterState {
     }
 
     pub fn clear(&mut self) {
+        self.losses.borrow_mut().clear();
         self.updates.clear();
         self.advances.clear();
         self.policies.clear();
