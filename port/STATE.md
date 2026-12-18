@@ -127,3 +127,11 @@ Package 3.
   clock after the policy is chosen, as Python does; for the IPF timing stream only.
 - The timing drafts (task streams, stages of IPF + RTS, the window's controller) are proposals outside this repository;
   nothing of them runs here.
+
+## Dec 18
+
+- No Rust change. The gate's checks, the stages of IPF + RTS and the timing drafts are proposals outside this repository,
+  reviewed there; none of them runs here.
+- The timing builds stay as on Dec 17: 4e483ab (rust-port) and 16bc63c (local branch timing-ipf, on 4a6392a). Their
+  qualification runs, and the diagnostic build for the loss tests, wait for the review and the owner's builds; the timing
+  deadline is Dec 23, 12:00.
