@@ -118,3 +118,12 @@ Package 3.
   episodes refuse it.
 - Checked against Python release 11 on beliefs of our own: 49 head-tail rows equal (44 with a recorded loss), 2 refusals alike,
   1 not compared (Python above 2.5 GB); 27 rows without compression equal; exact and IPF lists equal up to 5 s.
+
+## Dec 17, evening
+
+- Timing builds (none in the accuracy gate): 4e483ab on rust-port, the trace of the exact solver's stores before and after
+  clearing, at the solve's start and end beside the row's clock readings, with a warm and a skip-clear control (environment
+  variables, never in production). 16bc63c on 4a6392a, local branch timing-ipf, not pushed: IPF + RTS stops its success
+  clock after the policy is chosen, as Python does; for the IPF timing stream only.
+- The timing drafts (task streams, stages of IPF + RTS, the window's controller) are proposals outside this repository;
+  nothing of them runs here.
