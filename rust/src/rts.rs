@@ -521,9 +521,11 @@ pub fn decide(problem: &Problem, args: &Args) -> Result<Map<String, J>, String> 
         Ok(v) => v,
         Err(e) => return phase_failure(&mut row, e, "decision", started),
     };
-    let cpu = cpu_seconds() - started;
     let values: Vec<(usize, f64)> = values.into_iter().enumerate().collect();
     let policy = greedy_policy(&values, 0.0);
+    // The clock stops once the decision has its policy, as release 11's decision phase ends after policy_for (greedy_policy of the values);
+    // scoring against the reference and writing the row stay outside it.
+    let cpu = cpu_seconds() - started;
     row.insert("loss".into(), loss(&*physics, &policy, &problem.q));
     row.insert("policy".into(), action_map(&*physics, &policy));
     row.insert("values".into(), action_map(&*physics, &values));
