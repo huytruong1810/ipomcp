@@ -135,3 +135,7 @@ Package 3.
 - The timing builds stay as on Dec 17: 4e483ab (rust-port) and 16bc63c (local branch timing-ipf, on 4a6392a). Their
   qualification runs, and the diagnostic build for the loss tests, wait for the review and the owner's builds; the timing
   deadline is Dec 23, 12:00.
+- Afternoon: the gate's change set reached its fourth version and the timing drafts theirs, each frozen in a folder of its own
+  outside this repository. Release builds of 4e483ab and 16bc63c are made in detached scratch worktrees (taskset -c 2-23,
+  nice -n 10) and their sha256 go to the owner, who copies and qualifies them. The diagnostic build for the loss tests waits
+  for the review of design item 2; nothing else is open here.
