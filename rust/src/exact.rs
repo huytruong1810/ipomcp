@@ -43,11 +43,13 @@ pub struct Exact {
 }
 
 impl Exact {
-    /// One point of the reference's trace: the size of every store, the counts so far, and the process clock.
+    /// One point of the reference's trace: the size of every store and the counts so far. Taken outside the timed interval; the clock's
+    /// readings of the row are added beside it by the caller. Filter entries are inserted on a miss and removed only by `forget`, so their
+    /// sizes count what was computed between two points.
     fn trace_point(&self, moment: &str) -> J {
         let (updates, advances, policies, atoms) = self.filter.sizes();
         serde_json::json!({
-            "moment": moment, "cpu_seconds": cpu_seconds(),
+            "moment": moment,
             "filter_updates": updates, "filter_advances": advances, "filter_policies": policies, "filter_atoms": atoms,
             "q_entries": self.q.len(), "branch_entries": self.branches.len(),
             "q_computed": self.counts[0], "q_clears": self.counts[1], "branches_computed": self.counts[2], "branch_clears": self.counts[3],
@@ -467,13 +469,20 @@ pub fn reference_command(args: &Args) -> Result<Map<String, J>, String> {
             out
         }
     };
-    // A trace of the stores (a check of the cold path, never part of the row): IPOMCP_TRACE_REFERENCE=FILE appends one JSON line to FILE.
-    // IPOMCP_REFERENCE_WARM=1 (a check only, without --cold) solves once before the clock, so that the timed solve finds its values.
+    // Checks of the cold path, never part of the row and never set in production (the window's runner refuses any IPOMCP_ variable):
+    // - IPOMCP_TRACE_REFERENCE=FILE appends one JSON line to FILE: the stores after the replay, after clearing, at the solve's start (with
+    //   whether the root's values were already stored) and at its end, beside the very clock readings that the row's time is made of;
+    // - IPOMCP_REFERENCE_WARM=1 (without --cold) solves once before the clock, so that the timed solve finds its values (a positive control);
+    // - IPOMCP_REFERENCE_SKIP_CLEAR=1 (with --cold) leaves the stores as the replay left them (a negative control: the check must fail it).
     let trace_file = std::env::var_os("IPOMCP_TRACE_REFERENCE");
     let warm = std::env::var("IPOMCP_REFERENCE_WARM").is_ok_and(|v| v == "1");
+    let skip_clear = std::env::var("IPOMCP_REFERENCE_SKIP_CLEAR").is_ok_and(|v| v == "1");
     let cold = args.has("cold");
     if warm && cold {
         return Err("IPOMCP_REFERENCE_WARM is a check without --cold".into());
+    }
+    if skip_clear && !cold {
+        return Err("IPOMCP_REFERENCE_SKIP_CLEAR is a check with --cold".into());
     }
     let mut trace = Vec::new();
     for &(action, observation) in &taken {
@@ -483,21 +492,30 @@ pub fn reference_command(args: &Args) -> Result<Map<String, J>, String> {
     if trace_file.is_some() {
         trace.push(bank.trace_point("after the replay"));
     }
-    if cold {
+    if cold && !skip_clear {
         bank.forget();
+    }
+    if trace_file.is_some() {
+        trace.push(bank.trace_point("after clearing"));
     }
     if warm {
         bank.q_values(&agent, horizon).map_err(|e| e.to_string())?;
     }
+    let root_stored = bank.q.contains_key(&(agent.cid, horizon));
     if trace_file.is_some() {
-        trace.push(bank.trace_point("at the clock's start"));
+        let mut point = bank.trace_point("at the solve's start");
+        point["root_stored"] = J::Bool(root_stored);
+        trace.push(point);
     }
     let started = cpu_seconds();
     let q = bank.q_values(&agent, horizon).map_err(|e| e.to_string())?;
-    let cpu = cpu_seconds() - started;
+    let ended = cpu_seconds();
+    let cpu = ended - started;
     if let Some(path) = &trace_file {
-        trace.push(bank.trace_point("at the clock's end"));
-        let line = serde_json::json!({"domain": domain, "history_from": args.get("history-from"), "cold": cold, "warm": warm,
+        trace.push(bank.trace_point("at the solve's end"));
+        let argv: Vec<String> = std::env::args().collect();
+        let line = serde_json::json!({"pid": std::process::id(), "argv": argv, "domain": domain, "history_from": args.get("history-from"),
+                                      "cold": cold, "warm": warm, "skip_clear": skip_clear, "clock_start": started, "clock_end": ended,
                                       "reference_cpu_seconds": cpu, "points": trace});
         use std::io::Write as _;
         let mut file = std::fs::OpenOptions::new().create(true).append(true).open(path).map_err(|e| e.to_string())?;
