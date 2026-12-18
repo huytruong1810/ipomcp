@@ -38,9 +38,22 @@ pub struct Exact {
     cache_size: usize,
     q: FxHashMap<(u32, usize), Rc<[f64]>>,
     branches: FxHashMap<(u32, usize), Rc<Branches>>,
+    /// Counts for the reference's trace (`IPOMCP_TRACE_REFERENCE`): q and branch entries computed, and clears of each cache at its size limit.
+    counts: [u64; 4],
 }
 
 impl Exact {
+    /// One point of the reference's trace: the size of every store, the counts so far, and the process clock.
+    fn trace_point(&self, moment: &str) -> J {
+        let (updates, advances, policies, atoms) = self.filter.sizes();
+        serde_json::json!({
+            "moment": moment, "cpu_seconds": cpu_seconds(),
+            "filter_updates": updates, "filter_advances": advances, "filter_policies": policies, "filter_atoms": atoms,
+            "q_entries": self.q.len(), "branch_entries": self.branches.len(),
+            "q_computed": self.counts[0], "q_clears": self.counts[1], "branches_computed": self.counts[2], "branch_clears": self.counts[3],
+        })
+    }
+
     /// `SolverBank.forget()` of the exact solver: posteriors, values and branches emptied (results never change).
     pub fn forget(&mut self) {
         self.filter.clear();
@@ -83,6 +96,7 @@ impl Exact {
             cache_size,
             q: FxHashMap::default(),
             branches: FxHashMap::default(),
+            counts: [0; 4],
         }
     }
 
@@ -111,7 +125,9 @@ impl Exact {
         };
         if self.q.len() >= self.cache_size {
             self.q.clear();
+            self.counts[1] += 1;
         }
+        self.counts[0] += 1;
         self.q.insert((model.cid, horizon), q.clone());
         Ok(q)
     }
@@ -131,7 +147,9 @@ impl Exact {
         let b = Rc::new(branches(self, &*physics, model, action, ENUMERATION_BRANCHES)?);
         if self.branches.len() >= self.cache_size {
             self.branches.clear();
+            self.counts[3] += 1;
         }
+        self.counts[2] += 1;
         self.branches.insert((model.cid, action), b.clone());
         Ok(b)
     }
@@ -449,17 +467,42 @@ pub fn reference_command(args: &Args) -> Result<Map<String, J>, String> {
             out
         }
     };
+    // A trace of the stores (a check of the cold path, never part of the row): IPOMCP_TRACE_REFERENCE=FILE appends one JSON line to FILE.
+    // IPOMCP_REFERENCE_WARM=1 (a check only, without --cold) solves once before the clock, so that the timed solve finds its values.
+    let trace_file = std::env::var_os("IPOMCP_TRACE_REFERENCE");
+    let warm = std::env::var("IPOMCP_REFERENCE_WARM").is_ok_and(|v| v == "1");
+    let cold = args.has("cold");
+    if warm && cold {
+        return Err("IPOMCP_REFERENCE_WARM is a check without --cold".into());
+    }
+    let mut trace = Vec::new();
     for &(action, observation) in &taken {
         let posterior = belief::update(&mut bank, &agent, action, observation, Some(false)).map_err(|e| e.to_string())?;
         agent = belief::model(&agent.frame, Some(posterior.belief));
     }
-    let cold = args.has("cold");
+    if trace_file.is_some() {
+        trace.push(bank.trace_point("after the replay"));
+    }
     if cold {
         bank.forget();
+    }
+    if warm {
+        bank.q_values(&agent, horizon).map_err(|e| e.to_string())?;
+    }
+    if trace_file.is_some() {
+        trace.push(bank.trace_point("at the clock's start"));
     }
     let started = cpu_seconds();
     let q = bank.q_values(&agent, horizon).map_err(|e| e.to_string())?;
     let cpu = cpu_seconds() - started;
+    if let Some(path) = &trace_file {
+        trace.push(bank.trace_point("at the clock's end"));
+        let line = serde_json::json!({"domain": domain, "history_from": args.get("history-from"), "cold": cold, "warm": warm,
+                                      "reference_cpu_seconds": cpu, "points": trace});
+        use std::io::Write as _;
+        let mut file = std::fs::OpenOptions::new().create(true).append(true).open(path).map_err(|e| e.to_string())?;
+        writeln!(file, "{line}").map_err(|e| e.to_string())?;
+    }
     let b = agent.belief.as_ref().unwrap();
     head.insert("steps".into(), J::from(steps));
     head.insert(
