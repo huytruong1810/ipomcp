@@ -174,4 +174,4 @@ Package 3.
   code may be written now; the builds wait for the reviews and for the end of the quiet time.
 - 05:32: both reviews of the third version ask for changes. Version 4 of the sheet's scripts, its tests and both answers are written and NOT RUN, not even once
   (quiet time). A copy is in rust/target/held/ (ignored by git). Next: after the quiet time, run its tests through `$PORT_RUN` on a copy, correct it, write
-  test_output.txt and SHA256SUMS, and deliver it only when the owner says so. A delivered folder is never edited.
+  test_output.txt, writers.txt (from writers.py) and SHA256SUMS, and deliver it to qualify_1abc_v4/ (the owner lifted the hold on Dec 20). A delivered folder is never edited.
