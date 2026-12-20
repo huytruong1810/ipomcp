@@ -186,6 +186,6 @@ Package 3.
 - 06:37: new order from the owner: when the quiet time ends, first version 4 of the sheet's scripts (tests, writers.py, sums, delivery to qualify_1abc_v4/), then back to
   the timing controller. Version 8 now has a closing time in the plan in place of a number of hours, and one order of streams for all plans of a window; still NOT RUN. The copy
   in rust/target/held/timing_v8/ is current.
-- 10:12: the order changed again: the timing controller, version 8, first; version 4 of the sheet's scripts stays written and untested until the owner says otherwise. New points of the owner
+- 10:09: the order changed again: the timing controller, version 8, first; version 4 of the sheet's scripts stays written and untested until the owner says otherwise. New points of the owner
   (16 and following of the rulings) are to come: attempts, final accounting, one bound order, stops with a deadline, and a window that goes on after a restart of the machine. Do not
   build ahead of them. Meanwhile, once the chain's events file has a closing line and not between 11:55 and about 12:10: run the tests of the draft as it stands.
