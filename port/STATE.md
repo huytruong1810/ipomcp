@@ -156,3 +156,10 @@ Package 3.
   of `Rts::forget` and of the planner's bank `forget`, and arms the decision; `decision()`, at the start of `Rts::values` and of
   `Planner::decide`, acts once and only when armed (Rts::values also runs during updates), burns S and returns
   `Error::Unsupported`. `phase-probe-wrong` starts the decision clock at the replay's `started`. Then the scripts of 2a and 2b.
+
+## Dec 20
+
+- 00:26: version 3 of the run sheet and scripts of the first qualifications is written and tested with stand-ins (151 of 151), outside this
+  repository. Not delivered yet: it still has to be put into its folder. Nothing was qualified.
+- Next: the diagnostic commits as planned above, then the scripts of 2a and 2b.
+- Pushes fail since the evening of Dec 19 (no connection to the server); the remote branch is at d212960.
