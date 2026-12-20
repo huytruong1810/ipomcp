@@ -163,3 +163,6 @@ Package 3.
   repository. Not delivered yet: it still has to be put into its folder. Nothing was qualified.
 - Next: the diagnostic commits as planned above, then the scripts of 2a and 2b.
 - Pushes fail since the evening of Dec 19 (no connection to the server); the remote branch is at d212960.
+- Quiet time (the owner's rule): from Dec 20, 04:45 until the events file of the heavy chain (chain_20261219a.events) has a line with
+  PASSED, NEEDS OWNER or CHAIN END, no cargo, no rustc, no tests and no Python beyond a one-line read, even while the machine's state
+  reads FREE. Reading and writing files is fine. The diagnostic builds come after that line. Check the events file before any program.
