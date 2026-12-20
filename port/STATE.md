@@ -166,7 +166,9 @@ Package 3.
 - Quiet time (the owner's rule): from Dec 20, 04:45 until the events file of the heavy chain (chain_20261219a.events) has a line with
   PASSED, NEEDS OWNER or CHAIN END, no cargo, no rustc, no tests and no Python beyond a one-line read, even while the machine's state
   reads FREE. Reading and writing files is fine. The diagnostic builds come after that line. Check the events file before any program.
-- 01:26: version 3 of the run sheet's scripts (168 of 168 planted checks) and timing version 7 (280 of 280, and five small real keys through the launch) are
-  complete, with every open finding of both reviews answered. Both wait outside this repository for leave to be copied to the owner's folder. The controller
-  must not be started through the port's own runner: that sets a hard CPU limit below the guard, and version 7 refuses it. Next: the two
-  diagnostic builds and their scripts (the code may be written before the quiet time ends, the builds come after it).
+- Delivered to the review folder, both with a row in its log: the third version of the run sheet's scripts (179 of 179 planted checks) and timing version 7
+  (284 of 284, and nine small real keys of all four methods through the launch).
+- A CPU limit (`ulimit -t`) makes the process CPU clock move in steps of about 4 ms. Never time a run under one: not through the port's own runner either, which
+  sets a limit. `ipomcp batch` uses the thread clock and is not affected.
+- Next: the two diagnostic builds (probe plan above, plus a late cost inside update 2 and a build whose update clock stops too early) and their scripts. The
+  code may be written now; the builds wait for the reviews and for the end of the quiet time.
