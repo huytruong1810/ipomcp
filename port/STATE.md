@@ -183,3 +183,6 @@ Package 3.
 - 06:32: version 8 edited to the owner's later points, still NOT RUN: the host's floor is 4,000 MB, a decision field in the record of a stop, task lists in two parts
   (main lines and second lines) so that a window can run every main line first. The copy in rust/target/held/timing_v8/ is current. Open question for a profile after the
   quiet time, no change without the owner: two Wumpus decisions (N = 256, s97_k4 and s118_k4) are slower in Rust than in Python with equal searches.
+- 06:40: new order from the owner: when the quiet time ends, first version 4 of the sheet's scripts (tests, writers.py, sums, delivery to qualify_1abc_v4/), then back to
+  the timing controller. Version 8 now has a closing time in the plan in place of a number of hours, and one order of streams for all plans of a window; still NOT RUN. The copy
+  in rust/target/held/timing_v8/ is current.
