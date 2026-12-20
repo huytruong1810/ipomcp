@@ -172,3 +172,6 @@ Package 3.
   sets a limit. `ipomcp batch` uses the thread clock and is not affected.
 - Next: the two diagnostic builds (probe plan above, plus a late cost inside update 2 and a build whose update clock stops too early) and their scripts. The
   code may be written now; the builds wait for the reviews and for the end of the quiet time.
+- 05:35: both reviews of the third version ask for changes. Version 4 of the sheet's scripts, its tests and both answers are written and NOT RUN, not even once
+  (quiet time). A copy is in rust/target/held/ (ignored by git). Next: after the quiet time, run its tests through `$PORT_RUN` on a copy, correct it, write
+  test_output.txt and SHA256SUMS, and deliver it only when the owner says so. A delivered folder is never edited.
