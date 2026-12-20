@@ -139,3 +139,11 @@ Package 3.
   outside this repository. Release builds of 4e483ab and 16bc63c are made in detached scratch worktrees (taskset -c 2-23,
   nice -n 10) and their sha256 go to the owner, who copies and qualifies them. The diagnostic build for the loss tests waits
   for the review of design item 2; nothing else is open here.
+
+## Dec 19
+
+- No Rust change. The gate's change set (version 4) is installed, and the gates ran on 4a6392a and c200464 under it. The timing
+  drafts reached version 5, outside this repository, with the review's findings and three more from the first live check of the
+  window's controller; it waits for the follow-up review.
+- Open here: the diagnostic builds for the loss tests (one on the planner's commit, one on the IPF + RTS timing commit), only
+  after that review. The timing deadline stays Dec 23, 12:00.
