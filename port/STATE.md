@@ -180,3 +180,6 @@ Package 3.
   the table of fixtures, two test programs with their harness, FORMATS.md and the table of answers. A copy is in rust/target/held/timing_v8/ (ignored by git).
   Next, after the quiet time: test_tasks.py through `$PORT_RUN`; test_timing.py and the sampler's trial as services (no CPU limit); a check of the row rules
   against stored rows (field names and verdicts only); the times of the plan's check, of the deadline's answer and of a dry window; then sums, a row in the log, delivery.
+- 06:32: version 8 edited to the owner's later points, still NOT RUN: the host's floor is 4,000 MB, a decision field in the record of a stop, task lists in two parts
+  (main lines and second lines) so that a window can run every main line first. The copy in rust/target/held/timing_v8/ is current. Open question for a profile after the
+  quiet time, no change without the owner: two Wumpus decisions (N = 256, s97_k4 and s118_k4) are slower in Rust than in Python with equal searches.
