@@ -150,3 +150,9 @@ Package 3.
 - Evening: the follow-up review is in. Version 6 of the timing drafts and the run sheet of the first qualifications are
   delivered, outside this repository. The diagnostic builds may be made now: local branches probe-ibds (on 4a6392a) and
   probe-ipf (on 16bc63c), one commit each, never pushed and never used in production.
+- Next, not started (no branch, no code yet): the diagnostic commits. Plan: a module `probe.rs` under the feature `phase-probe`, reading
+  IPOMCP_PHASE_PROBE_{ON,R,C,S,K}. `replay()` burns R after the first `started` of `decide`; `updated()` counts the replay's
+  updates and fails update K, at the call in the replay loop (Rts::update is recursive, so not inside it); `forgot()` burns C at the end
+  of `Rts::forget` and of the planner's bank `forget`, and arms the decision; `decision()`, at the start of `Rts::values` and of
+  `Planner::decide`, acts once and only when armed (Rts::values also runs during updates), burns S and returns
+  `Error::Unsupported`. `phase-probe-wrong` starts the decision clock at the replay's `started`. Then the scripts of 2a and 2b.
