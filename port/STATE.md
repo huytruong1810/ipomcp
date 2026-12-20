@@ -147,3 +147,6 @@ Package 3.
   window's controller; it waits for the follow-up review.
 - Open here: the diagnostic builds for the loss tests (one on the planner's commit, one on the IPF + RTS timing commit), only
   after that review. The timing deadline stays Dec 23, 12:00.
+- Evening: the follow-up review is in. Version 6 of the timing drafts and the run sheet of the first qualifications are
+  delivered, outside this repository. The diagnostic builds may be made now: local branches probe-ibds (on 4a6392a) and
+  probe-ipf (on 16bc63c), one commit each, never pushed and never used in production.
