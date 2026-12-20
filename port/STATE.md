@@ -175,3 +175,8 @@ Package 3.
 - 05:32: both reviews of the third version ask for changes. Version 4 of the sheet's scripts, its tests and both answers are written and NOT RUN, not even once
   (quiet time). A copy is in rust/target/held/ (ignored by git). Next: after the quiet time, run its tests through `$PORT_RUN` on a copy, correct it, write
   test_output.txt, writers.txt (from writers.py) and SHA256SUMS, and deliver it to qualify_1abc_v4/ (the owner lifted the hold on Dec 20). A delivered folder is never edited.
+- 06:23: the order changed: version 8 of the timing window's controller comes first (both kinds of window, one attempt per key), then version 4 of the sheet's
+  scripts. Version 8 is written and NOT RUN, not even compiled (quiet time): the parser shared with the readers, the controller, the derivation of the task lists on one snapshot,
+  the table of fixtures, two test programs with their harness, FORMATS.md and the table of answers. A copy is in rust/target/held/timing_v8/ (ignored by git).
+  Next, after the quiet time: test_tasks.py through `$PORT_RUN`; test_timing.py and the sampler's trial as services (no CPU limit); a check of the row rules
+  against stored rows (field names and verdicts only); the times of the plan's check, of the deadline's answer and of a dry window; then sums, a row in the log, delivery.
