@@ -30,7 +30,6 @@ pub struct Rts {
     /// The exact level-1 solver; its filter is the published filter's exact inner filter.
     exact: Exact,
     updates: FxHashMap<Key, Posterior>,
-    advances: FxHashMap<Key, Rc<Model>>,
     policies: FxHashMap<u32, Rc<[(usize, f64)]>>,
     rewards: FxHashMap<u32, Rc<[f64]>>,
     /// `stable_value(settings)`, compact.
@@ -70,7 +69,6 @@ impl Rts {
             particles,
             seed,
             updates: FxHashMap::default(),
-            advances: FxHashMap::default(),
             policies: FxHashMap::default(),
             rewards: FxHashMap::default(),
             settings,
@@ -135,7 +133,6 @@ impl Rts {
     /// `SolverBank.forget()`: every store emptied, the exact bottom level's included (results never change).
     pub fn forget(&mut self) {
         self.updates.clear();
-        self.advances.clear();
         self.policies.clear();
         self.rewards.clear();
         self.exact.forget();
@@ -176,18 +173,6 @@ impl Rts {
         };
         self.updates.insert(key, posterior.clone());
         Ok(posterior)
-    }
-
-    /// `filter.advance(...)`
-    fn advance(&mut self, model: &Rc<Model>, action: usize, observation: u32, terminal: Option<bool>) -> Result<Rc<Model>, Error> {
-        let key = (model.cid, action as u32, observation, terminal_code(terminal));
-        if let Some(m) = self.advances.get(&key) {
-            return Ok(m.clone());
-        }
-        let b = self.update(model, action, observation, terminal)?.belief;
-        let next = belief::model(&model.frame, Some(b));
-        self.advances.insert(key, next.clone());
-        Ok(next)
     }
 
     fn published_update(&mut self, model: &Rc<Model>, action: usize, observation: u32, terminal: Option<bool>) -> Result<Posterior, Error> {
@@ -361,15 +346,13 @@ impl Rts {
             };
             let terminal = physics.terminal(following);
             if opponent.frame.level > 0 && !terminal {
+                // The other agent's own observation: not used, but drawn, so that a seed keeps the observations it samples for i. Its model is
+                // not advanced here; the successor belief does that itself (rts.py since dfb169e).
                 let law = physics.observe(following, joint, other);
-                let private = if law.len() == 1 {
-                    law[0].0
-                } else {
+                if law.len() > 1 {
                     let w: Vec<f64> = law.iter().map(|x| x.1).collect();
-                    law[sample(rng, &w)].0
-                };
-                // The advanced model is not used (rts.py throws it away), but an unsupported advance ends the decision there.
-                self.advance(opponent, other_action, private, Some(false))?;
+                    sample(rng, &w);
+                }
             }
             if terminal {
                 continue;
