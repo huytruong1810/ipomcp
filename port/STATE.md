@@ -203,7 +203,7 @@ Package 3.
   No real key ran under it, and the real cache drop was never called: both belong to the rehearsal. The working copy is rust/target/held/timing_v8/ (ignored by git);
   a delivered folder is never edited, a change goes into a new one. The test runner there runs all parts side by side in about 100 s.
   Next: the findings of both readers. The run sheet, version 4, stays on hold until the owner says otherwise. Start no list and take no rust/.lock while another list holds it.
-- 20:40: the order changed: the timing controller stops here (delivered, on hold until the cost unit is chosen). An inventory of what Rust makes, what evidence stands behind it and what is left is in the
+- 20:38: the order changed: the timing controller stops here (delivered, on hold until the cost unit is chosen). An inventory of what Rust makes, what evidence stands behind it and what is left is in the
   review folder (RUST_INVENTORY_20261220.md). Next, on the owner's word only: a counter of the model's calls (transition and observation laws, requested and by outcome, above the tables and below the
   memos), written into the row only on request, with a Python wrapper for the comparison; in a binary of its own, never the one that makes accuracy rows. Then a check of the episodes at full length.
   Refused options that older results used: ladder, count-work, modeled-exact, profile-off and the other switches, the published variant of I-NTMCP, digest-only, shared horizon. No code
