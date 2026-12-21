@@ -6,6 +6,8 @@ edition = "2024"
 [features]
 # Prints the events of port/trace.py to standard error, to find where a decision first departs from Python.
 trace = []
+# Checks that the exact solver starts cold (src/exact.rs, `Trace`). The timed program is built without it.
+reference-trace = []
 
 [dependencies]
 # float_roundtrip: without it a parsed float can be one bit off. preserve_order: rows keep Python's field order.

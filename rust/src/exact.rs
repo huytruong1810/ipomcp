@@ -38,26 +38,17 @@ pub struct Exact {
     cache_size: usize,
     q: FxHashMap<(u32, usize), Rc<[f64]>>,
     branches: FxHashMap<(u32, usize), Rc<Branches>>,
-    /// Counts for the reference's trace (`IPOMCP_TRACE_REFERENCE`): q and branch entries computed, and clears of each cache at its size limit.
-    counts: [u64; 4],
+    #[cfg(feature = "reference-trace")]
+    trace: Trace,
 }
 
 impl Exact {
-    /// One point of the reference's trace: the size of every store and the counts so far. Taken outside the timed interval; the clock's
-    /// readings of the row are added beside it by the caller. Filter entries are inserted on a miss and removed only by `forget`, so their
-    /// sizes count what was computed between two points.
-    fn trace_point(&self, moment: &str) -> J {
-        let (updates, advances, policies, atoms) = self.filter.sizes();
-        serde_json::json!({
-            "moment": moment,
-            "filter_updates": updates, "filter_advances": advances, "filter_policies": policies, "filter_atoms": atoms,
-            "q_entries": self.q.len(), "branch_entries": self.branches.len(),
-            "q_computed": self.counts[0], "q_clears": self.counts[1], "branches_computed": self.counts[2], "branch_clears": self.counts[3],
-        })
-    }
-
     /// `SolverBank.forget()` of the exact solver: posteriors, values and branches emptied (results never change).
     pub fn forget(&mut self) {
+        #[cfg(feature = "reference-trace")]
+        if self.trace.skip_clear {
+            return;
+        }
         self.filter.clear();
         self.q.clear();
         self.branches.clear();
@@ -98,7 +89,8 @@ impl Exact {
             cache_size,
             q: FxHashMap::default(),
             branches: FxHashMap::default(),
-            counts: [0; 4],
+            #[cfg(feature = "reference-trace")]
+            trace: Trace::default(),
         }
     }
 
@@ -127,9 +119,15 @@ impl Exact {
         };
         if self.q.len() >= self.cache_size {
             self.q.clear();
-            self.counts[1] += 1;
+            #[cfg(feature = "reference-trace")]
+            {
+                self.trace.counts[1] += 1;
+            }
         }
-        self.counts[0] += 1;
+        #[cfg(feature = "reference-trace")]
+        {
+            self.trace.counts[0] += 1;
+        }
         self.q.insert((model.cid, horizon), q.clone());
         Ok(q)
     }
@@ -149,9 +147,15 @@ impl Exact {
         let b = Rc::new(branches(self, &*physics, model, action, ENUMERATION_BRANCHES)?);
         if self.branches.len() >= self.cache_size {
             self.branches.clear();
-            self.counts[3] += 1;
+            #[cfg(feature = "reference-trace")]
+            {
+                self.trace.counts[3] += 1;
+            }
         }
-        self.counts[2] += 1;
+        #[cfg(feature = "reference-trace")]
+        {
+            self.trace.counts[2] += 1;
+        }
         self.branches.insert((model.cid, action), b.clone());
         Ok(b)
     }
@@ -469,58 +473,28 @@ pub fn reference_command(args: &Args) -> Result<Map<String, J>, String> {
             out
         }
     };
-    // Checks of the cold path, never part of the row and never set in production (the window's runner refuses any IPOMCP_ variable):
-    // - IPOMCP_TRACE_REFERENCE=FILE appends one JSON line to FILE: the stores after the replay, after clearing, at the solve's start (with
-    //   whether the root's values were already stored) and at its end, beside the very clock readings that the row's time is made of;
-    // - IPOMCP_REFERENCE_WARM=1 (without --cold) solves once before the clock, so that the timed solve finds its values (a positive control);
-    // - IPOMCP_REFERENCE_SKIP_CLEAR=1 (with --cold) leaves the stores as the replay left them (a negative control: the check must fail it).
-    let trace_file = std::env::var_os("IPOMCP_TRACE_REFERENCE");
-    let warm = std::env::var("IPOMCP_REFERENCE_WARM").is_ok_and(|v| v == "1");
-    let skip_clear = std::env::var("IPOMCP_REFERENCE_SKIP_CLEAR").is_ok_and(|v| v == "1");
-    let cold = args.has("cold");
-    if warm && cold {
-        return Err("IPOMCP_REFERENCE_WARM is a check without --cold".into());
-    }
-    if skip_clear && !cold {
-        return Err("IPOMCP_REFERENCE_SKIP_CLEAR is a check with --cold".into());
-    }
-    let mut trace = Vec::new();
     for &(action, observation) in &taken {
         let posterior = belief::update(&mut bank, &agent, action, observation, Some(false)).map_err(|e| e.to_string())?;
         agent = belief::model(&agent.frame, Some(posterior.belief));
     }
-    if trace_file.is_some() {
-        trace.push(bank.trace_point("after the replay"));
-    }
-    if cold && !skip_clear {
+    let cold = args.has("cold");
+    #[cfg(feature = "reference-trace")]
+    bank.trace_replayed(cold)?;
+    if cold {
         bank.forget();
     }
-    if trace_file.is_some() {
-        trace.push(bank.trace_point("after clearing"));
-    }
-    if warm {
-        bank.q_values(&agent, horizon).map_err(|e| e.to_string())?;
-    }
-    let root_stored = bank.q.contains_key(&(agent.cid, horizon));
-    if trace_file.is_some() {
-        let mut point = bank.trace_point("at the solve's start");
-        point["root_stored"] = J::Bool(root_stored);
-        trace.push(point);
-    }
+    #[cfg(feature = "reference-trace")]
+    bank.trace_cleared(&agent, horizon)?;
     let started = cpu_seconds();
     let q = bank.q_values(&agent, horizon).map_err(|e| e.to_string())?;
+    #[cfg(not(feature = "reference-trace"))]
+    let cpu = cpu_seconds() - started;
+    #[cfg(feature = "reference-trace")]
     let ended = cpu_seconds();
+    #[cfg(feature = "reference-trace")]
     let cpu = ended - started;
-    if let Some(path) = &trace_file {
-        trace.push(bank.trace_point("at the solve's end"));
-        let argv: Vec<String> = std::env::args().collect();
-        let line = serde_json::json!({"pid": std::process::id(), "argv": argv, "domain": domain, "history_from": args.get("history-from"),
-                                      "cold": cold, "warm": warm, "skip_clear": skip_clear, "clock_start": started, "clock_end": ended,
-                                      "reference_cpu_seconds": cpu, "points": trace});
-        use std::io::Write as _;
-        let mut file = std::fs::OpenOptions::new().create(true).append(true).open(path).map_err(|e| e.to_string())?;
-        writeln!(file, "{line}").map_err(|e| e.to_string())?;
-    }
+    #[cfg(feature = "reference-trace")]
+    bank.trace_ended(&domain, args.get("history-from"), cold, started, ended)?;
     let b = agent.belief.as_ref().unwrap();
     head.insert("steps".into(), J::from(steps));
     head.insert(
@@ -538,4 +512,80 @@ pub fn reference_command(args: &Args) -> Result<Map<String, J>, String> {
         head.insert("cold".into(), J::Bool(true));
     }
     Ok(head)
+}
+
+/// Checks of the cold path, only with `--features reference-trace`; the timed program is built without it and holds none of this.
+/// - IPOMCP_TRACE_REFERENCE=FILE appends one JSON line to FILE: the stores after the replay, after clearing, at the solve's start (with
+///   whether the root's values were already stored) and at its end, beside the very clock readings that the row's time is made of;
+/// - IPOMCP_REFERENCE_WARM=1 (without --cold) solves once before the clock, so that the timed solve finds its values (a positive control);
+/// - IPOMCP_REFERENCE_SKIP_CLEAR=1 (with --cold) leaves the stores as the replay left them (a negative control: the check must fail it).
+#[cfg(feature = "reference-trace")]
+#[derive(Default)]
+struct Trace {
+    /// q and branch entries computed, and clears of each cache at its size limit: q computed, q clears, branches computed, branch clears.
+    counts: [u64; 4],
+    file: Option<std::ffi::OsString>,
+    warm: bool,
+    skip_clear: bool,
+    points: Vec<J>,
+}
+
+#[cfg(feature = "reference-trace")]
+impl Exact {
+    /// One point: the size of every store and the counts so far, taken outside the timed interval. Filter entries are inserted on a miss
+    /// and removed only by `forget`, so their sizes count what was computed between two points.
+    fn trace_point(&mut self, moment: &str, root_stored: Option<bool>) {
+        if self.trace.file.is_none() {
+            return;
+        }
+        let (updates, advances, policies, atoms) = self.filter.sizes();
+        let counts = self.trace.counts;
+        let mut point = serde_json::json!({
+            "moment": moment,
+            "filter_updates": updates, "filter_advances": advances, "filter_policies": policies, "filter_atoms": atoms,
+            "q_entries": self.q.len(), "branch_entries": self.branches.len(),
+            "q_computed": counts[0], "q_clears": counts[1], "branches_computed": counts[2], "branch_clears": counts[3],
+        });
+        if let Some(stored) = root_stored {
+            point["root_stored"] = J::Bool(stored);
+        }
+        self.trace.points.push(point);
+    }
+
+    fn trace_replayed(&mut self, cold: bool) -> Result<(), String> {
+        let on = |name: &str| std::env::var(name).is_ok_and(|v| v == "1");
+        self.trace.file = std::env::var_os("IPOMCP_TRACE_REFERENCE");
+        self.trace.warm = on("IPOMCP_REFERENCE_WARM");
+        self.trace.skip_clear = on("IPOMCP_REFERENCE_SKIP_CLEAR");
+        if self.trace.warm && cold {
+            return Err("IPOMCP_REFERENCE_WARM is a check without --cold".into());
+        }
+        if self.trace.skip_clear && !cold {
+            return Err("IPOMCP_REFERENCE_SKIP_CLEAR is a check with --cold".into());
+        }
+        self.trace_point("after the replay", None);
+        Ok(())
+    }
+
+    fn trace_cleared(&mut self, agent: &Rc<Model>, horizon: usize) -> Result<(), String> {
+        self.trace_point("after clearing", None);
+        if self.trace.warm {
+            self.q_values(agent, horizon).map_err(|e| e.to_string())?;
+        }
+        let stored = self.q.contains_key(&(agent.cid, horizon));
+        self.trace_point("at the solve's start", Some(stored));
+        Ok(())
+    }
+
+    fn trace_ended(&mut self, domain: &str, history_from: Option<&str>, cold: bool, started: f64, ended: f64) -> Result<(), String> {
+        self.trace_point("at the solve's end", None);
+        let Some(path) = &self.trace.file else { return Ok(()) };
+        let argv: Vec<String> = std::env::args().collect();
+        let line = serde_json::json!({"pid": std::process::id(), "argv": argv, "domain": domain, "history_from": history_from,
+                                      "cold": cold, "warm": self.trace.warm, "skip_clear": self.trace.skip_clear, "clock_start": started, "clock_end": ended,
+                                      "reference_cpu_seconds": ended - started, "points": self.trace.points});
+        use std::io::Write as _;
+        let mut file = std::fs::OpenOptions::new().create(true).append(true).open(path).map_err(|e| e.to_string())?;
+        writeln!(file, "{line}").map_err(|e| e.to_string())
+    }
 }
