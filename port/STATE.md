@@ -213,3 +213,8 @@ Package 3.
   computing it in dfb169e; values equal, only the clock differs); a read of the other three programs for work that one language does and the other does not; the run sheet's next version;
   a controller that accepts a Rust plan.
 - 20:57: the owner's five questions on timing in Rust are answered (review folder, TIMING_NEEDS_20261220.md). Waiting for three decisions: the IPF + RTS timing build, the kind of window the controller runs, how check 1b runs.
+- 23:32: the four programs were compared line by line for work that one language does and the other does not (review folder, WORK_DIFFERENCES_20261220.md). A timing build of IPF + RTS is on the local branch
+  timing-ipf, on top of 16bc63c: dbbb3d3 drops the advance that was thrown away; 5adc145 also orders each belief once and clears the digests at a cold start. Binaries and sums are in the review folder
+  (bin_20261220/). Neither has run on a task of the study; that waits for the departure on timing. Equality with release 11 is still to be shown on Wumpus. The process CPU clock moves in steps of 4 ms.
+  Waiting for the owner: which of the two builds, whether our planner's skipped hashing is only stated, a rule for short decisions. Next: the controller for a window of Rust programs, then the run sheet's
+  next version with the new commit.
