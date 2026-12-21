@@ -208,3 +208,7 @@ Package 3.
   memos), written into the row only on request, with a Python wrapper for the comparison; in a binary of its own, never the one that makes accuracy rows. Then a check of the episodes at full length.
   Refused options that older results used: ladder, count-work, modeled-exact, profile-off and the other switches, the published variant of I-NTMCP, digest-only, shared horizon. No code
   at all: episodes with a planner on both sides, exact replays and gain curves, grids of chosen beliefs. Start no list, take no rust/.lock, run nothing of the gate.
+- 20:47: the counter of the model's calls is dropped; nothing of it was written. The cost axis stays the CPU time of a decision, now to be measured on the Rust programs. What that needs is
+  in the review folder (TIMING_RUST_NEEDS_20261220.md). Next, once the owner has decided: a timing build of IPF + RTS without the advance that rts.rs computes and throws away (Python stopped
+  computing it in dfb169e; values equal, only the clock differs); a read of the other three programs for work that one language does and the other does not; the run sheet's next version;
+  a controller that accepts a Rust plan.
