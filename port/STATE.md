@@ -197,3 +197,9 @@ Package 3.
   main loop); setpriv --pdeathsig in the launch shell; own samples at release and end; a cause for an invalid row; paths taken from the controller's own folder, for the rehearsal; tests of both
   phases of a lost belief for every method; then FORMATS.md, CHANGES.md, sums, delivery.
   Known: WSL's own init drops the page cache by itself (kernel log), so the setting must change before the rehearsal, or the rule on drop counts.
+- 20:33: version 8 of the timing controller is delivered to the review folder (timing_v8/, a row in its log), built to the owner's rulings 1 to 42. New since 18:26: the line that bars every
+  further start, a closing that goes on where it was cut off, the clean hour, the watchdog, a program that dies with its controller, the controller's own cache drop, the rehearsal with its
+  planter and task builder, tests of both phases of a lost belief. Tests on the delivered bytes: 133 of 133 (356 planted records in one of them), builder 93 of 93, phases 39 of 39.
+  No real key ran under it, and the real cache drop was never called: both belong to the rehearsal. The working copy is rust/target/held/timing_v8/ (ignored by git);
+  a delivered folder is never edited, a change goes into a new one. The test runner there runs all parts side by side in about 100 s.
+  Next: the findings of both readers. The run sheet, version 4, stays on hold until the owner says otherwise. Start no list and take no rust/.lock while another list holds it.
