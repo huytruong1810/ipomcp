@@ -94,6 +94,11 @@ pub fn reset() {
     STORE.with(|store| *store.borrow_mut() = Store::default());
 }
 
+/// `belief_digest.cache_clear()` (`SolverBank.clear_caches`): a cold decision computes its digests again. Content ids stay.
+pub fn forget_digests() {
+    STORE.with(|store| store.borrow_mut().digests.clear());
+}
+
 /// The frame of (agent, level, physics), one object per triple.
 pub fn frame(agent: usize, level: usize, physics: &Rc<dyn Physics>) -> Rc<Frame> {
     STORE.with(|store| {

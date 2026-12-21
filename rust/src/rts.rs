@@ -32,6 +32,9 @@ pub struct Rts {
     updates: FxHashMap<Key, Posterior>,
     policies: FxHashMap<u32, Rc<[(usize, f64)]>>,
     rewards: FxHashMap<u32, Rc<[f64]>>,
+    /// `SolverBank.ordered_mass`: the canonical order of a belief's atoms, computed once per belief. The indices hold for the object they were
+    /// taken from, so it is kept beside them: an equal belief that lists its atoms in another order is a separate object.
+    orders: FxHashMap<u32, (Rc<belief::Belief>, Rc<[usize]>)>,
     /// `stable_value(settings)`, compact.
     settings: String,
 }
@@ -71,6 +74,7 @@ impl Rts {
             updates: FxHashMap::default(),
             policies: FxHashMap::default(),
             rewards: FxHashMap::default(),
+            orders: FxHashMap::default(),
             settings,
         }
     }
@@ -135,7 +139,21 @@ impl Rts {
         self.updates.clear();
         self.policies.clear();
         self.rewards.clear();
+        self.orders.clear();
         self.exact.forget();
+        belief::forget_digests();
+    }
+
+    /// `SolverBank.ordered_mass(belief)`, as indices into the belief's atoms.
+    fn ordered(&mut self, b: &Rc<belief::Belief>) -> Rc<[usize]> {
+        if let Some((kept, order)) = self.orders.get(&b.cid)
+            && Rc::ptr_eq(kept, b)
+        {
+            return order.clone();
+        }
+        let order: Rc<[usize]> = belief::canonical_and_digest(b).0.into();
+        self.orders.insert(b.cid, (b.clone(), order.clone()));
+        order
     }
 
     fn rng(&self, labels: &str) -> PyRandom {
@@ -294,10 +312,10 @@ impl Rts {
         let physics = self.physics.clone();
         let me = model.frame.agent;
         let b = model.belief.clone().unwrap();
-        let (order, _) = belief::canonical_and_digest(&b);
+        let order = self.ordered(&b);
         let total = fsum(order.iter().map(|&k| b.mass[k].2));
         let mut law: IndexMap<u32, f64> = IndexMap::new();
-        for &k in &order {
+        for &k in order.iter() {
             let (state, opponent, w) = &b.mass[k];
             let other = opponent.frame.agent;
             let policy = self.action_distribution(opponent)?;
@@ -324,7 +342,7 @@ impl Rts {
         let physics = self.physics.clone();
         let me = model.frame.agent;
         let b = model.belief.clone().unwrap();
-        let (order, _) = belief::canonical_and_digest(&b);
+        let order = self.ordered(&b);
         let weights: Vec<f64> = order.iter().map(|&k| b.mass[k].2).collect();
         let mut chosen: Vec<u32> = Vec::new();
         for i in rng.choices(&weights, self.samples) {
