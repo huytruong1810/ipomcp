@@ -212,3 +212,4 @@ Package 3.
   in the review folder (TIMING_RUST_NEEDS_20261220.md). Next, once the owner has decided: a timing build of IPF + RTS without the advance that rts.rs computes and throws away (Python stopped
   computing it in dfb169e; values equal, only the clock differs); a read of the other three programs for work that one language does and the other does not; the run sheet's next version;
   a controller that accepts a Rust plan.
+- 20:57: the owner's five questions on timing in Rust are answered (review folder, TIMING_NEEDS_20261220.md). Waiting for three decisions: the IPF + RTS timing build, the kind of window the controller runs, how check 1b runs.
