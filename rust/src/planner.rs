@@ -13,8 +13,9 @@ use serde_json::{Map, Value as J};
 
 use crate::belief::{self, Ctx, Error, FilterState, Model};
 use crate::exact::TIE_TOLERANCE;
-use crate::num::{argmax, fsum, max, min, pow};
+use crate::num::{argmax, float_hex, fsum, max, min, pow};
 use crate::physics::Physics;
+use crate::rng::PyRandom;
 use crate::run::{action_map, cpu_seconds, greedy_policy, loss, row_head, Args, Problem, GAMMA};
 
 /// `max(iterable)` of Python: the first of equal values.
@@ -286,6 +287,8 @@ struct PolicyEntry {
 /// The solver bank of one decision: the filter, the integrals, the modeled policies and the frontier tables.
 pub struct Bank {
     physics: Rc<dyn Physics>,
+    /// DIAGNOSTIC (P1): the seed of `search_seed`.
+    seed: i64,
     depth: usize,
     gamma: f64,
     filter: FilterState,
@@ -430,6 +433,7 @@ impl Bank {
         let frontier = [frontier(0), frontier(1)];
         Bank {
             physics,
+            seed: 0,
             depth,
             gamma: GAMMA,
             filter,
@@ -724,6 +728,25 @@ impl Bank {
         belief::forget_digests();
     }
 
+    /// DIAGNOSTIC (P1), never timed as a method: what `_tree(model, simulations)` of Python does before every search. The digest of the
+    /// belief, the digest of [seed, agent, level, belief, settings] with the settings of `seed_config`, and one generator. Nothing reads it.
+    fn new_tree(&self, model: &Rc<Model>) -> Tree {
+        let config = self.config_of(model);
+        let settings = format!(
+            "[\"dict\",[[\"config\",[\"dict\",[[\"depth\",{}],[\"exact_tail\",true],[\"exploration\",[\"float\",\"{}\"]],[\"gamma\",[\"float\",\"{}\"]],[\"lazy_expansion\",true],[\"leaf_eval\",\"bound\"],[\"modeled_simulations\",{}],[\"outcome\",\"gap\"],[\"prune\",true],[\"root_rule\",\"open\"],[\"selection\",\"iemax\"],[\"simulations\",{}]]]],[\"planner\",\"I-POMCP\"],[\"simulations\",{}]]]",
+            self.depth,
+            float_hex(1.0),
+            float_hex(self.gamma),
+            config.modeled_simulations,
+            config.simulations,
+            config.simulations
+        );
+        let digest = belief::digest_of(model.belief.as_ref().unwrap());
+        let text = format!("[{},\"{}\",{},\"{digest}\",{settings}]", self.seed, ["i", "j"][model.frame.agent], model.frame.level);
+        std::hint::black_box(PyRandom::from_text(&belief::digest_text(&text)));
+        Tree::new(model.clone())
+    }
+
     fn config_of(&self, model: &Model) -> Config {
         if (model.frame.agent, model.frame.level) == self.top { self.own } else { self.lower }
     }
@@ -738,7 +761,7 @@ impl Bank {
         }
         let plan = self.plan(model.frame.agent);
         let cap = config.modeled_simulations;
-        let mut tree = Tree::new(model.clone());
+        let mut tree = self.new_tree(model);
         let mut checkpoints = Vec::new();
         let mut size = pilot;
         while size < cap {
@@ -1436,7 +1459,8 @@ impl Planner {
         }
         let own = Config { simulations: budget, modeled_simulations: cap, pilot: None };
         let lower = Config { simulations: cap, modeled_simulations: cap, pilot: Some(50.min(cap)) };
-        let bank = Bank::new(physics.clone(), horizon, filter, own, lower, (0, level));
+        let mut bank = Bank::new(physics.clone(), horizon, filter, own, lower, (0, level));
+        bank.seed = seed;
         let model = build(&bank, &physics, level).map_err(|e| e.to_string())?;
         Ok(Planner { bank, model, root_searches: Vec::new() })
     }
@@ -1468,7 +1492,7 @@ impl Planner {
         }
         let plan = self.bank.plan(0);
         let (scores, tree) = loop {
-            let mut tree = Tree::new(model.clone());
+            let mut tree = self.bank.new_tree(&model);
             let scores = self.bank.grow(&plan, &mut tree, self.bank.own.simulations)?;
             // `_count_root`
             let (_, settled) = decision_policy(&scores)?;
