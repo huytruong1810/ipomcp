@@ -189,3 +189,11 @@ Package 3.
 - 10:09: the order changed again: the timing controller, version 8, first; version 4 of the sheet's scripts stays written and untested until the owner says otherwise. New points of the owner
   (16 and following of the rulings) are to come: attempts, final accounting, one bound order, stops with a deadline, and a window that goes on after a restart of the machine. Do not
   build ahead of them. Meanwhile, once the chain's events file has a closing line and not between 11:55 and about 12:10: run the tests of the draft as it stands.
+- 18:26: version 8 of the timing controller is rewritten to the owner's rulings 16 to 26: one ledger for the window (each key gets one FINAL before the next START), the plan's
+  builder with one total order, new fixtures, harness and window tests. All pass (82 of 82, 284 planted records among them; builder 85 of 85). NOT delivered: both reviews asked for changes
+  and the owner has added rulings 27 to 31. The answer to every finding, with nine open rulings, is in the review folder (TIMING_V8_FINDINGS_20261220.md). FORMATS.md and CHANGES.md
+  in the copy are still the old draft's. Copy of the code: rust/target/held/timing_v8/ (ignored by git).
+  Next, once the owner has ruled: a CLOSE line that bars every further start; a closing that goes on where it was interrupted; the clean hour; a watchdog (180 s, answered only by the
+  main loop); setpriv --pdeathsig in the launch shell; own samples at release and end; a cause for an invalid row; paths taken from the controller's own folder, for the rehearsal; tests of both
+  phases of a lost belief for every method; then FORMATS.md, CHANGES.md, sums, delivery.
+  Known: WSL's own init drops the page cache by itself (kernel log), so the setting must change before the rehearsal, or the rule on drop counts.
