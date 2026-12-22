@@ -1,0 +1,176 @@
+//! The tables of the published branch and bound over physical states (JAIR 59, section 5.1): the lower values of all fixed sequences of own actions,
+//! and both tables as printed. They are made like those of `state_tables.rs`: every entry once, when it is first needed, and without products that
+//! cannot change it. A table of sequences holds n^r entries for each state with r steps to go.
+
+use std::rc::Rc;
+
+use indexmap::IndexMap;
+use rustc_hash::FxHashMap;
+
+use super::super::state_tables::{largest, Later, Side};
+use crate::num::{fsum, max, min, pow};
+use crate::physics::Physics;
+
+/// Lower values of all sequences of own actions from one state. The first action has the highest place: entry `a * n^(r - 1) + rest` begins with `a`.
+pub struct Lines {
+    pub all: Rc<[f64]>,
+    /// By first action the best of them: all that a mass at this state alone needs.
+    pub best: Rc<[f64]>,
+}
+
+impl Lines {
+    fn new(n: usize, all: Vec<f64>) -> Rc<Lines> {
+        let best = if all.len() < n { all.clone() } else { all.chunks_exact(all.len() / n).map(|x| largest(x.iter().copied())).collect() };
+        Rc::new(Lines { all: all.into(), best: best.into() })
+    }
+}
+
+/// The two tables as printed, at one state: lower values of all sequences, upper values by first action and the best of them.
+pub struct Printed {
+    pub low: Rc<Lines>,
+    pub high: Rc<[f64]>,
+    best: f64,
+}
+
+/// One own action at one state as printed: the extremes of the reward and of every single probability, each over all actions of the other agent.
+struct Extremes {
+    worst: f64,
+    best: f64,
+    /// The smallest probabilities of the next states, where they are not zero, and their sum over states that end the episode.
+    least: Vec<(u32, f64)>,
+    least_ended: f64,
+    /// The largest probabilities of the next states times the largest likelihoods of the observations there, and the sum over the end.
+    most: Later,
+    most_ended: f64,
+}
+
+pub struct Published {
+    /// Taken off every reward, also off the zeros after the end of an episode, before the printed tables are made.
+    pub shift: f64,
+    lines: FxHashMap<(usize, u32, bool), Rc<Lines>>,
+    extremes: FxHashMap<u32, Rc<Vec<Extremes>>>,
+    printed: FxHashMap<(usize, u32), Rc<Printed>>,
+    pub made: u64,
+}
+
+impl Published {
+    pub fn new(shift: f64) -> Published {
+        Published { shift, lines: Default::default(), extremes: Default::default(), printed: Default::default(), made: 0 }
+    }
+
+    /// All sequences of `r` own actions from `state`, against the worst action of the other agent at every step or, `known`, against level 0's law.
+    pub fn lines(&mut self, side: &mut Side, r: usize, state: u32, known: bool) -> Rc<Lines> {
+        if let Some(x) = self.lines.get(&(r, state, known)) {
+            return x.clone();
+        }
+        let n = side.n;
+        let x = if r == 0 {
+            Lines::new(n, vec![0.0])
+        } else if r == 1 {
+            let rewards = side.rewards(state, known);
+            Lines::new(n, rewards.chunks(rewards.len() / n).map(|x| x.iter().copied().fold(f64::INFINITY, min)).collect())
+        } else {
+            let rest = n.pow(r as u32 - 1);
+            let mut all = vec![f64::INFINITY; n * rest];
+            for (a, row) in all.chunks_exact_mut(rest).enumerate() {
+                for (reward, law) in side.moves(state, a, known) {
+                    let next: Vec<(f64, Rc<Lines>)> = law.iter().map(|&(s, p)| (p, self.lines(side, r - 1, s, known))).collect();
+                    self.made += (rest * next.len()) as u64;
+                    let reward = reward - side.pad(r);
+                    for (k, x) in row.iter_mut().enumerate() {
+                        let later = if let [(p, v)] = &next[..] { p * v.all[k] } else { fsum(next.iter().map(|(p, v)| p * v.all[k])) };
+                        *x = min(*x, reward + side.gamma * later);
+                    }
+                }
+            }
+            Lines::new(n, all)
+        };
+        self.lines.insert((r, state, known), x.clone());
+        x
+    }
+
+    fn extremes(&mut self, side: &Side, physics: &Rc<dyn Physics>, state: u32) -> Rc<Vec<Extremes>> {
+        if let Some(x) = self.extremes.get(&state) {
+            return x.clone();
+        }
+        let joint = |a: usize, b: usize| if side.agent == 0 { [a, b] } else { [b, a] };
+        let each = (0..side.n).map(|a| {
+            let (mut worst, mut best) = (f64::INFINITY, f64::NEG_INFINITY);
+            let mut to: IndexMap<u32, Vec<f64>> = IndexMap::new();
+            for b in 0..side.others {
+                let law = physics.transition(state, joint(a, b));
+                let reward = fsum(law.iter().map(|t| t.p * t.r[side.agent]));
+                (worst, best) = (min(worst, reward), max(best, reward));
+                for t in law.iter() {
+                    to.entry(t.to).or_insert_with(|| vec![0.0; side.others])[b] += t.p;
+                }
+            }
+            let (mut least, mut least_ended, mut most_ended, mut rows) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+            for (s, p) in to {
+                let (smallest, most) = (p.iter().copied().fold(f64::INFINITY, min), largest(p.iter().copied()));
+                if physics.terminal(s) {
+                    least_ended.push(smallest);
+                    most_ended.push(most);
+                    continue;
+                }
+                if smallest > 0.0 {
+                    least.push((s, smallest));
+                }
+                // The largest likelihood over all actions of the other agent, whether they lead to this state or not.
+                let mut seen: IndexMap<u32, f64> = IndexMap::new();
+                for b in 0..side.others {
+                    for &(o, l) in physics.observe(s, joint(a, b), side.agent).iter() {
+                        let x = seen.entry(o).or_insert(0.0);
+                        *x = max(*x, l);
+                    }
+                }
+                self.made += seen.len() as u64;
+                rows.extend(seen.into_iter().map(|(o, l)| (o, s, most * l)));
+            }
+            Extremes { worst, best, least, least_ended: fsum(least_ended), most: Later::new(rows, &[]), most_ended: fsum(most_ended) }
+        });
+        let x = Rc::new(each.collect::<Vec<_>>());
+        self.extremes.insert(state, x.clone());
+        x
+    }
+
+    pub fn printed(&mut self, side: &mut Side, physics: &Rc<dyn Physics>, r: usize, state: u32) -> Rc<Printed> {
+        if let Some(x) = self.printed.get(&(r, state)) {
+            return x.clone();
+        }
+        let (n, gamma) = (side.n, side.gamma);
+        let (mut low, mut high) = (Vec::new(), Vec::new());
+        if r == 0 {
+            (low, high) = (vec![0.0], vec![0.0; n]);
+        } else {
+            let ended = self.ended(r - 1, gamma);
+            for x in self.extremes(side, physics, state).iter() {
+                if r == 1 {
+                    low.push(x.worst - self.shift);
+                    high.push(x.best - self.shift);
+                    continue;
+                }
+                let next: Vec<(f64, Rc<Printed>)> = x.least.iter().map(|&(s, p)| (p, self.printed(side, physics, r - 1, s))).collect();
+                let rest = n.pow(r as u32 - 1);
+                self.made += (rest * next.len()) as u64;
+                for k in 0..rest {
+                    low.push(x.worst - self.shift + gamma * fsum(next.iter().map(|(p, v)| p * v.low.all[k]).chain([x.least_ended * ended])));
+                }
+                let (best, products) = x.most.best(0.0, |s| {
+                    let v = self.printed(side, physics, r - 1, s);
+                    (v.high.clone(), v.best)
+                });
+                self.made += products;
+                high.push(x.best - self.shift + gamma * (best + x.most_ended * ended));
+            }
+        }
+        let x = Rc::new(Printed { low: Lines::new(n, low), best: largest(high.iter().copied()), high: high.into() });
+        self.printed.insert((r, state), x.clone());
+        x
+    }
+
+    /// The value of the zeros of `r` steps after the end of an episode, once the shift has been taken off.
+    pub fn ended(&self, r: usize, gamma: f64) -> f64 {
+        -self.shift * fsum((0..r).map(|k| pow(gamma, k as f64)))
+    }
+}
