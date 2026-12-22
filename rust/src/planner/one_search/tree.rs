@@ -1339,6 +1339,7 @@ impl Minds {
             }
         }
         t.past.check()?;
+        self.check_rows(t)?;
         for (&(x, b), plans) in t.plans.iter().filter(|_| !Self::waits(t)) {
             self.check_plans(t, plans, x, b)?;
         }

@@ -322,6 +322,33 @@ impl Minds {
         }
     }
 
+    /// Rows of the past that are held to belong to the present plans of agent i are those that a new start finds for these plans.
+    #[cfg(test)]
+    pub(super) fn check_rows(&mut self, t: &Tree) -> Result<(), String> {
+        let Some((x, b)) = t.past.pair.filter(|_| Self::waits(t)) else { return Ok(()) };
+        let (others, near) = (self.side[t.agent].others, 1e-10 * self.largest[t.agent]);
+        let mut copy = t.clone();
+        copy.past.ahead.clear();
+        for upper in [false, true] {
+            if t.past.weighed[upper as usize] != Some(t.below[if upper { b } else { x }]) {
+                continue;
+            }
+            for &(_, k) in t.past.waiting.iter().filter(|w| !t.past.new[upper as usize].contains(&w.1)) {
+                let late = t.past.late(k).expect("mass that waits");
+                let mut row = vec![0.0; others];
+                for &(s, w) in &late.mass {
+                    let ahead = self.ahead(&mut copy, late.since, x, b, s, upper);
+                    row.iter_mut().zip(ahead.iter()).for_each(|(v, d)| *v += w * d);
+                }
+                let kept = &(if upper { &late.up } else { &late.lo })[others..];
+                if row.iter().zip(kept).any(|(v, w)| (v - w).abs() > near) {
+                    return Err(format!("the past {k}, {} steps ago, is weighed as {kept:?} for {x} and {b}, and as {row:?} after a new start", late.since));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// While mass waits in the past: the margins of the leader and its rival are computed for the present plans, until those that lead by
     /// what is proven so far are up to date. At first every margin is computed once.
     pub fn freshen(&mut self, t: &mut Tree, one: bool) {
