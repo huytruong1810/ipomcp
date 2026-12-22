@@ -12,8 +12,8 @@ use crate::domains::Joint;
 use crate::exact::{build, Exact};
 
 const LADDER: [&str; 9] = ["bb", "s1", "s1r", "s2", "s3", "s4", "s5", "planner-timed", "planner"];
-const OTHERS: [&str; 10] =
-    ["bb-repeat", "bb-shifted", "bb-early", "bb-early-sequences", "bb-apart", "hsvi", "hsvi-sequences", "hsvi-early", "hsvi-apart", "exact"];
+const OTHERS: [&str; 11] =
+    ["bb-repeat", "bb-shifted", "bb-early", "bb-early-sequences", "bb-early-free", "bb-apart", "hsvi", "hsvi-sequences", "hsvi-early", "hsvi-apart", "exact"];
 
 // ---------------------------------------------------------------- problems
 
@@ -220,6 +220,10 @@ fn check(case: &Case, methods: &[&str], deep: bool) -> bool {
             }
         }
         check_laws(case, &e, &t, &mut exact, &what, deep);
+    }
+    // A free table changes the search in nothing.
+    if let (Some(x), Some(y)) = (rows.get("bb-early-free"), rows.get("bb-early-sequences")) {
+        assert_eq!(x, y, "{}: a free table", case.name);
     }
     // The timed program does the same with fewer products.
     if let (Some(x), Some(y)) = (rows.get("planner-timed"), rows.get("planner")) {
@@ -865,7 +869,7 @@ fn lookups_again(e: &Engine, start: &Rc<Model>) -> u64 {
     }
     let entries = |agent: usize, r: usize, mass: &BTreeSet<(u32, bool)>| -> usize {
         let n = e.physics.n_actions(agent);
-        let low = if e.rules.sequences && mass.len() > 1 { n.pow(r as u32) } else { n };
+        let low = if e.rules.sequences && !e.rules.free && mass.len() > 1 { n.pow(r as u32) } else { n };
         mass.len() * if r == 1 && mass.iter().all(|x| x.1) { n } else { low + n }
     };
     let mut looks = 0;

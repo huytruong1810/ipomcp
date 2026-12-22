@@ -13,6 +13,7 @@
 //!   is at most epsilon.
 //! - `bb-early`, `hsvi-early`: the same with the best end that they can have. A search ends as soon as what is asked is known: at i's root when the
 //!   largest lower value is at least the upper value of every other action, at a model of j when its set of best actions is known.
+//!   `bb-early-free` is a floor and no method: the published table is counted as if it cost nothing (`Rules::free`).
 //! - `s1` to `s5`, `planner`: the ladder, each step on top of the one before (`Rules::named`). The last is our planner with exact beliefs, as it was at
 //!   commit 90bdba5; `planner-timed` is the one of the timed program, which leaves out products that nothing asks for.
 //! - `exact`: the exact solver of `exact.rs` with its products counted.
@@ -65,6 +66,9 @@ pub struct Rules {
     tables: Tables,
     /// The lower table holds every fixed sequence of own actions, as published, else only one action repeated, as in our planner.
     sequences: bool,
+    /// The table of sequences is counted as if it cost nothing and had one line for each first action: a floor for whatever could be done to make this
+    /// table smaller, and no program that could exist.
+    free: bool,
     /// The first step of a new history's bounds uses j's modeled actions, else the tables cover it like every later step.
     modeled_step: bool,
     /// A round follows the one observation with the largest weighted gap, else all of them.
@@ -102,6 +106,7 @@ impl Rules {
             exact_models: false,
             tables: Tables::Joint,
             sequences: true,
+            free: false,
             modeled_step: false,
             one_branch: false,
             late_beliefs: false,
@@ -128,6 +133,7 @@ impl Rules {
             "bb-whole" => Rules { drop: false, ..bb },
             "bb-early" => Rules { sequences: false, early: true, ..bb },
             "bb-early-sequences" => Rules { early: true, ..bb },
+            "bb-early-free" => Rules { early: true, free: true, ..bb },
             "s1" => s1,
             "s1r" => s1r,
             "s2" => s2,
@@ -696,10 +702,10 @@ impl Engine {
         // At the last step against level 0's law both tables hold the expected reward.
         let same = r == 1 && !self.rules.habits && mass.iter().all(|x| x.0.1);
         let bounds = if same { lows.map(|x| (x, x)).collect() } else { lows.enumerate().map(|(a, x)| (x, fsum(rows.iter().map(|x| x.0 * x.2[a])) - back)).collect() };
-        let looks = rows.iter().map(|x| x.1.len() + if same { 0 } else { n }).sum::<usize>() as u64;
+        let looks = rows.iter().map(|x| if self.rules.free { n } else { x.1.len() } + if same { 0 } else { n }).sum::<usize>() as u64;
         self.work[level].lookups += looks;
         self.looks += looks;
-        self.read(level, sums.len());
+        self.read(level, if self.rules.free { 0 } else { sums.len() });
         self.check()?;
         Ok(bounds)
     }
@@ -1123,7 +1129,8 @@ impl Engine {
 
     fn tables(&self) -> u64 {
         if !self.rules.habits {
-            return self.averaging + self.side.iter().map(|x| x.table_products()).sum::<u64>() + self.published.iter().map(|x| x.made).sum::<u64>();
+            let sequences = if self.rules.free { 0 } else { self.published.iter().map(|x| x.made).sum::<u64>() };
+            return self.averaging + self.side.iter().map(|x| x.table_products()).sum::<u64>() + sequences;
         }
         let mut products = 0;
         for (agent, f) in self.base.frontier.iter().enumerate() {
