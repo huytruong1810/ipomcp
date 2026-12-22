@@ -77,6 +77,12 @@ impl Past {
         self.waiting.iter().map(|w| self.late(w.1).expect("mass that waits"))
     }
 
+    /// The same in the order of their arrival.
+    #[cfg(test)]
+    pub fn in_order(&self) -> impl Iterator<Item = &Late> {
+        self.late.iter().filter_map(|late| late.as_deref())
+    }
+
     /// The item of the first one.
     pub fn first(&self) -> Option<u32> {
         self.waiting().next().map(|late| late.item)
@@ -167,7 +173,10 @@ impl Minds {
         };
         let Item { done, version, .. } = self.items[item as usize];
         if !done {
-            let place = t.places.entry(item).or_insert_with(|| Place { version, ..Place::default() });
+            let place = t.places.entry(item).or_insert_with(|| Place { version, r: usize::MAX, ..Place::default() });
+            if std::mem::take(&mut place.r) > 0 {
+                t.apart.push(item);
+            }
             if !place.late.contains(&k) {
                 place.late.push(k);
             }
@@ -200,7 +209,8 @@ impl Minds {
         let item = &self.items[late.item as usize];
         let ends = |row: usize| (extremes(|k| late.lo[row * others + k], item).0, extremes(|k| late.up[row * others + k], item).1);
         let (chance, part) = (ends(0), ends(1));
-        t.news.stirred.push(late.item);
+        t.news.late.push(late.item);
+        t.news.stirred += 1;
         if item.done {
             t.past.ready.insert((Reverse(late.since), k));
         }
@@ -246,7 +256,8 @@ impl Minds {
         t.past.waiting.remove(&(Reverse(since), k));
         t.past.ready.remove(&(Reverse(since), k));
         self.counts.reads[t.level] += (8 + t.past.add_up()) as u64;
-        t.news.stirred.push(item);
+        t.news.late.push(item);
+        t.news.stirred += 1;
         for (next, mass) in after {
             self.arrive_late(t, since - 1, next, merged(mass, Vec::new()))?;
         }

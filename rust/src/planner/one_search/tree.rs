@@ -28,7 +28,7 @@ mod plans;
 pub use alone::{reached, Claim};
 use joint::Flow;
 use past::Past;
-use plans::{News, Plans};
+use plans::{News, Plans, Widths};
 
 /// The mass of one item at one history.
 #[derive(Clone)]
@@ -112,6 +112,11 @@ pub struct Node {
     sums: Vec<Sum>,
     /// How many settled entries wait under each own action.
     settled: Vec<u32>,
+    /// Once the history has been in a plan: the entries whose part has changed since, and by the action there the widths of the open masses.
+    stirred: Option<Vec<u32>>,
+    /// The history that this one is a copy of, and how long its list of changes was then.
+    copied: Option<(u32, usize)>,
+    widths: Vec<(usize, Widths)>,
     /// For the checks: the changes since the sums were right, and how wrong they are, by `Minds::skew`.
     #[cfg(test)]
     wrong: (usize, f64),
@@ -147,6 +152,9 @@ impl Node {
             gaps: Vec::new(),
             sums: vec![Sum::default(); 4 * n + if root { n * n } else { 0 }],
             settled: vec![0; n],
+            stirred: None,
+            copied: None,
+            widths: Vec::new(),
             #[cfg(test)]
             wrong: (0, 0.0),
             acts: (0..n).map(|_| Act::default()).collect(),
@@ -212,6 +220,8 @@ fn differences(lower: u32, upper: u32, pairs: u32) -> impl Iterator<Item = (usiz
 #[derive(Clone, Default)]
 struct Place {
     version: u32,
+    /// The steps to go at its histories; 0 if it waits at several depths or in the past.
+    r: usize,
     histories: Vec<u32>,
     late: Vec<u32>,
 }
@@ -235,6 +245,10 @@ pub struct Tree {
     /// changed, nothing has for this search, and it goes on with the same work.
     again: Option<(usize, Vec<Work>)>,
     places: FxHashMap<u32, Place>,
+    /// The items that wait at several depths or in the past, or did.
+    apart: Vec<u32>,
+    /// Whether an upper end of an open part has ever been below the lower one: `Config::joint` can bring that about, or rounding.
+    crossed: bool,
     /// The histories to bring up to date, by their depth: the deepest first.
     heap: BinaryHeap<(usize, u32)>,
     /// How much of `Minds::changes` the bounds have taken over.
@@ -331,6 +345,8 @@ impl Minds {
             policies: 0,
             again: None,
             places: FxHashMap::default(),
+            apart: Vec::new(),
+            crossed: false,
             heap: BinaryHeap::new(),
             heard: self.changes.len(),
             plans: FxHashMap::default(),
@@ -428,10 +444,15 @@ impl Minds {
                 self.refresh(t, n, e as usize, (1 << own) - 1, (1 << own) - 1);
             }
             None => {
+                let r = node.r;
                 node.at.insert(item, node.entries.len() as u32);
                 self.enter(t, n, Entry { item, mass, passed: 0, up: up.into(), lo: lo.into(), flows: Vec::new(), alone: Box::default() });
                 if !done {
-                    t.places.entry(item).or_insert_with(|| Place { version, ..Place::default() }).histories.push(n);
+                    let place = t.places.entry(item).or_insert_with(|| Place { version, r, ..Place::default() });
+                    place.histories.push(n);
+                    if place.r != r && std::mem::take(&mut place.r) > 0 {
+                        t.apart.push(item);
+                    }
                 }
             }
         }
@@ -469,7 +490,10 @@ impl Minds {
         let entry = &node.entries[e];
         let item = &self.items[entry.item as usize];
         let actions = item.possible.count_ones() as usize;
-        t.news.stirred.push(entry.item);
+        t.news.stirred += 1;
+        if let Some(stirred) = &mut node.stirred {
+            stirred.push(e as u32);
+        }
         if item.done && std::mem::replace(&mut node.open[e], false) {
             node.settled.iter_mut().for_each(|s| *s += 1);
         }
@@ -482,6 +506,7 @@ impl Minds {
             let row = &entry.up[a * others..(a + 1) * others];
             ends[own + a] = if item.done { mean(row, item.possible) } else { extremes(|k| row[k], item).1 };
         }
+        t.crossed |= !item.done && (0..own).any(|a| ends[own + a] < ends[a]);
         read += (lower.count_ones() + upper.count_ones()) as usize * actions;
         if n == 0 && !item.done {
             // An item that is not settled plays by one law, the same whatever the agent does, so it is charged with the worst of its possible
@@ -491,6 +516,8 @@ impl Minds {
                 node.gaps[own * (own * e + x) + b] = extremes(|k| l[k] - u[k], item).0;
                 read += 2 * actions;
             }
+            let gap = |x: usize, b: usize| node.gaps[own * (own * e + x) + b];
+            t.crossed |= differences(lower, upper, pairs).any(|(x, b)| -gap(b, x) - gap(x, b) < 0.0);
         }
         read += node.count(e, lower, upper, pairs, Sum::add);
         if item.done {
@@ -657,6 +684,7 @@ impl Minds {
         let copy = t.nodes.len() as u32;
         let mut node = t.nodes[n as usize].clone();
         (node.above, node.whole, node.dirty, node.held) = (vec![from], None, 0, None);
+        node.copied = node.stirred.as_ref().map(|stirred| (n, stirred.len()));
         for (a, act) in node.acts.iter().enumerate() {
             act.kids.iter().enumerate().for_each(|(k, x)| t.nodes[x.1 as usize].above.push((copy, a, k)));
         }
@@ -666,6 +694,7 @@ impl Minds {
             }
         }
         self.counts.reads[t.level] += node.entries.iter().map(|e| 1 + e.mass.len()).sum::<usize>() as u64 + node.worst.len() as u64;
+        self.counts.reads[t.level] += (node.stirred.as_ref().map_or(0, Vec::len) + 2 * node.widths.len() * node.entries.len()) as u64;
         self.counts.reads[t.level] += node.acts.iter().map(|act| act.kids.len() + act.returns.values().map(|x| x.parts.len()).sum::<usize>()).sum::<usize>() as u64;
         t.nodes.push(node);
         t.nodes[from.0 as usize].acts[from.1].kids[from.2].1 = copy;
@@ -683,10 +712,10 @@ impl Minds {
         }
         Self::forget(t, n);
         // Nothing of it is kept but its place in the list: a search leaves more histories than it holds.
-        let gone = Node::new(t.nodes[n as usize].r, 0, false, Vec::new(), 0);
+        let gone = Node { copied: t.nodes[n as usize].copied, ..Node::new(t.nodes[n as usize].r, 0, false, Vec::new(), 0) };
         let node = std::mem::replace(&mut t.nodes[n as usize], gone);
         self.counts.reads[t.level] += (node.entries.len() + node.acts.iter().map(|act| act.kids.len()).sum::<usize>()) as u64;
-        t.news.stirred.extend(node.entries.iter().zip(&node.open).filter(|e| *e.1).map(|e| e.0.item));
+        t.news.stirred += node.open.iter().filter(|open| **open).count();
         for (a, act) in node.acts.iter().enumerate() {
             act.kids.iter().enumerate().for_each(|(k, x)| self.leave(t, x.1, (n, a, k)));
         }
@@ -915,6 +944,8 @@ impl Minds {
         if t.news.long() {
             // The plans are laid out again when they are needed.
             (t.news, t.plans) = Default::default();
+            t.nodes.iter_mut().for_each(|node| (node.stirred, node.copied, node.widths) = Default::default());
+            self.counts.reads[t.level] += t.nodes.len() as u64;
         }
         if changed != 0 {
             t.past.touch(changed);
@@ -1421,8 +1452,9 @@ impl Minds {
         }
         t.past.check()?;
         self.check_rows(t)?;
+        let mut copy = t.clone();
         for (&(x, b), plans) in t.plans.iter().filter(|_| !Self::waits(t)) {
-            self.check_plans(t, plans, x, b)?;
+            self.check_plans(&mut copy, plans, x, b)?;
         }
         self.counts = counts;
         Ok(())
