@@ -33,10 +33,9 @@ pub struct Printed {
     best: f64,
 }
 
-/// One own action at one state as printed: the extremes of the reward and of every single probability, each over all actions of the other agent.
+/// One own action at one state as printed: the extremes of every single probability, each over all actions of the other agent. Those of the reward are
+/// the smallest and the largest expected reward of `Side`.
 struct Extremes {
-    worst: f64,
-    best: f64,
     /// The smallest probabilities of the next states, where they are not zero, and their sum over states that end the episode.
     least: Vec<(u32, f64)>,
     least_ended: f64,
@@ -106,13 +105,9 @@ impl Published {
         }
         let joint = |a: usize, b: usize| if side.agent == 0 { [a, b] } else { [b, a] };
         let each = (0..side.n).map(|a| {
-            let (mut worst, mut best) = (f64::INFINITY, f64::NEG_INFINITY);
             let mut to: IndexMap<u32, Vec<f64>> = IndexMap::new();
             for b in 0..side.others {
-                let law = physics.transition(state, joint(a, b));
-                let reward = fsum(law.iter().map(|t| t.p * t.r[side.agent]));
-                (worst, best) = (min(worst, reward), max(best, reward));
-                for t in law.iter() {
+                for t in physics.transition(state, joint(a, b)).iter() {
                     to.entry(t.to).or_insert_with(|| vec![0.0; side.others])[b] += t.p;
                 }
             }
@@ -138,7 +133,7 @@ impl Published {
                 self.made += seen.len() as u64;
                 rows.extend(seen.into_iter().map(|(o, l)| (o, s, most * l)));
             }
-            Extremes { worst, best, least, least_ended: fsum(least_ended), most: Later::new(rows, &[]), most_ended: fsum(most_ended) }
+            Extremes { least, least_ended: fsum(least_ended), most: Later::new(rows, &[]), most_ended: fsum(most_ended) }
         });
         let x = Rc::new(each.collect::<Vec<_>>());
         self.extremes.insert(state, x.clone());
@@ -155,24 +150,28 @@ impl Published {
             (low, high) = (vec![0.0], vec![0.0; n]);
         } else {
             let ended = self.ended(r - 1, gamma);
-            for x in self.extremes(side, physics, state).iter() {
+            // At the last step the expected rewards are all that is asked for.
+            let extremes = if r == 1 { Default::default() } else { self.extremes(side, physics, state) };
+            for (a, rewards) in side.rewards(state, false).chunks(side.others).enumerate() {
+                let (worst, best) = (rewards.iter().copied().fold(f64::INFINITY, min), largest(rewards.iter().copied()));
                 if r == 1 {
-                    low.push(x.worst - self.shift);
-                    high.push(x.best - self.shift);
+                    low.push(worst - self.shift);
+                    high.push(best - self.shift);
                     continue;
                 }
+                let x = &extremes[a];
                 let next: Vec<(f64, Rc<Printed>)> = x.least.iter().map(|&(s, p)| (p, self.printed(side, physics, r - 1, s))).collect();
                 let rest = n.pow(r as u32 - 1);
                 self.made += (rest * next.len()) as u64;
                 for k in 0..rest {
-                    low.push(x.worst - self.shift + gamma * fsum(next.iter().map(|(p, v)| p * v.low.all[k]).chain([x.least_ended * ended])));
+                    low.push(worst - self.shift + gamma * fsum(next.iter().map(|(p, v)| p * v.low.all[k]).chain([x.least_ended * ended])));
                 }
-                let (best, products) = x.most.best(0.0, |s| {
+                let (later, products) = x.most.best(0.0, |s| {
                     let v = self.printed(side, physics, r - 1, s);
                     (v.high.clone(), v.best)
                 });
                 self.made += products;
-                high.push(x.best - self.shift + gamma * (best + x.most_ended * ended));
+                high.push(best - self.shift + gamma * (later + x.most_ended * ended));
             }
         }
         let x = Rc::new(Printed { low: Lines::new(n, low), best: largest(high.iter().copied()), high: high.into() });
