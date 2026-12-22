@@ -15,6 +15,8 @@
 //!   largest lower value is at least the upper value of every other action, at a model of j when its set of best actions is known.
 //! - `s1` to `s5`, `planner`: the ladder, each step on top of the one before (`Rules::named`). The last is our planner with exact beliefs.
 //! - `exact`: the exact solver of `exact.rs` with its products counted.
+//!
+//! The tables over physical states are those of `state_tables.rs` and `published.rs`; `planner` alone keeps the ones of our planner.
 
 use std::rc::Rc;
 
@@ -22,18 +24,21 @@ use indexmap::IndexMap;
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde_json::{json, Map, Value as J};
 
+use super::state_tables::Side;
 use super::{plausible_sets, pmax, tighten, Bank, Config, Plan, LEVEL0};
 use crate::belief::{self, Error, FilterState, Groups, Model};
 use crate::exact::{max_first, REFERENCE_BRANCHES, TIE_TOLERANCE};
-use crate::num::{argmax, fsum, max, min, pow};
+use crate::num::{argmax, fsum, max, min};
 use crate::physics::Physics;
 use crate::run::{greedy_policy, GAMMA};
 
 mod command;
+mod published;
 #[cfg(test)]
 mod tests;
 
 pub use command::main;
+use published::Published;
 
 type Law = Rc<[(usize, f64)]>;
 
@@ -140,11 +145,13 @@ struct Work {
     /// Products (state and model, other agent's action, next state, observation) by kind, as `COUNTS.md` of the prototype counts them: one for
     /// the reward of (atom, other's action) under an own action, one for each (next state, own observation, other's observation) after it.
     rows: [u64; 4],
-    /// Products of a history's mass over physical states with the tables. They do not grow with the nested belief and are kept apart.
-    table_products: u64,
+    /// Look-ups: products of a history's mass at one physical state with one entry of a table over physical states (of returns, or of the next
+    /// state and observation). They do not grow with the nested belief.
+    lookups: u64,
     /// Different models of this level in the beliefs formed one level up.
     met: FxHashSet<u32>,
-    /// Models whose actions were needed: settled by the bounds of their root alone, and the others.
+    /// Models whose actions were needed: those whose best actions the tables at their own belief already tell, and the others, in which the search
+    /// took at least one step.
     by_tables: u64,
     searched: u64,
     /// Of both, those that ended before a first round.
@@ -163,7 +170,7 @@ impl Work {
         let rows: Map<String, J> = KINDS.iter().zip(self.rows).map(|(k, n)| (k.to_string(), J::from(n))).collect();
         json!({"level": level, "models_met": self.met.len(), "models_by_tables": self.by_tables, "models_searched": self.searched, "rounds": self.rounds,
                "longest_search": self.longest, "histories": self.histories, "openings": self.openings, "beliefs": self.beliefs, "updates": self.updates,
-               "rows": self.rows.iter().sum::<u64>(), "rows_by_kind": rows, "table_products": self.table_products})
+               "rows": self.rows.iter().sum::<u64>(), "rows_by_kind": rows, "lookups": self.lookups})
     }
 }
 
@@ -236,20 +243,34 @@ pub struct Engine {
     horizon: usize,
     gamma: f64,
     rules: Rules,
-    /// The most products of nested beliefs that a decision may take.
+    /// The most products that a decision may take, look-ups and the making of tables included, and the most memory of the program in KiB.
     limit: u64,
+    memory: u64,
+    /// Products of nested beliefs, look-ups, and all products at the next reading of the memory.
     spent: u64,
+    looks: u64,
+    reading: u64,
     work: Vec<Work>,
     store: Store,
-    /// Our planner's bank, for its tables over physical states and its tolerances only.
+    /// Our planner's bank, for its tolerances and, with its habits, its tables over physical states.
     base: Bank,
     plans: [Plan; 2],
     uniform: [Law; 2],
     orders: [FxHashMap<u32, usize>; 2],
-    sequences: [FxHashMap<(usize, u32, bool), Rc<[f64]>>; 2],
-    printed: [FxHashMap<(usize, u32), Rc<(Vec<f64>, Vec<f64>)>>; 2],
-    /// Products that filled `printed`.
-    built: u64,
+    side: [Side; 2],
+    published: [Published; 2],
+    /// Laws of the next state and observation under an own action against level 0, made for first steps: products behind them.
+    averaged: [FxHashMap<(u32, usize), u64>; 2],
+    /// Products behind the tables that were there when the count began.
+    tables_before: u64,
+}
+
+/// What a new count forgets first: nothing; all but the tables over physical states; everything.
+#[derive(Clone, Copy, PartialEq)]
+enum Forget {
+    Nothing,
+    Beliefs,
+    Everything,
 }
 
 impl Engine {
@@ -266,25 +287,46 @@ impl Engine {
             gamma: GAMMA,
             rules,
             limit,
+            memory: u64::MAX,
             spent: 0,
+            looks: 0,
+            reading: 0,
             work: vec![Work::default(); level + 1],
             store: Store::default(),
             plans: [base.plan(0), base.plan(1)],
             base,
             uniform: [uniform(0), uniform(1)],
             orders: [order(0), order(1)],
-            sequences: Default::default(),
-            printed: Default::default(),
-            built: 0,
+            side: [0, 1].map(|agent| Side::new(&physics, agent, GAMMA, horizon)),
+            published: Self::published(&physics, rules),
+            averaged: Default::default(),
+            tables_before: 0,
             physics,
         }
+    }
+
+    fn published(physics: &Rc<dyn Physics>, rules: Rules) -> [Published; 2] {
+        [0, 1].map(|agent| Published::new(if rules.tables == Tables::Shifted { min(0.0, physics.reward_bounds(agent).0) } else { 0.0 }))
     }
 
     fn count(&mut self, level: usize, kind: usize, rows: u64) -> Result<(), Error> {
         self.work[level].rows[kind] += rows;
         self.spent += rows;
-        if self.spent > self.limit {
-            return Err(Error::Budget(format!("more than {} products", self.limit)));
+        self.check()
+    }
+
+    /// Ends the run at the limit of all products together or at the limit of memory.
+    fn check(&mut self) -> Result<(), Error> {
+        // The tables of our planner are counted at the end only.
+        let all = self.spent + self.looks + if self.rules.habits { 0 } else { self.table_making() };
+        if all > self.limit {
+            return Err(Error::Budget("products".into()));
+        }
+        if self.memory < u64::MAX && all >= self.reading {
+            self.reading = all + (1 << 20);
+            if resident_kib() > self.memory {
+                return Err(Error::Budget("memory".into()));
+            }
         }
         Ok(())
     }
@@ -508,144 +550,65 @@ impl Engine {
 
     // ------------------------------------------------------------ tables over physical states
 
-    /// Lower values of all sequences of `r` own actions from `state` against the worst action of j at every step. The first action has the highest
-    /// place: entry `a * n^(r - 1) + rest` starts with `a`.
-    fn sequences(&mut self, agent: usize, r: usize, state: u32, known: bool) -> Rc<[f64]> {
-        if r == 0 {
-            return Rc::new([0.0]);
-        }
-        if let Some(v) = self.sequences[agent].get(&(r, state, known)) {
-            return v.clone();
-        }
-        let physics = self.physics.clone();
-        let n = self.plans[agent].n;
-        let rest = n.pow(r as u32 - 1);
-        let mut out = vec![f64::INFINITY; n * rest];
-        for (a, row) in out.chunks_exact_mut(rest).enumerate() {
-            for b in self.base.frontier[agent].laws(&*physics, known) {
-                let kernel = self.base.frontier[agent].kernel(&*physics, state, a, b);
-                let nexts: Vec<(f64, Rc<[f64]>)> = kernel.alive.iter().map(|&(s, p)| (p, self.sequences(agent, r - 1, s, known))).collect();
-                for (k, slot) in row.iter_mut().enumerate() {
-                    let later = if let [(p, v)] = &nexts[..] { p * v[k] } else { fsum(nexts.iter().map(|(p, v)| p * v[k])) };
-                    *slot = min(*slot, kernel.reward + self.gamma * later);
-                }
-            }
-        }
-        let v: Rc<[f64]> = out.into();
-        self.sequences[agent].insert((r, state, known), v.clone());
-        v
-    }
-
-    /// The smallest reward of `agent` or 0, whichever is less: what `Tables::Shifted` takes off every step.
-    fn shift(&self, agent: usize) -> f64 {
-        if self.rules.tables == Tables::Shifted { min(0.0, self.physics.reward_bounds(agent).0) } else { 0.0 }
-    }
-
-    /// The tables as printed (section 5.1; Eq. 17), on shifted rewards: lower values of all sequences and upper values of all actions.
-    fn printed(&mut self, agent: usize, r: usize, state: u32) -> Rc<(Vec<f64>, Vec<f64>)> {
-        if r == 0 {
-            return Rc::new((vec![0.0], vec![0.0; self.plans[agent].n]));
-        }
-        if let Some(v) = self.printed[agent].get(&(r, state)) {
-            return v.clone();
-        }
-        let physics = self.physics.clone();
-        let (n, others, shift) = (self.plans[agent].n, physics.n_actions(1 - agent), self.shift(agent));
-        let ended = -shift * self.discounts(r - 1);
-        let (mut lows, mut highs) = (Vec::new(), Vec::new());
-        for a in 0..n {
-            let (mut worst, mut best) = (f64::INFINITY, f64::NEG_INFINITY);
-            let mut moves: IndexMap<u32, Vec<f64>> = IndexMap::new();
-            let mut seen: IndexMap<u32, IndexMap<u32, f64>> = IndexMap::new();
-            for b in 0..others {
-                let joint = joint(agent, a, b);
-                let law = physics.transition(state, joint);
-                let reward = fsum(law.iter().map(|t| t.p * t.r[agent]));
-                (worst, best) = (min(worst, reward), max(best, reward));
-                for t in law.iter() {
-                    moves.entry(t.to).or_insert_with(|| vec![0.0; others])[b] += t.p;
-                }
-            }
-            // The largest likelihood is taken over all actions of j, whether they lead to this state or not.
-            for &to in moves.keys().filter(|&&s| !physics.terminal(s)) {
-                for b in 0..others {
-                    for &(o, likelihood) in physics.observe(to, joint(agent, a, b), agent).iter() {
-                        let most = seen.entry(o).or_default().entry(to).or_insert(0.0);
-                        *most = max(*most, likelihood);
-                    }
-                }
-            }
-            let least = |s: u32| moves[&s].iter().copied().fold(f64::INFINITY, min);
-            let most = |s: u32| moves[&s].iter().copied().fold(0.0, max);
-            let over: Vec<u32> = moves.keys().copied().filter(|&s| physics.terminal(s)).collect();
-            let alive: Vec<(u32, Rc<(Vec<f64>, Vec<f64>)>)> = moves.keys().copied().filter(|&s| !physics.terminal(s)).map(|s| (s, self.printed(agent, r - 1, s))).collect();
-            self.built += (moves.len() * n.pow(r as u32 - 1) + n * seen.values().map(|to| to.len()).sum::<usize>()) as u64;
-            for k in 0..n.pow(r as u32 - 1) {
-                let later = fsum(alive.iter().map(|(s, v)| least(*s) * v.0[k]).chain(over.iter().map(|&s| least(s) * ended)));
-                lows.push(worst - shift + self.gamma * later);
-            }
-            let next = |s: u32| &alive.iter().find(|x| x.0 == s).unwrap().1.1;
-            let later = seen.values().map(|to| pmax((0..n).map(|k| fsum(to.iter().map(|(&s, l)| l * most(s) * next(s)[k])))));
-            highs.push(best - shift + self.gamma * fsum(later.chain(over.iter().map(|&s| most(s) * ended))));
-        }
-        let v = Rc::new((lows, highs));
-        self.printed[agent].insert((r, state), v.clone());
-        v
-    }
-
-    /// 1 + gamma + ... over `r` steps.
-    fn discounts(&self, r: usize) -> f64 {
-        fsum((0..r).map(|k| pow(self.gamma, k as f64)))
-    }
-
-    /// For every own action the best lower value that the table gives a mass with `r` steps to go: the best sequence that begins with it, or itself
-    /// repeated.
-    fn lower(&mut self, agent: usize, r: usize, mass: &Mass) -> Vec<f64> {
+    /// For every own action the bounds that the tables give a mass with `r` steps to go: of the best sequence that begins with it, or of repeating it,
+    /// and of everything that it can begin.
+    fn by_tables(&mut self, level: usize, agent: usize, r: usize, mass: &Mass) -> Result<Vec<(f64, f64)>, Error> {
         let (physics, n, gamma) = (self.physics.clone(), self.plans[agent].n, self.gamma);
-        if !self.rules.sequences {
-            let rows: Vec<(f64, Rc<[f64]>)> = mass.iter().map(|&((s, known), w)| (w, self.base.frontier[agent].alpha_lo(&*physics, gamma, r, s, known))).collect();
-            return (0..n).map(|a| fsum(rows.iter().map(|(w, v)| w * v[a]))).collect();
-        }
-        let back = self.shift(agent) * self.discounts(r);
-        let mut rows: Vec<(f64, f64, Rc<[f64]>)> = Vec::with_capacity(mass.len());
+        let alone = mass.len() == 1;
+        let mut shifted = Vec::new();
+        let mut rows: Vec<(f64, Rc<[f64]>, Rc<[f64]>)> = Vec::with_capacity(mass.len());
         for &((s, known), w) in mass {
-            if known || self.rules.tables == Tables::Joint {
-                rows.push((w, 0.0, self.sequences(agent, r, s, known)));
+            let (side, published) = (&mut self.side[agent], &mut self.published[agent]);
+            let (low, high) = if self.rules.habits {
+                let f = &mut self.base.frontier[agent];
+                (f.alpha_lo(&*physics, gamma, r, s, known), f.qbar(&*physics, gamma, r, s, known))
+            } else if !self.rules.sequences {
+                (side.repeated(r, s, known), side.best(r, s, known))
+            } else if known || self.rules.tables == Tables::Joint {
+                let lines = published.lines(side, r, s, known);
+                (if alone { &lines.best } else { &lines.all }.clone(), side.best(r, s, known))
             } else {
-                rows.push((w, back, self.printed(agent, r, s).0.as_slice().into()));
+                shifted.push(w);
+                let x = published.printed(side, &physics, r, s);
+                (if alone { &x.low.best } else { &x.low.all }.clone(), x.high.clone())
+            };
+            rows.push((w, low, high));
+        }
+        let back = if shifted.is_empty() { 0.0 } else { self.published[agent].ended(r, gamma) * fsum(shifted) };
+        let rest = rows[0].1.len() / n;
+        // With several sequences for each first action the best one is found by plain sums; its value is summed exactly.
+        let mut sums = vec![0.0; if rest > 1 { n * rest } else { 0 }];
+        if rest > 1 {
+            for (w, low, _) in &rows {
+                sums.iter_mut().zip(low.iter()).for_each(|(x, v)| *x += w * v);
             }
         }
-        let rest = n.pow(r as u32 - 1);
-        let mut total = vec![0.0; n * rest];
-        for (w, back, v) in &rows {
-            for (slot, x) in total.iter_mut().zip(v.iter()) {
-                *slot += w * (x + back);
-            }
-        }
-        // Chosen by plain sums; its value is summed exactly.
-        let best = total.chunks_exact(rest).enumerate().map(|(a, row)| a * rest + argmax(row.iter().copied()).unwrap());
-        best.map(|k| fsum(rows.iter().map(|(w, back, v)| w * (v[k] + back)))).collect()
+        let line = |a: usize| a * rest + if rest > 1 { argmax(sums[a * rest..(a + 1) * rest].iter().copied()).unwrap() } else { 0 };
+        let lows = (0..n).map(line).map(|k| fsum(rows.iter().map(|x| x.0 * x.1[k])) - back);
+        // At the last step against level 0's law both tables hold the expected reward.
+        let same = r == 1 && !self.rules.habits && mass.iter().all(|x| x.0.1);
+        let bounds = if same { lows.map(|x| (x, x)).collect() } else { lows.enumerate().map(|(a, x)| (x, fsum(rows.iter().map(|x| x.0 * x.2[a])) - back)).collect() };
+        let looks = rows.iter().map(|x| x.1.len() + if same { 0 } else { n }).sum::<usize>() as u64;
+        self.work[level].lookups += looks;
+        self.looks += looks;
+        self.check()?;
+        Ok(bounds)
     }
 
-    /// For every own action the upper value that the table gives a mass with `r` steps to go.
-    fn upper(&mut self, agent: usize, r: usize, mass: &Mass) -> Vec<f64> {
-        let (physics, n, gamma) = (self.physics.clone(), self.plans[agent].n, self.gamma);
-        let back = self.shift(agent) * self.discounts(r);
-        let mut rows: Vec<(f64, f64, Rc<[f64]>)> = Vec::with_capacity(mass.len());
-        for &((s, known), w) in mass {
-            if known || self.rules.tables == Tables::Joint {
-                rows.push((w, 0.0, self.base.frontier[agent].qbar(&*physics, gamma, r, s, known)));
-            } else {
-                rows.push((w, back, self.printed(agent, r, s).1.as_slice().into()));
-            }
+    /// Every (own observation, next state, probability) after `a` from a physical state under the other agent's action `b` or level 0's law.
+    fn first_steps(&mut self, agent: usize, state: u32, a: usize, b: usize, mut each: impl FnMut(u32, u32, f64)) {
+        if self.rules.habits {
+            let physics = self.physics.clone();
+            let kernel = self.base.frontier[agent].kernel(&*physics, state, a, b);
+            kernel.groups().for_each(|(o, rows)| rows.iter().for_each(|&(s, p)| each(o, s, p)));
+        } else if b == LEVEL0 {
+            let average = self.side[agent].average(state, a);
+            self.averaged[agent].insert((state, a), average.own);
+            average.rows.iter().for_each(|&(o, s, p)| each(o, s, p));
+        } else {
+            let event = self.side[agent].event(state, a, b);
+            event.next.iter().for_each(|x| x.own.iter().filter(|x| x.1 > 0.0).for_each(|&(o, l)| each(o, x.to, x.p * l)));
         }
-        (0..n).map(|a| fsum(rows.iter().map(|(w, back, v)| w * (v[a] + back)))).collect()
-    }
-
-    /// Products of one evaluation of both tables at `states` states.
-    fn table_products(&self, agent: usize, r: usize, states: usize) -> u64 {
-        let n = self.plans[agent].n;
-        (states * (n + if self.rules.sequences { n.pow(r as u32) } else { n })) as u64
     }
 
     /// The first bounds of a history (Algorithm 2), once for each belief and number of steps.
@@ -662,8 +625,7 @@ impl Engine {
                 parts.entry((*state, other.frame.level == 0)).or_default().push(*mass);
             }
             let mass: Mass = parts.into_iter().map(|(s, w)| (s, fsum(w))).collect();
-            self.work[level].table_products += self.table_products(agent, r, mass.len());
-            Start { q: self.lower(agent, r, &mass).into_iter().zip(self.upper(agent, r, &mass)).collect(), branches: vec![] }
+            Start { q: self.by_tables(level, agent, r, &mass)?, branches: vec![] }
         } else if r == 1 {
             let mut q = Vec::with_capacity(n);
             for a in 0..n {
@@ -673,7 +635,6 @@ impl Engine {
             Start { q, branches: vec![] }
         } else {
             // `Bank::node_bounds`: j's modeled actions now, the tables afterwards, the best line of the tables for each observation.
-            let physics = self.physics.clone();
             let mut parts: IndexMap<(u32, usize), Vec<f64>> = IndexMap::new();
             for (state, other, mass) in belief.mass.iter() {
                 if other.frame.level == 0 {
@@ -688,24 +649,23 @@ impl Engine {
             let (mut q, mut branches) = (Vec::with_capacity(n), Vec::with_capacity(n));
             for a in 0..n {
                 let mut after: IndexMap<u32, IndexMap<(u32, bool), Vec<f64>>> = IndexMap::new();
+                let mut looks = 0;
                 for &((state, b), weight) in &parts {
-                    let kernel = self.base.frontier[agent].kernel(&*physics, state, a, b);
-                    for (o, rows) in kernel.groups() {
-                        let to = after.entry(o).or_default();
-                        for &(s, p) in rows {
-                            self.work[level].table_products += 1;
-                            to.entry((s, b == LEVEL0)).or_default().push(weight * p);
-                        }
-                    }
+                    self.first_steps(agent, state, a, b, |o, s, p| {
+                        looks += 1;
+                        after.entry(o).or_default().entry((s, b == LEVEL0)).or_default().push(weight * p);
+                    });
                 }
+                self.work[level].lookups += looks;
+                self.looks += looks;
                 let mut each = Vec::with_capacity(after.len());
                 for (o, to) in after {
                     let mass: Mass = to.into_iter().map(|(s, w)| (s, fsum(w))).collect();
                     if fsum(mass.iter().map(|x| x.1)) <= 0.0 {
                         continue;
                     }
-                    self.work[level].table_products += self.table_products(agent, r - 1, mass.len());
-                    each.push((o, pmax(self.lower(agent, r - 1, &mass)), pmax(self.upper(agent, r - 1, &mass))));
+                    let bounds = self.by_tables(level, agent, r - 1, &mass)?;
+                    each.push((o, pmax(bounds.iter().map(|x| x.0)), pmax(bounds.iter().map(|x| x.1))));
                 }
                 let reward = self.reward(m, a)?;
                 q.push((reward + self.gamma * fsum(each.iter().map(|b| b.1)), reward + self.gamma * fsum(each.iter().map(|b| b.2))));
@@ -977,9 +937,17 @@ impl Engine {
         history.iter().try_fold(start.clone(), |m, &(a, o)| self.successor(&m, a, o, HISTORY))
     }
 
-    /// Products that filled the tables over physical states, every entry once. They depend on the physics alone.
-    fn table_building(&self) -> u64 {
-        let mut products = self.built;
+    /// The products that made tables over physical states since the count began, every entry once. They depend on the physics alone.
+    fn table_making(&self) -> u64 {
+        self.tables() - self.tables_before
+    }
+
+    fn tables(&self) -> u64 {
+        if !self.rules.habits {
+            let averaged = self.averaged.iter().flat_map(|x| x.values()).sum::<u64>();
+            return averaged + self.side.iter().map(|x| x.table_products()).sum::<u64>() + self.published.iter().map(|x| x.made).sum::<u64>();
+        }
+        let mut products = 0;
         for (agent, f) in self.base.frontier.iter().enumerate() {
             let n = self.plans[agent].n;
             let each = |state: u32, known: bool, size: &dyn Fn(&super::Kernel) -> usize| -> u64 {
@@ -988,25 +956,27 @@ impl Engine {
             };
             products += f.qbar.keys().map(|&(_, s, known)| each(s, known, &|k| n * k.rows.len())).sum::<u64>();
             products += f.alpha.keys().map(|&(_, s, known)| each(s, known, &|k| k.alive.len())).sum::<u64>();
-            products += self.sequences[agent].keys().map(|&(r, s, known)| each(s, known, &|k| n.pow(r as u32 - 1) * k.alive.len())).sum::<u64>();
         }
         products
     }
 
-    /// Starts the count again; a cold decision also forgets everything that was computed before it.
-    fn restart(&mut self, cold: bool) -> Vec<Work> {
-        self.spent = 0;
-        if cold {
+    /// Begins a new count: of a cold decision, of a later one, or of what comes on top.
+    fn restart(&mut self, forget: Forget) -> Vec<Work> {
+        (self.spent, self.looks, self.reading) = (0, 0, 0);
+        if forget != Forget::Nothing {
             self.store = Store::default();
-            self.sequences = Default::default();
-            self.printed = Default::default();
-            self.built = 0;
+        }
+        if forget == Forget::Everything {
+            self.side = [0, 1].map(|agent| Side::new(&self.physics, agent, self.gamma, self.horizon));
+            self.published = Self::published(&self.physics, self.rules);
+            self.averaged = Default::default();
             for f in self.base.frontier.iter_mut() {
                 f.kernels.clear();
                 f.qbar.clear();
                 f.alpha.clear();
             }
         }
+        self.tables_before = self.tables();
         let levels = self.work.len();
         std::mem::replace(&mut self.work, vec![Work::default(); levels])
     }
@@ -1050,7 +1020,7 @@ impl Engine {
         let levels = &self.work[1..];
         json!({"round": t.rounds, "leader": self.physics.action_name(0, leader), "regret": max(0.0, rival - root.q[leader].0), "value": [root.lo, root.hi],
                "kept": root.dropped.iter().filter(|&&d| !d).count(), "rows": self.spent,
-               "table_products": levels.iter().map(|w| w.table_products).sum::<u64>(),
+               "lookups": self.looks,
                "models_met": levels.iter().map(|w| w.met.len()).collect::<Vec<_>>(), "models_by_tables": levels.iter().map(|w| w.by_tables).collect::<Vec<_>>(),
                "models_searched": levels.iter().map(|w| w.searched).collect::<Vec<_>>(), "beliefs": levels.iter().map(|w| w.beliefs).collect::<Vec<_>>(),
                "histories": levels.iter().map(|w| w.histories).collect::<Vec<_>>(), "openings": levels.iter().map(|w| w.openings).collect::<Vec<_>>()})
@@ -1067,9 +1037,15 @@ fn joint(me: usize, own: usize, other: usize) -> [usize; 2] {
     if me == 0 { [own, other] } else { [other, own] }
 }
 
-/// The work of every level from i's own down to level 1, and its sum.
+/// The memory that the program holds now.
+fn resident_kib() -> u64 {
+    let pages = std::fs::read_to_string("/proc/self/statm").ok().and_then(|x| x.split(' ').nth(1).and_then(|x| x.parse::<u64>().ok()));
+    pages.unwrap_or(0) * unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u64 / 1024
+}
+
+/// The work of every level from i's own down to level 1, and its sums: products of nested beliefs, and look-ups.
 fn work_json(work: &[Work]) -> (u64, u64, J) {
     let rows = work.iter().flat_map(|w| w.rows).sum();
-    let products = work.iter().map(|w| w.table_products).sum();
-    (rows, products, J::Array((1..work.len()).rev().map(|level| work[level].json(level)).collect()))
+    let looks = work.iter().map(|w| w.lookups).sum();
+    (rows, looks, J::Array((1..work.len()).rev().map(|level| work[level].json(level)).collect()))
 }

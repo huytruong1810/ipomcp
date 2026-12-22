@@ -2,103 +2,17 @@
 //! `KNOWN_BELIEFS=LIST cargo test --release` also looks every belief up in the list of beliefs that may not be used.
 //! The long run: `cargo test --release two_thousand -- --ignored`, in parts with `PART=1/4`.
 
+use std::collections::BTreeSet;
+
+use super::super::state_tables::tests::random;
 use super::super::{made, variants, Planner};
 use super::*;
 use crate::belief::Belief;
-use crate::domains::{Joint, Native};
+use crate::domains::Joint;
 use crate::exact::{build, Exact};
-use crate::pyval::V;
-use crate::rng::PyRandom;
 
 const LADDER: [&str; 8] = ["bb", "s1", "s1r", "s2", "s3", "s4", "s5", "planner"];
 const OTHERS: [&str; 8] = ["bb-repeat", "bb-shifted", "bb-early", "bb-early-sequences", "hsvi", "hsvi-sequences", "hsvi-early", "exact"];
-
-// ---------------------------------------------------------------- small random domains
-
-const NAMES: &[&str] = &["a", "b", "c"];
-
-/// Random moves with one or two next states, a terminal state in half of the domains, observations that may be impossible, and rewards of both
-/// signs: whole numbers in half of the domains, so that ties occur.
-struct Random {
-    seed: i64,
-    states: usize,
-    observations: usize,
-    actions: [usize; 2],
-    ends: bool,
-    moves: Vec<Vec<(u8, f64)>>,
-    seen: Vec<Vec<f64>>,
-    rewards: Vec<[f64; 2]>,
-}
-
-impl Random {
-    fn new(seed: i64) -> Random {
-        let mut rng = PyRandom::from_text(&format!("domain/{seed}"));
-        let (states, observations) = (2 + rng.choice(3), 1 + rng.choice(3));
-        let actions = [2 + rng.choice(2), 2 + rng.choice(2)];
-        let (ends, whole) = (states > 2 && rng.choice(2) == 0, rng.choice(2) == 0);
-        let joints = actions[0] * actions[1];
-        let law = |rng: &mut PyRandom, n: usize| {
-            let mut parts: Vec<f64> = (0..n).map(|_| rng.choice(5) as f64).collect();
-            parts[rng.choice(n)] += 1.0;
-            let total: f64 = parts.iter().sum();
-            parts.into_iter().map(|p| p / total).collect::<Vec<f64>>()
-        };
-        let moves = (0..states * joints).map(|_| {
-            let (a, b) = (rng.choice(states), rng.choice(states));
-            let p = [0.25, 0.5, 0.75][rng.choice(3)];
-            if a == b { vec![(a as u8, 1.0)] } else { vec![(a as u8, p), (b as u8, 1.0 - p)] }
-        });
-        let moves = moves.collect();
-        let seen = (0..2 * states * joints).map(|_| law(&mut rng, observations)).collect();
-        let reward = |rng: &mut PyRandom| if whole { rng.choice(9) as f64 - 4.0 } else { 20.0 * rng.random() - 10.0 };
-        let rewards = (0..states * joints * states).map(|_| [reward(&mut rng), reward(&mut rng)]).collect();
-        Random { seed, states, observations, actions, ends, moves, seen, rewards }
-    }
-    fn row(&self, state: u8, joint: Joint) -> usize {
-        (state as usize * self.actions[0] + joint[0]) * self.actions[1] + joint[1]
-    }
-}
-
-impl Native for Random {
-    type S = u8;
-    fn identity(&self) -> (&'static str, &'static str, V) {
-        ("tests", "Random", V::Int(self.seed))
-    }
-    fn actions(&self, agent: usize) -> &'static [&'static str] {
-        &NAMES[..self.actions[agent]]
-    }
-    fn initial(&self) -> Vec<(u8, f64)> {
-        let n = self.states - self.ends as usize;
-        (0..n).map(|k| (k as u8, 1.0 / n as f64)).collect()
-    }
-    fn transition(&self, state: &u8, joint: Joint) -> Vec<(u8, f64)> {
-        self.moves[self.row(*state, joint)].clone()
-    }
-    fn observation(&self, following: &u8, joint: Joint, agent: usize) -> Vec<(V, f64)> {
-        let law = &self.seen[2 * self.row(*following, joint) + agent];
-        law.iter().enumerate().filter(|x| *x.1 > 0.0).map(|(o, &p)| (V::Int(o as i64), p)).collect()
-    }
-    fn reward(&self, state: &u8, joint: Joint, following: &u8, agent: usize) -> f64 {
-        self.rewards[self.row(*state, joint) * self.states + *following as usize][agent]
-    }
-    fn terminal(&self, state: &u8) -> bool {
-        self.ends && *state as usize == self.states - 1
-    }
-    fn reward_bounds(&self, agent: usize) -> (f64, f64) {
-        let all = || self.rewards.iter().map(|r| r[agent]);
-        (all().fold(f64::INFINITY, min), all().fold(f64::NEG_INFINITY, max))
-    }
-    fn all_observations(&self, _agent: usize) -> Vec<V> {
-        (0..self.observations).map(|o| V::Int(o as i64)).collect()
-    }
-    fn value(&self, state: &u8) -> V {
-        V::Int(*state as i64)
-    }
-}
-
-fn random(seed: i64) -> Rc<dyn Physics> {
-    Rc::new(crate::physics::Tables::new(Random::new(seed), &format!("random-{seed}")))
-}
 
 // ---------------------------------------------------------------- problems
 
@@ -144,7 +58,7 @@ fn cases(name: &str, physics: &Rc<dyn Physics>, level: usize, horizon: usize, st
 fn engine(case: &Case, method: &str) -> (Engine, Rc<Model>) {
     let mut e = Engine::new(case.physics.clone(), case.level, case.horizon, Rules::named(method).unwrap(), u64::MAX);
     let m = e.replay(&build(&case.physics, case.level), &case.history).unwrap();
-    e.restart(true);
+    e.restart(Forget::Everything);
     (e, m)
 }
 
@@ -298,6 +212,7 @@ fn check_counts(case: &Case, e: &Engine, t: &Tree, m: &Rc<Model>, what: &str) {
     let opened: usize = t.nodes.iter().map(|h| h.opened.iter().filter(|&&x| x).count()).sum();
     assert_eq!((w.histories, w.openings, w.rounds), (t.nodes.len() as u64, opened as u64, t.rounds), "{what}: histories, openings, rounds");
     assert_eq!(e.spent, e.work.iter().flat_map(|w| w.rows).sum::<u64>(), "{what}: products");
+    assert_eq!(e.looks, e.work.iter().map(|w| w.lookups).sum::<u64>(), "{what}: look-ups");
     let formed = e.store.opened.values().flat_map(|x| x.iter().map(|y| &y.2)).chain(e.store.successors.values());
     let own: Vec<&Rc<Model>> = formed.filter(|x| x.frame.level == case.level).collect();
     let different: FxHashSet<u32> = own.iter().map(|x| x.cid).collect();
@@ -753,7 +668,7 @@ fn tables_by_their_definitions() {
             let d = Definition { physics: physics.clone(), tables: e.rules.tables, shift };
             for r in 1..=3 {
                 let back = |known: bool| if known || d.tables == Tables::Joint { 0.0 } else { -d.ended(r) };
-                let (low, high) = (e.lower(0, r, &mass), e.upper(0, r, &mass));
+                let bounds = e.by_tables(2, 0, r, &mass).unwrap();
                 for a in 0..n {
                     let lines: Vec<Vec<usize>> = if method == "bb-repeat" {
                         vec![vec![a; r]]
@@ -762,7 +677,7 @@ fn tables_by_their_definitions() {
                     };
                     let value = |line: &Vec<usize>| mass.iter().map(|&((s, known), w)| w * (d.low(s, line, known) + back(known))).sum::<f64>();
                     let (x, y) = (lines.iter().map(value).fold(f64::NEG_INFINITY, max), mass.iter().map(|&((s, known), w)| w * (d.high(s, a, r, known) + back(known))).sum::<f64>());
-                    assert!(near(low[a], x) && near(high[a], y), "random-{seed} {method}: action {a} with {r} steps: ({}, {}) is not ({x}, {y})", low[a], high[a]);
+                    assert!(near(bounds[a].0, x) && near(bounds[a].1, y), "random-{seed} {method}: action {a} with {r} steps: {:?} is not ({x}, {y})", bounds[a]);
                     compared += 1;
                 }
             }
@@ -783,6 +698,9 @@ fn products_counted_twice() {
                 let counted = count_again(&e, &m);
                 let both_ways = e.store.opened.keys().any(|&(cid, a)| e.work.iter().any(|w| w.updates > 0) && e.store.successors.keys().any(|k| (k.0, k.1) == (cid, a)));
                 assert!(if both_ways && *method != "exact" { counted <= e.spent } else { counted == e.spent }, "{} {method}: {counted} is not {}", case.name, e.spent);
+                if !e.rules.habits && *method != "exact" {
+                    assert_eq!(lookups_again(&e, &m), e.looks, "{} {method}: look-ups", case.name);
+                }
             }
         }
         belief::reset();
@@ -823,6 +741,108 @@ fn count_again(e: &Engine, start: &Rc<Model>) -> u64 {
     rewards + outlooks + opened + single.sum::<u64>()
 }
 
+/// The look-ups behind the first bounds of all histories: for each state of a mass the entries by first action, or by whole sequence where the mass
+/// lies at several states, and those of the upper table unless both hold the same numbers; before them, with j's modeled actions, every first step.
+fn lookups_again(e: &Engine, start: &Rc<Model>) -> u64 {
+    let mut models: FxHashMap<u32, Rc<Model>> = FxHashMap::default();
+    let mut open = vec![start.clone()];
+    open.extend(e.store.successors.values().cloned());
+    open.extend(e.store.opened.values().flat_map(|x| x.iter().map(|y| y.2.clone())));
+    while let Some(m) = open.pop() {
+        if models.insert(m.cid, m.clone()).is_none() {
+            open.extend(m.belief.iter().flat_map(|b| b.mass.iter().map(|x| x.1.clone())));
+        }
+    }
+    let entries = |agent: usize, r: usize, mass: &BTreeSet<(u32, bool)>| -> usize {
+        let n = e.physics.n_actions(agent);
+        let low = if e.rules.sequences && mass.len() > 1 { n.pow(r as u32) } else { n };
+        mass.len() * if r == 1 && mass.iter().all(|x| x.1) { n } else { low + n }
+    };
+    let mut looks = 0;
+    for &(cid, r) in e.store.starts.keys() {
+        let (m, me) = (&models[&cid], models[&cid].frame.agent);
+        let mass = &m.belief.as_ref().unwrap().mass;
+        if !e.rules.modeled_step {
+            looks += entries(me, r, &mass.iter().map(|x| (x.0, x.1.frame.level == 0)).collect());
+            continue;
+        }
+        if r == 1 {
+            continue;
+        }
+        // j's action as such, or as drawn from level 0's law: then the first steps of its actions are averaged.
+        let mut behind: BTreeSet<(u32, Option<usize>)> = BTreeSet::new();
+        for (s, other, _) in mass {
+            if other.frame.level == 0 {
+                behind.insert((*s, None));
+            } else {
+                behind.extend(e.store.laws[&other.cid].iter().map(|&(b, _)| (*s, Some(b))));
+            }
+        }
+        for a in 0..e.physics.n_actions(me) {
+            let mut after: FxHashMap<u32, BTreeSet<(u32, bool)>> = FxHashMap::default();
+            for &(s, b) in &behind {
+                let mut steps = BTreeSet::new();
+                for b in b.map_or(0..e.physics.n_actions(1 - me), |b| b..b + 1) {
+                    for t in e.physics.transition(s, joint(me, a, b)).iter().filter(|t| t.p > 0.0 && !e.physics.terminal(t.to)) {
+                        steps.extend(e.physics.observe(t.to, joint(me, a, b), me).iter().filter(|x| x.1 > 0.0).map(|x| (x.0, t.to)));
+                    }
+                }
+                looks += steps.len();
+                steps.into_iter().for_each(|(o, to)| {
+                    after.entry(o).or_default().insert((to, b.is_none()));
+                });
+            }
+            looks += after.values().map(|mass| entries(me, r - 1, mass)).sum::<usize>();
+        }
+    }
+    looks as u64
+}
+
+/// The products behind the table of sequences: for each state with more than one step to go, own action and law of the next state one for every
+/// sequence of the later actions and every next state. The best line of one state is the best of all its lines.
+#[test]
+fn sequences_counted_a_second_time() {
+    let mut cases: Vec<(Rc<dyn Physics>, usize)> = (0..100).map(|seed| (random(seed), 4)).collect();
+    for (name, horizon) in [("tiger-joint-v1", 4), ("uav-v1", 3), ("rc-cap4-v2", 6), ("pe-r5-v1", 4)] {
+        cases.push((variants::physics(name).unwrap(), horizon));
+    }
+    for (physics, horizon) in cases {
+        for (agent, known) in [(0, false), (0, true), (1, false), (1, true)] {
+            let (mut side, mut published) = (Side::new(&physics, agent, GAMMA, horizon), Published::new(0.0));
+            let (n, others) = (side.n, side.others);
+            let mut needed: BTreeSet<(usize, u32)> = BTreeSet::new();
+            let mut open: Vec<(usize, u32)> = physics.initial().iter().map(|x| (horizon, x.0)).collect();
+            for &(r, s) in &open {
+                let lines = published.lines(&mut side, r, s, known);
+                assert_eq!((lines.all.len(), lines.best.len()), (n.pow(r as u32), n));
+                assert!((0..n).all(|a| lines.best[a] == lines.all[a * n.pow(r as u32 - 1)..(a + 1) * n.pow(r as u32 - 1)].iter().copied().fold(f64::NEG_INFINITY, max)));
+                let repeated = side.repeated(r, s, known);
+                assert!((0..n).all(|a| repeated[a] <= lines.best[a] + 1e-9));
+            }
+            let mut products = 0;
+            while let Some((r, s)) = open.pop() {
+                if r == 1 || !needed.insert((r, s)) {
+                    continue;
+                }
+                for a in 0..n {
+                    let law = |b: usize| -> std::collections::BTreeMap<u32, f64> {
+                        physics.transition(s, joint(agent, a, b)).iter().filter(|t| t.p > 0.0 && !physics.terminal(t.to)).map(|t| (t.to, t.p)).collect()
+                    };
+                    let laws: Vec<_> = (0..others).map(law).collect();
+                    open.extend(laws.iter().flat_map(|x| x.keys().map(|&to| (r - 1, to))));
+                    let sizes: usize = if known {
+                        laws.iter().flat_map(|x| x.keys()).collect::<BTreeSet<_>>().len()
+                    } else {
+                        (0..others).filter(|&b| laws.iter().position(|x| *x == laws[b]) == Some(b)).map(|b| laws[b].len()).sum()
+                    };
+                    products += sizes * n.pow(r as u32 - 1);
+                }
+            }
+            assert_eq!(published.made, products as u64, "{} agent {agent}, level 0 {known}", physics.name());
+        }
+    }
+}
+
 /// The trace: one line for the first bounds and one after every round; its regret is never below the true one, no counter falls, the last line holds
 /// the counts of the decision, and a decision without it does the same work.
 #[test]
@@ -843,11 +863,12 @@ fn traces_follow_the_search() {
                 for (k, line) in lines.iter().enumerate() {
                     let leader = (0..q.len()).find(|&a| physics.action_name(0, a) == line["leader"].as_str().unwrap()).unwrap();
                     assert!(line["round"].as_u64() == Some(k as u64) && line["regret"].as_f64().unwrap() >= max_first(&q) - q[leader] - 1e-9, "{} {method}: {line}", case.name);
-                    for key in ["rows", "table_products", "models_met", "models_by_tables", "models_searched", "beliefs", "histories", "openings"] {
+                    for key in ["rows", "lookups", "models_met", "models_by_tables", "models_searched", "beliefs", "histories", "openings"] {
                         assert!(k == 0 || sum(&lines[k - 1], key) <= sum(line, key), "{} {method}: {key} falls in round {k}", case.name);
                     }
                 }
                 let (last, own) = (lines.last().unwrap(), &e.work[level]);
+                assert_eq!(sum(last, "lookups"), e.work.iter().map(|w| w.lookups).sum::<u64>());
                 assert_eq!((sum(last, "rows"), last["histories"][level - 1].as_u64(), last["openings"][level - 1].as_u64()), (e.spent, Some(own.histories), Some(own.openings)));
             }
         }
@@ -855,7 +876,7 @@ fn traces_follow_the_search() {
     }
 }
 
-/// What reaches the limit is shown as unfinished, by every method.
+/// What reaches the limit of all products together or the limit of memory is shown as unfinished, by every method.
 #[test]
 fn a_limit_ends_every_method() {
     let physics = variants::physics("tiger-joint-v2").unwrap();
@@ -863,13 +884,52 @@ fn a_limit_ends_every_method() {
     for method in LADDER.iter().chain(&OTHERS) {
         let (mut e, m) = engine(case, method);
         e.decide(&m, None).0.unwrap();
-        let all = e.spent;
+        let tables = if e.rules.habits { 0 } else { e.table_making() };
+        assert_eq!((e.looks == 0, e.table_making() == 0), (*method == "exact", *method == "exact"), "{method}");
+        let all = e.spent + e.looks + tables;
         for limit in [all, all - 1, all / 2, 100] {
             let mut e = Engine::new(physics.clone(), 2, 3, Rules::named(method).unwrap(), limit);
             let end = e.decide(&m, None).0;
             assert_eq!(end.is_ok(), limit == all, "{method}: {all} products under a limit of {limit}");
-            assert!(limit == all || matches!(end, Err(Error::Budget(_))));
+            assert!(limit == all || matches!(end, Err(Error::Budget(what)) if what == "products"));
         }
+        for memory in [1, 1 << 40] {
+            let mut e = Engine::new(physics.clone(), 2, 3, Rules::named(method).unwrap(), u64::MAX);
+            e.memory = memory;
+            let end = e.decide(&m, None).0;
+            assert_eq!(end.is_ok(), memory > 1, "{method}: {memory} KiB");
+            assert!(end.is_ok() || matches!(end, Err(Error::Budget(what)) if what == "memory"));
+        }
+    }
+    assert!(resident_kib() > 1000 && resident_kib() < 100_000_000);
+}
+
+/// With the tables of a first decision the same decision comes out the same, with the same work and nothing to make.
+#[test]
+fn a_later_decision_makes_no_tables() {
+    for (name, level, horizon, steps) in [("tiger-joint-v1", 2, 3, 2), ("tiger-joint-v2", 3, 2, 1), ("uav-v2", 2, 3, 1), ("rc-cap4-v1", 2, 7, 1), ("pe-r23-v1", 2, 4, 1)] {
+        let physics = variants::physics(name).unwrap();
+        for case in cases(name, &physics, level, horizon, steps, 1) {
+            for method in LADDER.iter().chain(&OTHERS) {
+                let (mut e, m) = engine(&case, method);
+                let decide = |e: &mut Engine| {
+                    let mut lines = Vec::new();
+                    let (end, bounds, rounds) = e.decide(&m, Some(&mut lines));
+                    end.unwrap();
+                    (bounds, rounds, e.spent, e.looks, work_json(&e.work), lines)
+                };
+                let first = decide(&mut e);
+                let made = e.table_making();
+                e.restart(Forget::Beliefs);
+                let again = decide(&mut e);
+                assert_eq!(first, again, "{} {method}: a later decision", case.name);
+                assert_eq!((made == 0, e.table_making()), (*method == "exact", 0), "{} {method}: tables made", case.name);
+                e.restart(Forget::Everything);
+                assert_eq!(decide(&mut e), first);
+                assert_eq!(e.table_making(), made, "{} {method}: a cold decision makes all of them", case.name);
+            }
+        }
+        belief::reset();
     }
 }
 
@@ -903,6 +963,19 @@ fn listed_beliefs_are_refused() {
     let listed = write("listed.tsv", &format!("uav\t2\t3\t{other}\tstudy\ntiger-joint\t3\t9\t{digest}\tgate\n"));
     let run = |file: &str, list: &str| main(&words(format!("{file} --method bb,exact --known {list} --out {}", folder.join("rows").display())));
     run(&file, &free).unwrap();
+    main(&words(format!("{file} --method bb-early --again --known {free} --out {}", folder.join("again").display()))).unwrap();
+    let row: J = serde_json::from_str(&std::fs::read_to_string(folder.join("again")).unwrap()).unwrap();
+    assert!(row["proven"] == true && row["again"]["proven"] == true && row["again"]["rows"] == row["rows"] && row["again"]["lookups"] == row["lookups"]);
+    assert!(row["again"]["table_making"] == 0 && row["table_making"].as_u64().unwrap() > 0);
+    // One product less than it needs, then less than the replay needs: both leave a row with the counts reached.
+    let sum = |row: &J| ["rows", "lookups", "table_making"].iter().map(|key| row[key].as_u64().unwrap()).sum::<u64>();
+    let whole: J = serde_json::from_str(std::fs::read_to_string(folder.join("rows")).unwrap().lines().nth(1).unwrap()).unwrap();
+    for (k, limit) in [sum(&whole) - 1, 60].into_iter().enumerate() {
+        main(&words(format!("{file} --method exact --limit {limit} --known {free} --out {}", folder.join("limited").display()))).unwrap();
+        let text = std::fs::read_to_string(folder.join("limited")).unwrap();
+        let row: J = serde_json::from_str(text.lines().nth(k).unwrap()).unwrap();
+        assert!(row["proven"] == false && row["stopped_by"] == "products" && sum(if k == 0 { &row } else { &row["replay"] }) > limit, "{row}");
+    }
     let rows = std::fs::read_to_string(folder.join("rows")).unwrap();
     assert_eq!(rows.lines().count(), 2);
     assert!(!rows.contains("second") && !rows.contains("elapsed") && !rows.contains("time"), "a row holds a time");

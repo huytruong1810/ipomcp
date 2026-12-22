@@ -1,15 +1,24 @@
-//! `ipomcp search FILE ... --method NAME[,NAME ...] --known LIST [--limit PRODUCTS] [--out FILE] [--trace] [--warm]`: one JSON line for each
-//! problem file and method, with values and counts, never a time. `ipomcp search --make ...` writes problem files (`made.rs`).
+//! `ipomcp search FILE ... --method NAME[,NAME ...] --known LIST [--limit PRODUCTS] [--memory KIB] [--out FILE] [--trace] [--again] [--warm]`: one
+//! JSON line for each problem file and method, with values and counts, never a time. `ipomcp search --make ...` writes problem files (`made.rs`).
+//!
+//! - `rows`: products of nested beliefs (openings and updates). `lookups`: products of a mass at one physical state with one entry of a table.
+//!   `table_making`: products behind the tables over physical states. `--limit` holds for all three together; a run that reaches it, or the limit of
+//!   memory, still gives its row, with `proven` false.
+//! - `models_met`; `models_by_tables`: their best actions are known from the tables at their own belief; `models_searched`: solved, with at least one
+//!   step of a search inside.
+//! - `--again`: after the decision everything is forgotten but the physics and the tables over physical states, and it is made once more, as a later
+//!   decision would be. It has to come out the same, with no product for tables. Its row stands under `again`.
 
 use std::io::Write;
 use std::path::Path;
+use std::rc::Rc;
 
 use rustc_hash::FxHashSet;
 use serde_json::{json, Map, Value as J};
 
 use super::super::{made, plausible_sets, variants};
-use super::{leader, work_json, Engine, Rules};
-use crate::belief::{self, Error};
+use super::{leader, work_json, Engine, Forget, Rules};
+use crate::belief::{self, Error, Model};
 use crate::exact::{build, TIE_TOLERANCE};
 use crate::num::max;
 use crate::run::{Args, Problem};
@@ -20,7 +29,13 @@ pub fn main(argv: &[String]) -> Result<(), String> {
         return made::main(&args);
     }
     let known = made::Known::read(&args)?;
-    let limit = args.int("limit", i64::MAX) as u64;
+    let how = How {
+        limit: args.int("limit", i64::MAX) as u64,
+        memory: args.int("memory", i64::MAX) as u64,
+        cold: !args.has("warm"),
+        trace: args.has("trace"),
+        again: args.has("again"),
+    };
     let mut methods = Vec::new();
     for name in args.str_or("method", "bb").split(',') {
         methods.push((name, Rules::named(name).ok_or_else(|| format!("unknown method {name:?}"))?));
@@ -33,34 +48,50 @@ pub fn main(argv: &[String]) -> Result<(), String> {
         for &(method, rules) in &methods {
             belief::reset();
             let problem = variants::load(Path::new(file))?;
-            let row = decision(&problem, method, rules, limit, !args.has("warm"), args.has("trace"), &known).map_err(|e| format!("{file} {method}: {e}"))?;
+            let row = decision(&problem, method, rules, how, &known).map_err(|e| format!("{file} {method}: {e}"))?;
             writeln!(out, "{}", J::Object(row)).map_err(|e| e.to_string())?;
         }
     }
     Ok(())
 }
 
+/// How a decision is run.
+#[derive(Clone, Copy)]
+pub(super) struct How {
+    pub limit: u64,
+    pub memory: u64,
+    pub cold: bool,
+    pub trace: bool,
+    pub again: bool,
+}
+
 /// i's decision in one problem by one method: the check of the belief, the replay of i's history, the check again, then the decision, cold unless
 /// asked otherwise.
-pub(super) fn decision(problem: &Problem, method: &str, rules: Rules, limit: u64, cold: bool, trace: bool, known: &made::Known) -> Result<Map<String, J>, String> {
+pub(super) fn decision(problem: &Problem, method: &str, rules: Rules, how: How, known: &made::Known) -> Result<Map<String, J>, String> {
     let physics = problem.physics.clone();
     let mut row = Map::new();
     for key in ["domain", "level", "horizon", "seed", "steps", "digest"] {
         row.insert(key.into(), problem.json.get(key).cloned().unwrap_or(J::Null));
     }
     row.insert("method".into(), J::from(method));
-    row.insert("cold".into(), J::Bool(cold));
+    row.insert("cold".into(), J::Bool(how.cold));
     row.insert("beliefs_refused".into(), known.size());
-    if limit < i64::MAX as u64 {
-        row.insert("limit".into(), J::from(limit));
+    for (key, limit) in [("limit", how.limit), ("memory", how.memory)] {
+        if limit < i64::MAX as u64 {
+            row.insert(key.into(), J::from(limit));
+        }
     }
     let stated = problem.json.get("digest").and_then(J::as_str).ok_or("a problem without a digest")?;
     known.refuse(stated)?;
-    let mut engine = Engine::new(physics.clone(), problem.level, problem.horizon, rules, limit);
+    let mut engine = Engine::new(physics.clone(), problem.level, problem.horizon, rules, how.limit);
+    engine.memory = how.memory;
     let model = match engine.replay(&build(&physics, problem.level), &problem.history) {
         Ok(model) => model,
-        Err(Error::Budget(_)) => {
+        Err(Error::Budget(what)) => {
+            row.insert("replay".into(), replay(&mut engine));
             row.insert("end".into(), J::from("unfinished in the replay"));
+            row.insert("proven".into(), J::Bool(false));
+            row.insert("stopped_by".into(), J::from(what));
             return Ok(row);
         }
         Err(e) => return Err(e.to_string()),
@@ -73,23 +104,45 @@ pub(super) fn decision(problem: &Problem, method: &str, rules: Rules, limit: u64
     }
     row.insert("support".into(), J::from(belief.mass.len()));
     row.insert("models".into(), J::from(belief.mass.iter().map(|x| x.1.cid).collect::<FxHashSet<u32>>().len()));
-    if cold {
-        let (rows, _, levels) = work_json(&engine.restart(true));
-        row.insert("replay".into(), json!({"rows": rows, "levels": levels}));
+    if how.cold {
+        row.insert("replay".into(), replay(&mut engine));
     }
-    let mut lines = Vec::new();
-    let (end, q, rounds) = engine.decide(&model, trace.then_some(&mut lines));
-    let name = |a: usize| physics.action_name(0, a).to_string();
-    let finished = match end {
-        Ok(()) => true,
-        Err(Error::Budget(_)) => false,
+    let first = outcome(&mut engine, problem, &model, how.trace)?;
+    if how.again && first["proven"] == true {
+        engine.restart(Forget::Beliefs);
+        let again = outcome(&mut engine, problem, &model, how.trace)?;
+        let own = |row: &Map<String, J>| row.iter().filter(|x| x.0 != "table_making").map(|x| x.1.clone()).collect::<Vec<J>>();
+        if own(&again) != own(&first) || again["table_making"] != 0 {
+            return Err("the same decision came out in another way with the tables of the first".into());
+        }
+        row.insert("again".into(), J::Object(again));
+    }
+    row.extend(first);
+    Ok(row)
+}
+
+/// The counts of the replay; what it has computed is forgotten.
+fn replay(engine: &mut Engine) -> J {
+    let tables = engine.table_making();
+    let (rows, looks, levels) = work_json(&engine.restart(Forget::Everything));
+    json!({"rows": rows, "lookups": looks, "table_making": tables, "levels": levels})
+}
+
+/// One decision and its counts.
+fn outcome(engine: &mut Engine, problem: &Problem, model: &Rc<Model>, trace: bool) -> Result<Map<String, J>, String> {
+    let (mut row, mut lines) = (Map::new(), Vec::new());
+    let (end, q, rounds) = engine.decide(model, trace.then_some(&mut lines));
+    let name = |a: usize| problem.physics.action_name(0, a).to_string();
+    let stopped = match end {
+        Ok(()) => None,
+        Err(Error::Budget(what)) => Some(what),
         Err(e) => return Err(e.to_string()),
     };
     let mut ending = "unfinished";
     if !q.is_empty() {
         let (certain, plausible) = plausible_sets(&q, TIE_TOLERANCE, engine.plans[0].rounding).map_err(|e| e.to_string())?;
         let leader = leader(&q);
-        if finished {
+        if stopped.is_none() {
             // What the end proves: all best actions, the value and one best action, or one best action only.
             let closed = (0..q.len()).all(|a| q[a].1 - q[leader].0 <= engine.plans[0].epsilon);
             ending = if certain == plausible || plausible.iter().filter(|&&p| p).count() == 1 { "set" } else if closed { "value" } else { "decision" };
@@ -106,12 +159,14 @@ pub(super) fn decision(problem: &Problem, method: &str, rules: Rules, limit: u64
         }
     }
     row.insert("end".into(), J::from(ending));
+    row.insert("proven".into(), J::Bool(stopped.is_none()));
+    row.insert("stopped_by".into(), stopped.map_or(J::Null, J::from));
     row.insert("rounds".into(), J::from(rounds));
-    let (rows, products, levels) = work_json(&engine.work);
+    let (rows, looks, levels) = work_json(&engine.work);
     row.insert("rows".into(), J::from(rows));
     row.insert("vector_rows".into(), J::from(0));
-    row.insert("table_products".into(), J::from(products));
-    row.insert("table_building".into(), J::from(engine.table_building()));
+    row.insert("lookups".into(), J::from(looks));
+    row.insert("table_making".into(), J::from(engine.table_making()));
     row.insert("levels".into(), levels);
     if trace {
         row.insert("trace".into(), J::Array(lines));
