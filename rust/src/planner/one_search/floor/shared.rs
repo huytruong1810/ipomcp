@@ -19,11 +19,13 @@ use rustc_hash::FxHashMap;
 use super::super::Side;
 use super::super::{bits, Config, Counts, Verdict};
 use super::Floor;
-use crate::num::{argmax, min};
+use crate::num::{argmax, max, min};
 
 #[derive(Default)]
 pub struct Shared {
     solved: Vec<Solved>,
+    /// By first action: the largest difference between a table and an upper value among them.
+    most: Vec<f64>,
     /// The one that settled another model last first.
     order: Vec<u32>,
     /// By the point of a model that is not settled: its values by the table over states, and how many solved models it has asked.
@@ -143,7 +145,9 @@ impl Floor {
         for a in 0..side.n {
             shared.follows.insert((point, a as u8), p.below[a].is_some());
         }
-        let less = p.up.iter().zip(table.iter()).map(|(up, table)| min(0.0, up - table)).collect();
+        let less: Box<[f64]> = p.up.iter().zip(table.iter()).map(|(up, table)| min(0.0, up - table)).collect();
+        shared.most.resize(side.n, 0.0);
+        shared.most.iter_mut().zip(less.iter()).for_each(|(most, less)| *most = max(*most, -less));
         shared.order.insert(0, shared.solved.len() as u32);
         shared.solved.push(Solved { point, belief: self.beliefs[p.belief as usize].support.clone(), less, plans: vec![Vec::new(); side.n] });
     }
@@ -158,23 +162,30 @@ impl Floor {
         })
     }
 
-    /// For a cell: solved model `k` lowers the upper values `up` at another belief, where `table` are those of the table over states.
-    pub fn tell(&self, counts: &mut Counts, k: usize, belief: &[(u32, f64)], table: &[f64], up: &mut [f64]) {
-        let solved = &self.shared.as_ref().expect("the solved models").solved[k];
-        let mut ratio = f64::INFINITY;
-        for &(s, p) in solved.belief.iter() {
-            counts.asked[1] += 1;
-            ratio = min(ratio, belief.binary_search_by_key(&s, |x| x.0).map_or(0.0, |at| belief[at].1 / p));
-            if ratio == 0.0 {
-                break;
+    /// For a cell: all solved models from number `first` on lower the upper values `up` at another belief, where `table` are those of the table
+    /// over states.
+    pub fn tell(&self, counts: &mut Counts, first: usize, belief: &[(u32, f64)], table: &[f64], up: &mut [f64]) {
+        let shared = self.shared.as_ref().expect("the solved models");
+        let mut asked = up.len();
+        // A ratio up to this one lowers no value, whichever model it comes from.
+        let useless = |up: &[f64]| (0..up.len()).filter(|&y| shared.most[y] > 0.0).map(|y| (table[y] - up[y]) / shared.most[y]).fold(f64::INFINITY, min);
+        let mut least = useless(up);
+        for solved in shared.solved[first..].iter().rev() {
+            let mut ratio = f64::INFINITY;
+            for &(s, p) in solved.belief.iter() {
+                asked += 1;
+                ratio = min(ratio, belief.binary_search_by_key(&s, |x| x.0).map_or(0.0, |at| belief[at].1 / p));
+                if ratio <= least {
+                    break;
+                }
+            }
+            if ratio > least {
+                up.iter_mut().enumerate().for_each(|(y, value)| *value = min(*value, table[y] + ratio * solved.less[y]));
+                least = useless(up);
+                asked += 2 * up.len();
             }
         }
-        if ratio > 0.0 {
-            for (y, value) in up.iter_mut().enumerate() {
-                *value = min(*value, table[y] + ratio * solved.less[y]);
-            }
-            counts.asked[1] += up.len() as u64;
-        }
+        counts.asked[1] += asked as u64;
     }
 
     /// For a cell: what the plan of solved model `k` that begins with `y` returns at another belief.

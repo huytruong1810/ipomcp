@@ -21,7 +21,8 @@
 //! the others. The beliefs between the b_k are a chart that all of them share. It is solved at its corners first, then where the best plans of
 //! two corners meet, and there it is divided into tiles (`Minds::telling`). Everything is known at the corners of tiles alone. A tile keeps the
 //! plans that no other one leads all over it, its parts inherit them, and a corner of a cell reads its values from the tile that holds it. So a
-//! cell inside a tile where one action is best needs no work, and a cell is looked at again only when one of its tiles has changed.
+//! cell inside a tile where one action is best needs no work, and a cell is looked at again only when it is its turn and one of its tiles has
+//! changed.
 //!
 //! A density gives no weight to the models for which two actions tie by chance, so here an action is best only if no other is better: the
 //! tolerance for ties of the single models plays no part. Rounding does: an action that is behind at one corner, and level with the best up to
@@ -44,6 +45,8 @@ pub const NONE: u32 = u32::MAX;
 const SMALL: [f64; 2] = [1e-8, 1e-7];
 /// While something can be learned at a corner, a free cut has to close about this part of the simplex.
 const WORTH: f64 = 0.2;
+/// How many of the beliefs that were solved last are asked at the corners of a new chart. The others are asked when it is the turn of a cell there.
+const FIRST: usize = 16;
 
 /// A mixture of the given beliefs, by their parts.
 pub type Place = Rc<[f64]>;
@@ -114,7 +117,7 @@ struct Tile {
     /// Where it was cut: the parts of its corners in the new one, and for each corner that has a part the tile in which the new one takes its
     /// place.
     cut: Option<(Vec<f64>, Vec<usize>)>,
-    /// How many of `Cells::plans` were offered to it, and how many beliefs were solved when it was put together.
+    /// How many of `Cells::plans` were offered to it, and how many beliefs were solved when all of them were asked last.
     asked: usize,
     solved: usize,
     /// Is the other agent's value known all over the tile? Then nothing more is to be learned.
@@ -439,7 +442,7 @@ impl Minds {
         let simplices: Vec<Simplex> = simplices.into_iter().map(whole).collect();
         let item = self.cell_item(agent, simplices, given, chart, Verdict { possible, certain: 0 });
         self.cells[agent].index.entry(key).or_default().push((exact, item));
-        self.judge(item);
+        self.judge(item, false);
         Ok(item)
     }
 
@@ -513,7 +516,7 @@ impl Minds {
         self.counts.rounds[1] += 1;
         let version = self.items[x as usize].version;
         if self.stale(agent, id) {
-            self.judge(x);
+            self.judge(x, true);
             if self.items[x as usize].version != version {
                 return Ok(());
             }
@@ -550,7 +553,7 @@ impl Minds {
             }
         }
         if self.stale(agent, id) {
-            self.judge(x);
+            self.judge(x, true);
         }
         Ok(())
     }
@@ -571,7 +574,7 @@ impl Minds {
         let tiles = std::mem::take(&mut self.cells[agent].cells[id].tiles);
         self.counts.reads[1] += 1 + tiles.len() as u64;
         let changed = tiles.iter().fold(judged == 0, |changed, &tile| {
-            self.survey(agent, chart, tile);
+            self.survey(agent, chart, tile, true);
             let tile = &self.cells[agent].charts[chart][tile];
             changed || tile.cut.is_some() || tile.changed > judged
         });
@@ -580,14 +583,14 @@ impl Minds {
     }
 
     /// The simplices of an open cell are cut as far as it goes for free. The closed ones with the same actions, and the open ones with the same
-    /// possible actions, take the place of the cell.
-    fn judge(&mut self, x: u32) {
+    /// possible actions, take the place of the cell. `latest`: whether its tiles learn before what has been solved since.
+    fn judge(&mut self, x: u32, latest: bool) {
         let (agent, id) = self.cell_of(x);
         let todo = std::mem::take(&mut self.cells[agent].cells[id].simplices);
         assert!(!todo.is_empty(), "This cell has been cut before");
         let whole: f64 = todo.iter().map(|s| s.volume).sum();
         let mut found: Vec<(bool, Simplex)> = Vec::new();
-        todo.into_iter().for_each(|simplex| self.sort_out(agent, id, simplex, &mut found));
+        todo.into_iter().for_each(|simplex| self.sort_out(agent, id, simplex, latest, &mut found));
         let mut groups: Vec<(bool, u32, Vec<Simplex>)> = Vec::new();
         for (closed, simplex) in found {
             match groups.iter_mut().find(|x| (x.0, x.1) == (closed, simplex.possible)) {
@@ -626,15 +629,15 @@ impl Minds {
 
     /// The parts of a simplex, and whether they are closed: it is cut as far as it goes for free. Where all parts of a cut are closed with the same
     /// actions, they are one simplex again.
-    fn sort_out(&mut self, agent: usize, cell: usize, mut x: Simplex, found: &mut Vec<(bool, Simplex)>) {
-        let at = match self.look_inside(agent, cell, &mut x) {
+    fn sort_out(&mut self, agent: usize, cell: usize, mut x: Simplex, latest: bool, found: &mut Vec<(bool, Simplex)>) {
+        let at = match self.look_inside(agent, cell, &mut x, latest) {
             Next::Cut(at) => at,
             next => return found.push((matches!(next, Next::Closed), x)),
         };
         self.cells[agent].cuts += 1;
         let from = found.len();
         for piece in self.cut(agent, cell, &x, &at).1 {
-            self.sort_out(agent, cell, piece, found);
+            self.sort_out(agent, cell, piece, latest, found);
         }
         let possible = found[from].1.possible;
         if found[from..].iter().all(|(closed, y)| *closed && y.possible == possible) {
@@ -644,10 +647,10 @@ impl Minds {
     }
 
     /// What is known at the corners of a simplex, and with that about its inside.
-    fn look_inside(&mut self, agent: usize, cell: usize, x: &mut Simplex) -> Next {
+    fn look_inside(&mut self, agent: usize, cell: usize, x: &mut Simplex, latest: bool) -> Next {
         let (n, near, chart) = (self.side[agent].n, self.near(agent), self.cells[agent].cells[cell].chart);
         let live: Vec<usize> = (0..x.corners.len()).filter(|&k| x.corners[k].weight > 0.0).collect();
-        live.iter().for_each(|&k| self.read(agent, chart, &x.corners[k]));
+        live.iter().for_each(|&k| self.read(agent, chart, &x.corners[k], latest));
         self.counts.reads[1] += live.len() as u64;
         let spots: Vec<Ref<Spot>> = live.iter().map(|&k| x.corners[k].spot.borrow()).collect();
         if spots.iter().all(|s| s.seen <= x.seen) {
@@ -761,7 +764,7 @@ impl Minds {
     }
 
     /// What is known at a corner of a cell comes up to date with its tile.
-    fn read(&mut self, agent: usize, chart: usize, corner: &Corner) {
+    fn read(&mut self, agent: usize, chart: usize, corner: &Corner, latest: bool) {
         let spot = &mut *corner.spot.borrow_mut();
         let tiles = &self.cells[agent].charts[chart];
         let mut products = spot.descend(tiles);
@@ -769,7 +772,7 @@ impl Minds {
             spot.slip = self.slip(agent, spot.off(&tiles[spot.tile]));
             products += spot.parts.len() * spot.position.len();
         }
-        self.survey(agent, chart, spot.tile);
+        self.survey(agent, chart, spot.tile, latest);
         let cells = &self.cells[agent];
         let tile = &cells.charts[chart][spot.tile];
         self.counts.reads[1] += 1;
@@ -833,7 +836,7 @@ impl Minds {
     /// The problem at the corner of a tile is solved, by model `k`: from now on nobody has to be asked for its upper values, and its plans are asked
     /// if they return more here than all others with the same first action.
     fn learn_from(&mut self, agent: usize, belief: u32, k: usize) {
-        self.learn_at(agent, belief);
+        self.learn_at(agent, belief, true);
         self.cells[agent].known.get_mut(&belief).unwrap().solved = true;
         // Less than what counts as level with the upper value in `survey`, so that a corner that was solved has a plan that is.
         let near = self.rounding[agent] / 2.0;
@@ -848,8 +851,8 @@ impl Minds {
         }
     }
 
-    /// Brings the upper values at the corner of a tile up to date with the beliefs solved so far.
-    fn learn_at(&mut self, agent: usize, belief: u32) {
+    /// Brings the upper values at the corner of a tile up to date with the beliefs solved so far, or asks the last of these alone.
+    fn learn_at(&mut self, agent: usize, belief: u32, all: bool) {
         let solved = self.floor[agent].solved();
         let Cells { known, now, .. } = &mut self.cells[agent];
         let known = known.get_mut(&belief).expect("the corner of a tile");
@@ -857,11 +860,12 @@ impl Minds {
             return;
         }
         let (support, up) = (self.floor[agent].support(belief), known.up.clone());
-        for k in known.asked..solved {
-            self.floor[agent].tell(&mut self.counts, k, &support, &known.table, &mut known.up);
+        let first = if all { known.asked } else { known.asked.max(solved.saturating_sub(FIRST)) };
+        self.floor[agent].tell(&mut self.counts, first, &support, &known.table, &mut known.up);
+        self.counts.reads[1] += up.len() as u64;
+        if first == known.asked {
+            known.asked = solved;
         }
-        self.counts.reads[1] += (up.len() + solved - known.asked) as u64;
-        known.asked = solved;
         if known.up != up {
             *now += 1;
             known.changed = *now;
@@ -904,16 +908,17 @@ impl Minds {
         cells.charts.len() - 1
     }
 
-    /// The plans of the beliefs solved since are offered to a tile, and what is known at its corners is put together.
-    fn survey(&mut self, agent: usize, chart: usize, tile: usize) {
+    /// The plans of the beliefs solved since are offered to a tile, and what is known at its corners is put together. Without `latest` this is done
+    /// for a new tile alone, and not every belief is asked.
+    fn survey(&mut self, agent: usize, chart: usize, tile: usize, latest: bool) {
         let (n, solved, wide, known) = (self.side[agent].n, self.floor[agent].solved(), self.near(agent), self.cells[agent].plans.len());
         let x = &mut self.cells[agent].charts[chart][tile];
-        if x.known || x.cut.is_some() || (x.asked, x.solved) == (known, solved) && x.changed > 0 {
+        if x.known || x.cut.is_some() || x.changed > 0 && (!latest || (x.asked, x.solved) == (known, solved)) {
             return;
         }
         let (from, changed_last) = (x.asked, x.changed);
         let (corners, mut plans): (Vec<u32>, _) = (x.corners.iter().map(|c| c.0).collect(), std::mem::take(&mut x.plans));
-        corners.iter().for_each(|&b| self.learn_at(agent, b));
+        corners.iter().for_each(|&b| self.learn_at(agent, b, latest));
         let mut changed = newer(&self.cells[agent].known, &corners, changed_last);
         for name in from..known {
             let returns = corners.iter().map(|&b| self.plan_at(agent, name, b)).collect();
@@ -923,7 +928,7 @@ impl Minds {
         let near = self.rounding[agent];
         let cells = &mut self.cells[agent];
         let x = &mut cells.charts[chart][tile];
-        (x.asked, x.solved) = (known, solved);
+        (x.asked, x.solved) = (known, if latest { solved } else { 0 });
         if !changed {
             x.plans = plans;
             return;
@@ -961,7 +966,7 @@ impl Minds {
         let (near, chart) = (self.rounding[agent], self.cells[agent].cells[cell].chart);
         let (mut cut, mut again) = (false, false);
         loop {
-            self.read(agent, chart, corner);
+            self.read(agent, chart, corner, true);
             let (spot, cells) = (corner.spot.borrow(), &self.cells[agent]);
             let x = &cells.charts[chart][spot.tile];
             if cut && spot.up.iter().copied().fold(f64::NEG_INFINITY, max) - spot.reach <= self.near(agent) {
