@@ -288,8 +288,9 @@ pub struct Engine {
     orders: [FxHashMap<u32, usize>; 2],
     side: [Side; 2],
     published: [Published; 2],
-    /// Laws of the next state and observation under an own action against level 0, made for first steps: products behind them.
-    averaged: [FxHashMap<(u32, usize), u64>; 2],
+    /// By agent, the (state, own action) whose law of the next state and observation against level 0 was made for a first step; the products behind.
+    averaged: [FxHashSet<(u32, usize)>; 2],
+    averaging: u64,
     /// By level: the histories that its searches share.
     graphs: Vec<Tree>,
     /// Products behind the tables that were there when the count began.
@@ -339,6 +340,7 @@ impl Engine {
             side: [0, 1].map(|agent| Side::new(&physics, agent, GAMMA, horizon)),
             published: Self::published(&physics, rules),
             averaged: Default::default(),
+            averaging: 0,
             graphs: (0..=level).map(|_| Tree::default()).collect(),
             tables_before: 0,
             physics,
@@ -687,7 +689,9 @@ impl Engine {
             kernel.groups().for_each(|(o, rows)| rows.iter().for_each(|&(s, p)| each(o, s, p)));
         } else if b == LEVEL0 {
             let average = self.side[agent].average(state, a);
-            self.averaged[agent].insert((state, a), average.own);
+            if self.averaged[agent].insert((state, a)) {
+                self.averaging += average.own;
+            }
             average.rows.iter().for_each(|&(o, s, p)| each(o, s, p));
         } else {
             let event = self.side[agent].event(state, a, b);
@@ -1082,8 +1086,7 @@ impl Engine {
 
     fn tables(&self) -> u64 {
         if !self.rules.habits {
-            let averaged = self.averaged.iter().flat_map(|x| x.values()).sum::<u64>();
-            return averaged + self.side.iter().map(|x| x.table_products()).sum::<u64>() + self.published.iter().map(|x| x.made).sum::<u64>();
+            return self.averaging + self.side.iter().map(|x| x.table_products()).sum::<u64>() + self.published.iter().map(|x| x.made).sum::<u64>();
         }
         let mut products = 0;
         for (agent, f) in self.base.frontier.iter().enumerate() {
@@ -1109,6 +1112,7 @@ impl Engine {
             self.side = [0, 1].map(|agent| Side::new(&self.physics, agent, self.gamma, self.horizon));
             self.published = Self::published(&self.physics, self.rules);
             self.averaged = Default::default();
+            self.averaging = 0;
             for f in self.base.frontier.iter_mut() {
                 f.kernels.clear();
                 f.qbar.clear();
