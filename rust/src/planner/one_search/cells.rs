@@ -196,16 +196,18 @@ fn position(given: &Given, place: &Place) -> Place {
 }
 
 /// The parts of some corners in a point between them, and how far the mixture with these parts is from the point: rounding may put it a little
-/// outside.
-fn parts_in(corners: &[&Place], point: &Place) -> (f64, Vec<f64>) {
+/// outside. `products` counts.
+fn parts_in(corners: &[&Place], point: &Place, products: &mut u64) -> (f64, Vec<f64>) {
     let mut used: Vec<usize> = (0..corners.len()).collect();
     let mut parts = vec![0.0; corners.len()];
     loop {
+        *products += ((point.len() - 1) * used.len() * (used.len() + 5) / 2 + used.len()) as u64;
         let Some(found) = combination(&used.iter().map(|&k| corners[k]).collect::<Vec<_>>(), point) else { return (f64::INFINITY, parts) };
         // A corner with less than no part is left out.
         let least = argmin(found.iter().copied()).unwrap();
         if found[least] >= 0.0 {
             used.iter().zip(&found).for_each(|(&k, &p)| parts[k] = p);
+            *products += (point.len() * corners.len()) as u64;
             let off = |d: usize| (corners.iter().zip(&parts).map(|(c, p)| p * c[d]).sum::<f64>() - point[d]).abs();
             return ((0..point.len()).map(off).sum(), parts);
         }
@@ -233,17 +235,18 @@ fn combination(corners: &[&Place], point: &Place) -> Option<Vec<f64>> {
     (k > 0).then(|| (0..k).map(|c| m[c][k] / m[c][c]).collect())
 }
 
-/// The tile of a chart that holds a point; with `parts_in` it.
-fn holding(tiles: &[Tile], point: &Place) -> (usize, f64, Vec<f64>) {
-    let look = |tile: usize| {
-        let (off, parts) = parts_in(&tiles[tile].corners.iter().map(|c| &c.1).collect::<Vec<_>>(), point);
+/// The tile of a chart that holds a point; with `parts_in` it, and with the products that this took.
+fn holding(tiles: &[Tile], point: &Place) -> ((usize, f64, Vec<f64>), u64) {
+    let mut products = 0;
+    let mut look = |tile: usize| {
+        let (off, parts) = parts_in(&tiles[tile].corners.iter().map(|c| &c.1).collect::<Vec<_>>(), point, &mut products);
         (tile, off, parts)
     };
     let mut at = look(0);
     while let Some(next) = tiles[at.0].cut.iter().map(|&tile| look(tile)).min_by(|x, y| x.1.total_cmp(&y.1)) {
         at = next;
     }
-    at
+    (at, products)
 }
 
 /// The point with the parts `at` of some corners, and the simplices into which it divides theirs: for each the corner whose place it takes,
@@ -622,6 +625,7 @@ impl Minds {
         // A part of a belief counts the more, the less likely the corner's history was.
         let parts: Vec<f64> = x.corners.iter().zip(at).map(|(c, &w)| if w > 0.0 { w / c.weight } else { 0.0 }).collect();
         let (place, pieces) = divide(x.corners.iter().map(|c| &c.place), &parts);
+        self.counts.asked[1] += (at.len() * (at.len() + 2)) as u64;
         let given = self.cells[agent].cells[cell].given.clone();
         let corner = self.corner(agent, &given, place);
         self.between(agent, corner.belief, x.corners.iter().zip(at).map(|(c, &w)| (c.belief, w)));
@@ -757,7 +761,8 @@ impl Minds {
     fn around(&mut self, agent: usize, cell: usize, corner: &Corner) -> Around {
         let cells = &self.cells[agent];
         let Cell { given, chart, .. } = &cells.cells[cell];
-        let (chart, (tile, off, parts)) = (*chart, holding(&cells.charts[*chart], &position(given, &corner.place)));
+        let (chart, ((tile, off, parts), products)) = (*chart, holding(&cells.charts[*chart], &position(given, &corner.place)));
+        self.counts.asked[1] += products;
         let parts = cells.charts[chart][tile].corners.iter().zip(&parts).map(|(c, &w)| (c.0, w)).collect();
         let around = Around { tile, parts, slip: self.slip(agent, off) };
         self.survey(agent, chart, tile);
@@ -836,6 +841,7 @@ impl Minds {
         }
         let (corners, volume) = (x.corners.clone(), x.volume);
         let (place, pieces) = divide(corners.iter().map(|c| &c.1), at);
+        self.counts.asked[1] += (at.len() * (at.len() + 2)) as u64;
         let given = self.cells[agent].charts[chart][0].corners.iter().map(|c| (c.0, c.1.iter().zip(place.iter()).map(|(x, y)| x * y).sum()));
         let given: Vec<(u32, f64)> = given.filter(|x| x.1 > 0.0).collect();
         let belief = self.mixture(agent, &given);
