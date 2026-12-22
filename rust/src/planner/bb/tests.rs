@@ -70,6 +70,12 @@ fn cases(name: &str, physics: &Rc<dyn Physics>, level: usize, horizon: usize, st
 
 type Law = Rc<[(usize, f64)]>;
 
+impl Tree {
+    fn of(&self, k: usize, a: usize) -> &[Branch] {
+        &self.branches[self.nodes[k].branches[a].range()]
+    }
+}
+
 /// What an engine knows, by the content numbers of `belief.rs`.
 impl Engine {
     /// The belief in `x` made a second time by `belief.rs`, from the same products: the same atoms in the same order, equal in every bit.
@@ -85,6 +91,31 @@ impl Engine {
         let merge = self.rules.merge;
         let known = self.levels[level].minds[k as usize].model.get_or_insert_with(|| m.clone());
         assert!(known.cid == m.cid || merge, "two beliefs under one number");
+    }
+
+    /// Reads the children of `a` once more where the search did not, without counting it: none may have moved unnoticed.
+    pub(super) fn stands(&mut self, t: &Tree, k: usize, a: usize) {
+        let (h, level) = (&t.nodes[k], t.nodes[k].model.level);
+        if h.branches[a].known() {
+            let before = self.work[level].bookkeeping.get();
+            let (q, complete, widest) = self.summed(t, k, a).unwrap();
+            self.work[level].bookkeeping.set(before);
+            assert_eq!((q, complete), (h.q[a], h.complete & 1 << a != 0), "a child has moved and the history above it was not told");
+            assert!(!self.rules.one_branch || widest == h.widest[a], "a child has moved and the widest branch is an old one");
+        }
+    }
+
+    /// The same for the bounds of a history's actions.
+    pub(super) fn settled(&self, h: &History, whole_set: bool) {
+        let (plan, x) = (&self.plans[self.agent(h.model)], &self.work[h.model.level].bookkeeping);
+        let mut again = History { dropped: h.dropped, complete: h.complete, solved: h.solved, ..History::new(h.model, h.r, (h.lo, h.hi), h.q) };
+        let before = x.get();
+        let values = self.drop(plan, &mut again).unwrap();
+        self.close(plan, &mut again, values).and_then(|_| self.look_ahead(plan, &mut again, whole_set)).unwrap();
+        x.set(before);
+        assert_eq!((again.values(), again.dropped, again.end), (h.values(), h.dropped, h.end), "bounds have moved and the history has not");
+        let over = if h.r == self.horizon { h.end } else { h.solved };
+        assert!(over || again.choice == h.choice, "bounds have moved and the choice is an old one");
     }
 
     fn object(&self, m: Id) -> Rc<Model> {
@@ -707,7 +738,7 @@ fn with_bounds(q: &[(f64, f64)]) -> History {
     let mut all = [(f64::NAN, f64::NAN); MOST];
     all[..q.len()].copy_from_slice(q);
     let (lo, hi) = (f64::NEG_INFINITY, f64::INFINITY);
-    History { model: Id { level: 2, k: 0 }, r: 3, lo, hi, q: all, dropped: 0, opened: 0, complete: 0, solved: false, branches: [Run::NONE; MOST], round: 0 }
+    History::new(Id { level: 2, k: 0 }, 3, (lo, hi), all)
 }
 
 /// The example of the dissertation (Figure 5.4): the order of the steps under the printed bounds of three actions.
@@ -718,8 +749,8 @@ fn order_of_the_steps_in_the_published_example() {
     let plan = e.plans[0];
     let mut b0 = with_bounds(&[(150.0, 300.0), (100.0, 175.0), (200.0, 250.0)]);
     let step = |b0: &mut History, values, dropped: u8, next: usize| {
-        e.drop(&plan, b0).unwrap();
-        e.close(&plan, b0).unwrap();
+        let read = e.drop(&plan, b0).unwrap();
+        e.close(&plan, b0, read).unwrap();
         assert_eq!(((b0.lo, b0.hi), b0.dropped, b0.solved), (values, dropped, false));
         assert_eq!((e.choose(b0, true).unwrap(), e.choose(b0, false).unwrap()), (next, next));
     };
@@ -729,7 +760,8 @@ fn order_of_the_steps_in_the_published_example() {
     b0.q[2] = (230.0, 240.0);
     step(&mut b0, (230.0, 240.0), 0b011, 2);
     b0.q[2] = (236.0, 236.0);
-    e.close(&plan, &mut b0).unwrap();
+    let read = e.drop(&plan, &mut b0).unwrap();
+    e.close(&plan, &mut b0, read).unwrap();
     assert!(b0.solved && (b0.lo, b0.hi) == (236.0, 236.0));
 }
 
@@ -755,8 +787,9 @@ fn ends_at_given_bounds() {
             let e = Engine::new(physics.clone(), 2, 3, Rules::named(method).unwrap(), u64::MAX);
             for whole_set in [false, true] {
                 let mut root = with_bounds(&q);
-                e.drop(&e.plans[0], &mut root).unwrap();
-                e.close(&e.plans[0], &mut root).unwrap();
+                let read = e.drop(&e.plans[0], &mut root).unwrap();
+                e.close(&e.plans[0], &mut root, read).unwrap();
+                e.look_ahead(&e.plans[0], &mut root, whole_set).unwrap();
                 let closed = root.solved;
                 let end = e.ended(&Tree { nodes: vec![root], whole_set, rounds: 1, ..Tree::default() }).unwrap();
                 let expected = match (method, whole_set) {
@@ -779,13 +812,13 @@ fn sets_of_actions_are_those_of_the_planner() {
     for k in 0..200_000 {
         let n = 1 + (rng.random() * MOST as f64) as usize;
         let base = [0.0, 1.0, -30.0, 1e6][k % 4];
-        let mut end = || base + [0.0, 1e-9, 2e-9, 1e-3, 1.0][(rng.random() * 5.0) as usize] * (rng.random() * 6.0 - 3.0).round();
-        let mut q: Vec<(f64, f64)> = (0..n).map(|_| (end(), end())).map(|(x, y)| (min(x, y), max(x, y))).collect();
+        let mut number = || base + [0.0, 1e-9, 2e-9, 1e-3, 1.0][(rng.random() * 5.0) as usize] * (rng.random() * 6.0 - 3.0).round();
+        let mut q: Vec<(f64, f64)> = (0..n).map(|_| (number(), number())).map(|(x, y)| (min(x, y), max(x, y))).collect();
         if k % 50 == 0 {
             q[0].0 = q[0].1 + 2e-9;
         }
         let rounding = [0.0, 1e-9, 1e-12][k % 3];
-        match (plausible_sets(&q, TIE_TOLERANCE, rounding), plausible(&q, rounding)) {
+        match (plausible_sets(&q, TIE_TOLERANCE, rounding), plausible(&q, ends(&q), rounding)) {
             (Err(_), Err(_)) => counts[0] += 1,
             (Ok((sure, open)), Ok(set)) => {
                 let as_flags = |set: u8| (0..n).map(|a| set & 1 << a != 0).collect::<Vec<_>>();
@@ -1040,21 +1073,18 @@ fn numbers_read_in_one_round() {
             let beliefs: FxHashMap<Id, &History> = histories.map(|k| (t.nodes[k].model, &t.nodes[k])).collect();
             beliefs.values().filter(|h| h.r > 1 && e.mind(h.model).atoms.len() > 1).map(|h| n.pow(h.r as u32)).sum()
         };
-        // A new history: both ends of every action to see what may be dropped, and again for its value.
-        let new = 4 * n;
+        // Both ends of every action to see what may be dropped, and again for the history's value; where equal histories are one, one reading does for all.
+        let read = if e.rules.merge { 2 * n } else { 4 * n };
         let before = e.work[1].bookkeeping.get() as usize;
-        assert_eq!(before, new + sums(&e, &t, 0..=0), "{method}: the first bounds");
+        assert_eq!(before, read + sums(&e, &t, 0..=0), "{method}: the first bounds");
         e.round(&mut t).unwrap();
         // Equal children are one history if they are not kept apart.
         let (children, histories) = (t.branches.len(), t.nodes.len() - 1);
         assert!(histories > 1 && if e.rules.merge { histories < children } else { histories == children });
-        // The root's choice; the new histories; the action's interval from its children; what may be dropped at the root, and its value.
-        let renewed = 2 * children + 4 * n;
-        let mut round = 4 * n + histories * new + sums(&e, &t, 1..=histories) + renewed;
-        if e.rules.merge {
-            // The root is brought up to date once more, in case other ways have led to its children.
-            round += renewed;
-        }
+        // The root's choice, if it is not known from the reading before; the new histories; the action's interval from its children; what may be dropped at
+        // the root, and its value. The root is not read once more at the end, since no other way has led to its children.
+        let choice = if e.rules.merge { 0 } else { 4 * n };
+        let round = choice + histories * read + sums(&e, &t, 1..=histories) + 2 * children + read;
         assert_eq!(e.work[1].bookkeeping.get() as usize - before, round, "{method}: a round with {children} new histories");
     }
 }

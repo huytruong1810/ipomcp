@@ -171,7 +171,9 @@ struct Work {
     /// state and observation). They do not grow with the nested belief.
     lookups: u64,
     /// Numbers read to bring intervals up to date, to drop actions, to choose where to go on and to see whether the end is reached: the ends of
-    /// the intervals of actions and children, and sums of look-ups that are compared. Neither a product nor a look-up counts them.
+    /// the intervals of actions and children, sums of look-ups that are compared, and one for every history that is told of a move below it. Neither a
+    /// product nor a look-up counts them. Where equal histories are one, numbers are read again only after one of them has moved, and one reading does for
+    /// all that is asked of them; our planner reads them anew for each question.
     bookkeeping: Cell<u64>,
     /// Different models of this level in the beliefs formed one level up.
     met: u64,
@@ -231,6 +233,38 @@ struct History {
     branches: [Run; MOST],
     /// The last round that came here.
     round: u64,
+    // With `Rules::merge`, so that nothing is read again before something behind it has moved.
+    /// The actions with a child that has moved since their bounds were summed up.
+    stale: u8,
+    /// Whether bounds of actions have moved since everything below them here was read off them.
+    moved: bool,
+    /// Where the next round goes on; at a root, whether the search may end.
+    choice: u8,
+    end: bool,
+    /// By action the branch with the largest weighted gap (`Rules::one_branch`).
+    widest: [u32; MOST],
+    /// The last way that was found to lead here, a place in `Tree::ways`.
+    above: u32,
+}
+
+impl History {
+    fn new(model: Id, r: usize, (lo, hi): (f64, f64), q: Bounds) -> History {
+        let (branches, widest) = ([Run::NONE; MOST], [NONE; MOST]);
+        let (dropped, opened, complete, solved) = (0, 0, 0, false);
+        let (stale, moved, choice, end, above) = (0, false, 0, false, NONE);
+        History { model, r, lo, hi, q, dropped, opened, complete, solved, branches, round: 0, stale, moved, choice, end, widest, above }
+    }
+
+    /// New bounds of `a`: whatever was read off the old ones has to be read again.
+    fn set(&mut self, a: usize, q: (f64, f64), complete: bool) {
+        self.q[a] = q;
+        self.complete = self.complete & !(1 << a) | (complete as u8) << a;
+        self.moved = true;
+    }
+
+    fn values(&self) -> (f64, f64, bool) {
+        (self.lo, self.hi, self.solved)
+    }
 }
 
 /// The histories of a search; with `Rules::merge` those of all searches of its level.
@@ -238,6 +272,8 @@ struct History {
 struct Tree {
     nodes: Vec<History>,
     branches: Vec<Branch>,
+    /// With `Rules::merge`: the ways that lead to a history, each a history above it, its action and the place of the way found before.
+    ways: Vec<(u32, u8, u32)>,
     /// With `Rules::merge`: histories by belief and steps to go.
     places: FxHashMap<(u32, u32), u32>,
     /// The search at work: its root, what it asks, its rounds so far.
@@ -251,8 +287,26 @@ struct Tree {
 }
 
 impl Tree {
-    fn of(&self, k: usize, a: usize) -> &[Branch] {
-        &self.branches[self.nodes[k].branches[a].range()]
+    /// Bounds on probability times value of a branch, and whether its child is solved.
+    fn ends(&self, x: usize) -> (f64, f64, bool) {
+        let b = &self.branches[x];
+        match self.nodes.get(b.child as usize) {
+            Some(child) => (b.p * child.lo, b.p * child.hi, child.solved),
+            None => (b.lo, b.hi, false),
+        }
+    }
+
+    /// Takes the branch `x` for the widest if its gap is larger: the probability times the gap of a child that is not solved.
+    fn wider(&self, widest: &mut (u32, f64), x: usize) {
+        let b = &self.branches[x];
+        let gap = match self.nodes.get(b.child as usize) {
+            Some(child) if child.solved => return,
+            Some(child) => b.p * (child.hi - child.lo),
+            None => b.hi - b.lo,
+        };
+        if gap > widest.1 {
+            *widest = (x as u32, gap);
+        }
     }
 }
 
@@ -396,6 +450,13 @@ impl Engine {
         x.set(x.get() + numbers as u64);
     }
 
+    /// Bounds of actions, read for one more question. Where equal histories are one, all questions are asked at one reading, counted by `read_off`.
+    fn reread(&self, level: usize, numbers: usize) {
+        if !self.rules.merge {
+            self.read(level, numbers);
+        }
+    }
+
     /// Ends the run at the limit of all products together or at the limit of memory.
     fn check(&mut self) -> Result<(), Error> {
         // The tables of our planner are counted at the end only.
@@ -492,7 +553,7 @@ impl Engine {
         } else {
             let q = self.search(m)?;
             self.read(m.level, 2 * n);
-            plausible(&q[..n], self.plans[agent].rounding)?
+            plausible(&q[..n], ends(&q[..n]), self.plans[agent].rounding)?
         };
         self.mind_mut(m).law = law;
         Ok(law)
@@ -890,7 +951,8 @@ impl Engine {
                     let bounds = self.by_tables(level, r - 1, known, &mass)?;
                     // The best of n, below and above, and their part in the sum over the observations.
                     self.read(level, 2 * n + 2);
-                    each.push((o, largest(bounds[..n].iter().map(|x| x.0)), largest(bounds[..n].iter().map(|x| x.1))));
+                    let (lo, hi) = ends(&bounds[..n]);
+                    each.push((o, lo, hi));
                 }
                 let reward = self.reward(m, a)?;
                 *q = (reward + self.gamma * fsum(each.iter().map(|b| b.1)), reward + self.gamma * fsum(each.iter().map(|b| b.2)));
@@ -919,15 +981,19 @@ impl Engine {
             let k = *t.places.entry((m.k, r as u32)).or_insert(new);
             if k != new {
                 let h = &mut t.nodes[k as usize];
+                let before = h.values();
                 (h.lo, h.hi) = tighten(within, (h.lo, h.hi), plan.gap)?;
                 h.solved |= self.rules.drop && h.hi - h.lo <= plan.epsilon;
+                if h.values() != before {
+                    self.tell(t, k as usize);
+                }
                 return Ok(k);
             }
         }
         self.meet(m);
         let q = self.start(m, r)?.q;
         self.work[m.level].histories += 1;
-        let mut h = History { model: m, r, lo: within.0, hi: within.1, q, dropped: 0, opened: 0, complete: 0, solved: false, branches: [Run::NONE; MOST], round: 0 };
+        let mut h = History::new(m, r, within, q);
         if self.rules.modeled_step && r == 1 {
             // The last step's rewards are exact.
             let best = largest(h.q[..n].iter().map(|x| x.0));
@@ -940,7 +1006,7 @@ impl Engine {
                     self.outlook(m, a)?;
                 }
             }
-            self.drop(&plan, &mut h)?;
+            let values = self.drop(&plan, &mut h)?;
             let kept = every(n) & !h.dropped;
             if self.rules.two_steps && r == 2 && bits(kept).any(|a| h.q[a].0 != h.q[a].1) {
                 for a in bits(kept) {
@@ -953,9 +1019,13 @@ impl Engine {
                 (h.lo, h.hi) = tighten(within, (best, best), plan.gap)?;
                 h.solved = true;
             } else {
-                self.close(&plan, &mut h)?;
+                self.close(&plan, &mut h, values)?;
+            }
+            if self.rules.merge {
+                self.read(m.level, 2 * n);
             }
         }
+        self.look_ahead(&plan, &mut h, t.whole_set)?;
         t.nodes.push(h);
         Ok(t.nodes.len() as u32 - 1)
     }
@@ -977,32 +1047,92 @@ impl Engine {
         Ok(self.reward(m, a)? + self.gamma * sum(&terms))
     }
 
-    /// Drops the actions that can no longer be best (Algorithm 2, lines 7 to 9; Algorithm 3, lines 13 to 15), by the test of our planner.
-    fn drop(&self, plan: &Plan, h: &mut History) -> Result<(), Error> {
+    /// Drops the actions that can no longer be best (Algorithm 2, lines 7 to 9; Algorithm 3, lines 13 to 15), by the test of our planner. Gives the largest
+    /// lower and the largest upper bound, which are also the history's own.
+    fn drop(&self, plan: &Plan, h: &mut History) -> Result<(f64, f64), Error> {
+        let q = &h.q[..plan.n];
+        let values = ends(q);
         if self.rules.drop {
-            self.read(h.model.level, 2 * plan.n);
-            h.dropped |= every(plan.n) & !plausible(&h.q[..plan.n], plan.rounding)?;
+            self.reread(h.model.level, 2 * plan.n);
+            h.dropped |= every(plan.n) & !plausible(q, values, plan.rounding)?;
         }
-        Ok(())
+        Ok(values)
     }
 
-    /// The history's two values from its actions'; it is solved once they are equal, up to the planner's epsilon.
-    fn close(&self, plan: &Plan, h: &mut History) -> Result<(), Error> {
-        self.read(h.model.level, 2 * plan.n);
-        let values = (largest(h.q[..plan.n].iter().map(|x| x.0)), largest(h.q[..plan.n].iter().map(|x| x.1)));
+    /// The history's two values, `values` being those of its actions; it is solved once they are equal, up to the planner's epsilon.
+    fn close(&self, plan: &Plan, h: &mut History, values: (f64, f64)) -> Result<(), Error> {
+        self.reread(h.model.level, 2 * plan.n);
         (h.lo, h.hi) = tighten((h.lo, h.hi), values, plan.gap)?;
         h.solved = if self.rules.drop { h.solved || h.hi - h.lo <= plan.epsilon } else { h.complete == every(plan.n) };
         Ok(())
     }
 
+    /// With `Rules::merge`, at the same reading of the bounds: where the next round goes on, and at a root whether there has to be one.
+    fn look_ahead(&self, plan: &Plan, h: &mut History, whole_set: bool) -> Result<(), Error> {
+        if self.rules.merge {
+            let root = h.r == self.horizon;
+            h.end = root && self.asked(plan, h, whole_set)?;
+            if !if root { h.end } else { h.solved } {
+                h.choice = self.choose(h, root)? as u8;
+            }
+        }
+        Ok(())
+    }
+
+    /// Reads off the bounds of its actions, after one of them has moved, all that is asked of a history: what may be dropped, its values, where to go on.
+    /// Those above it are told if its values have moved.
+    fn read_off(&self, t: &mut Tree, k: usize) -> Result<(), Error> {
+        let h = &mut t.nodes[k];
+        if self.rules.merge && !std::mem::replace(&mut h.moved, false) {
+            #[cfg(test)]
+            self.settled(h, t.whole_set);
+            return Ok(());
+        }
+        let (plan, before) = (&self.plans[self.agent(h.model)], h.values());
+        let values = self.drop(plan, h)?;
+        self.close(plan, h, values)?;
+        self.look_ahead(plan, h, t.whole_set)?;
+        if self.rules.merge {
+            self.read(h.model.level, 2 * plan.n);
+            if h.values() != before {
+                self.tell(t, k);
+            }
+        }
+        Ok(())
+    }
+
+    /// Tells the histories above one that has moved which of their sums no longer hold.
+    fn tell(&self, t: &mut Tree, k: usize) {
+        let (mut told, mut way) = (0, t.nodes[k].above);
+        while way != NONE {
+            let (above, a, next) = t.ways[way as usize];
+            t.nodes[above as usize].stale |= 1 << a;
+            (told, way) = (told + 1, next);
+        }
+        self.read(t.nodes[k].model.level, told);
+    }
+
+    /// Notes that `child` stands behind the action `a` of `k`.
+    fn attach(&self, t: &mut Tree, k: usize, a: usize, child: u32) {
+        if self.rules.merge {
+            let way = t.nodes[child as usize].above;
+            if way == NONE || (t.ways[way as usize].0, t.ways[way as usize].1) != (k as u32, a as u8) {
+                t.nodes[child as usize].above = t.ways.len() as u32;
+                t.ways.push((k as u32, a as u8, way));
+            }
+        }
+        t.nodes[k].stale |= 1 << a;
+    }
+
     /// The action of a round: the largest upper value; of equal ones the widest. A root takes only actions that may be best and are open.
     fn choose(&self, h: &History, root: bool) -> Result<usize, Error> {
         let plan = &self.plans[self.agent(h.model)];
-        self.read(h.model.level, 2 * plan.n * if root && self.rules.drop { 2 } else { 1 });
+        self.reread(h.model.level, 2 * plan.n * if root && self.rules.drop { 2 } else { 1 });
         let width = |a: usize| h.q[a].1 - h.q[a].0;
         let mut kept = every(plan.n) & !if self.rules.drop { h.dropped } else { h.complete };
         if root && self.rules.drop {
-            let open = bits(plausible(&h.q[..plan.n], plan.rounding)?).filter(|&a| width(a) > plan.epsilon).fold(0, |set, a| set | 1 << a);
+            let q = &h.q[..plan.n];
+            let open = bits(plausible(q, ends(q), plan.rounding)?).filter(|&a| width(a) > plan.epsilon).fold(0, |set, a| set | 1 << a);
             if open != 0 {
                 kept = open;
             }
@@ -1029,12 +1159,13 @@ impl Engine {
                 return Ok(());
             }
         }
-        let a = self.choose(&t.nodes[k], k == t.root)?;
+        let a = if self.rules.merge { t.nodes[k].choice as usize } else { self.choose(&t.nodes[k], k == t.root)? };
         let (m, r) = (t.nodes[k].model, t.nodes[k].r);
         let (level, me) = (m.level, self.agent(m));
         let new = t.nodes[k].opened & 1 << a == 0;
         if new {
             t.moved = true;
+            t.nodes[k].stale |= 1 << a;
             self.work[level].openings += 1;
             if self.rules.late_beliefs {
                 let start = self.start(m, r)?;
@@ -1049,8 +1180,8 @@ impl Engine {
         }
         if r == 1 {
             let x = self.reward(m, a)?;
-            t.nodes[k].q[a] = tighten(t.nodes[k].q[a], (x, x), self.plans[me].gap)?;
-            t.nodes[k].complete |= 1 << a;
+            let q = tighten(t.nodes[k].q[a], (x, x), self.plans[me].gap)?;
+            t.nodes[k].set(a, q, true);
         } else if !self.rules.late_beliefs && new {
             // Algorithm 4: a child with its nested belief for every observation.
             let start = if self.rules.modeled_step { Some((self.start(m, r)?, self.physics.all_observations(me))) } else { None };
@@ -1059,6 +1190,7 @@ impl Engine {
                 let After { seen, next, p } = self.levels[level].afters[x];
                 let (lo, hi) = start.as_ref().map_or((f64::NEG_INFINITY, f64::INFINITY), |(start, names)| start.branch(a, names[seen as usize]));
                 let child = self.begin(t, Id { level, k: next }, r - 1, (lo / p, hi / p))?;
+                self.attach(t, k, a, child);
                 t.branches.push(Branch { seen, child, p, lo, hi });
             }
             t.nodes[k].branches[a] = Run::new(from, t.branches.len());
@@ -1073,31 +1205,23 @@ impl Engine {
                 }
             }
         } else {
-            let branches = t.nodes[k].branches[a];
-            self.read(level, 2 * branches.len());
-            let mut widest: Option<(usize, f64)> = None;
-            for x in branches.range() {
-                let branch = &t.branches[x];
-                let gap = if branch.child == NONE {
-                    branch.hi - branch.lo
-                } else {
-                    let child = &t.nodes[branch.child as usize];
-                    if child.solved {
-                        continue;
-                    }
-                    branch.p * (child.hi - child.lo)
-                };
-                if gap > 0.0 && widest.is_none_or(|w| gap > w.1) {
-                    widest = Some((x, gap));
-                }
+            if new || !self.rules.merge {
+                let branches = t.nodes[k].branches[a];
+                self.read(level, 2 * branches.len());
+                let mut widest = (NONE, 0.0);
+                branches.range().for_each(|x| t.wider(&mut widest, x));
+                t.nodes[k].widest[a] = widest.0;
             }
-            if let Some((x, _)) = widest {
+            if t.nodes[k].widest[a] != NONE {
+                let x = t.nodes[k].widest[a] as usize;
                 let Branch { seen, child, p, lo, hi } = t.branches[x];
                 if child != NONE {
                     self.visit(t, child as usize)?;
                 } else {
                     let next = self.successor(m, a, seen, HISTORY)?;
-                    t.branches[x].child = self.begin(t, Id { level, k: next }, r - 1, (lo / p, hi / p))?;
+                    let child = self.begin(t, Id { level, k: next }, r - 1, (lo / p, hi / p))?;
+                    self.attach(t, k, a, child);
+                    t.branches[x].child = child;
                 }
             }
         }
@@ -1108,53 +1232,57 @@ impl Engine {
     /// The two values of `a` from its children (Algorithm 5), then the history's.
     fn back_up(&mut self, t: &mut Tree, k: usize, a: usize) -> Result<(), Error> {
         self.gather(t, k, a)?;
-        let plan = self.plans[self.agent(t.nodes[k].model)];
-        self.drop(&plan, &mut t.nodes[k])?;
-        self.close(&plan, &mut t.nodes[k])
+        self.read_off(t, k)
     }
 
     fn gather(&mut self, t: &mut Tree, k: usize, a: usize) -> Result<(), Error> {
-        let (m, r) = (t.nodes[k].model, t.nodes[k].r);
-        if r == 1 {
+        let h = &t.nodes[k];
+        if h.r == 1 {
             return Ok(());
         }
-        let reward = self.reward(m, a)?;
-        let branches = t.of(k, a);
-        self.read(m.level, 2 * branches.len());
-        let ends = |b: &Branch| match t.nodes.get(b.child as usize) {
-            Some(child) => (b.p * child.lo, b.p * child.hi, child.solved),
-            None => (b.lo, b.hi, false),
-        };
-        let mut complete = true;
-        let mut total = |high: bool| {
-            self.terms.clear();
-            for b in branches {
-                let (lo, hi, solved) = ends(b);
-                complete &= solved;
-                self.terms.push(if high { hi } else { lo });
-            }
-            sum(&self.terms)
-        };
-        let values = (reward + self.gamma * total(false), reward + self.gamma * total(true));
-        let q = tighten(t.nodes[k].q[a], values, self.plans[self.agent(m)].gap)?;
+        if self.rules.merge && h.stale & 1 << a == 0 {
+            #[cfg(test)]
+            self.stands(t, k, a);
+            return Ok(());
+        }
+        t.nodes[k].stale &= !(1 << a);
+        let (q, complete, widest) = self.summed(t, k, a)?;
         let h = &mut t.nodes[k];
-        t.moved |= (q, complete) != (h.q[a], h.complete & 1 << a != 0);
-        h.q[a] = q;
-        h.complete = h.complete & !(1 << a) | (complete as u8) << a;
+        h.widest[a] = widest;
+        if (q, complete) != (h.q[a], h.complete & 1 << a != 0) {
+            t.moved = true;
+            h.set(a, q, complete);
+        }
         Ok(())
+    }
+
+    /// From one reading of the children: the bounds of `a`, within those that it has, whether all children are solved, and the branch with the largest gap.
+    fn summed(&mut self, t: &Tree, k: usize, a: usize) -> Result<((f64, f64), bool, u32), Error> {
+        let (m, branches) = (t.nodes[k].model, t.nodes[k].branches[a]);
+        let reward = self.reward(m, a)?;
+        self.read(m.level, 2 * branches.len());
+        let (mut complete, mut widest) = (true, (NONE, 0.0));
+        self.terms.clear();
+        self.plain.clear();
+        for x in branches.range() {
+            let (lo, hi, solved) = t.ends(x);
+            complete &= solved;
+            self.terms.push(lo);
+            self.plain.push(hi);
+            if self.rules.one_branch && self.rules.merge {
+                t.wider(&mut widest, x);
+            }
+        }
+        let values = (reward + self.gamma * sum(&self.terms), reward + self.gamma * sum(&self.plain));
+        Ok((tighten(t.nodes[k].q[a], values, self.plans[self.agent(m)].gap)?, complete, widest.0))
     }
 
     /// Brings a history up to date with its children, which other ways may have led to. This takes no products.
     fn renew(&mut self, t: &mut Tree, k: usize) -> Result<(), Error> {
-        let plan = self.plans[self.agent(t.nodes[k].model)];
-        for a in 0..plan.n {
-            let h = &t.nodes[k];
-            if h.opened & !h.dropped & 1 << a != 0 && h.branches[a].known() && h.branches[a].len() > 0 {
-                self.gather(t, k, a)?;
-            }
+        for a in bits(t.nodes[k].stale & t.nodes[k].opened & !t.nodes[k].dropped) {
+            self.gather(t, k, a)?;
         }
-        self.drop(&plan, &mut t.nodes[k])?;
-        self.close(&plan, &mut t.nodes[k])
+        self.read_off(t, k)
     }
 
     /// The search of `m` with its first bounds.
@@ -1165,28 +1293,37 @@ impl Engine {
         Ok(t)
     }
 
-    /// Whether the search may end. As published: the root's two values are equal; for the whole set also every action that may be best is closed (the
-    /// rule of our planner, `Bank::resolved`). `early`: what is asked is known, whatever the width of the best action's own value.
     fn ended(&self, t: &Tree) -> Result<bool, Error> {
         let root = &t.nodes[t.root];
-        let plan = &self.plans[self.agent(root.model)];
-        if !self.rules.drop || !(t.whole_set || self.rules.early) || (self.rules.habits && t.rounds == 0 && !root.solved) {
+        if self.rules.merge {
+            Ok(root.end)
+        } else if self.rules.habits && t.rounds == 0 && !root.solved {
+            Ok(false)
+        } else {
+            self.asked(&self.plans[self.agent(root.model)], root, t.whole_set)
+        }
+    }
+
+    /// Whether a search may end at these bounds of its root. As published: the root's two values are equal; for the whole set also every action that may
+    /// be best is closed (the rule of our planner, `Bank::resolved`). `early`: what is asked is known, whatever the width of the best action's own value.
+    fn asked(&self, plan: &Plan, root: &History, whole_set: bool) -> Result<bool, Error> {
+        if !self.rules.drop || !(whole_set || self.rules.early) {
             return Ok(root.solved);
         }
-        let read = |times: usize| self.read(root.model.level, times * 2 * plan.n);
+        let read = |times: usize| self.reread(root.model.level, times * 2 * plan.n);
         read(1);
         let mut q = root.q;
-        if root.solved && (!t.whole_set || bits(every(plan.n) & !root.dropped).all(|a| q[a].1 - q[a].0 <= plan.epsilon)) {
+        if root.solved && (!whole_set || bits(every(plan.n) & !root.dropped).all(|a| q[a].1 - q[a].0 <= plan.epsilon)) {
             return Ok(true);
         }
-        let plausible = plausible(&q[..plan.n], plan.rounding)?;
+        let plausible = plausible(&q[..plan.n], ends(&q[..plan.n]), plan.rounding)?;
         if certain(&q[..plan.n], plausible, plan.rounding) == plausible {
             return Ok(true);
         }
         if !self.rules.early {
             return Ok(false);
         }
-        if t.whole_set {
+        if whole_set {
             // One action is left: it is the set. Actions that may tie have to be closed.
             return Ok(plausible.count_ones() == 1);
         }
@@ -1195,7 +1332,7 @@ impl Engine {
         let leader = leader(&q[..plan.n]);
         q[leader].1 = q[leader].0;
         let q = &q[..plan.n];
-        Ok(certain(q, self::plausible(q, plan.rounding)?, plan.rounding) & 1 << leader != 0)
+        Ok(certain(q, self::plausible(q, ends(q), plan.rounding)?, plan.rounding) & 1 << leader != 0)
     }
 
     /// One round from the root. A round that changes nothing would be repeated for ever.
@@ -1417,19 +1554,23 @@ fn share(law: u8) -> f64 {
     1.0 / law.count_ones() as f64
 }
 
-/// The second set of `plausible_sets`: the actions that may be best.
-fn plausible(q: &[(f64, f64)], rounding: f64) -> Result<u8, Error> {
+/// The largest lower and the largest upper bound.
+fn ends(q: &[(f64, f64)]) -> (f64, f64) {
+    (largest(q.iter().map(|x| x.0)), largest(q.iter().map(|x| x.1)))
+}
+
+/// The second set of `plausible_sets`: the actions that may be best. The largest lower and the largest upper bound are given.
+fn plausible(q: &[(f64, f64)], (lo, hi): (f64, f64), rounding: f64) -> Result<u8, Error> {
     if !q.iter().all(|b| b.0 <= b.1 + rounding) {
         plausible_sets(q, TIE_TOLERANCE, rounding)?;
     }
-    let (lo, hi) = (largest(q.iter().map(|b| b.0)), largest(q.iter().map(|b| b.1)));
     let tau = TIE_TOLERANCE * max(max(1.0, lo.abs()), hi.abs());
     Ok(q.iter().enumerate().fold(0, |set, (a, b)| set | ((b.1 >= lo - tau - rounding) as u8) << a))
 }
 
 /// The first set of `plausible_sets`, given the second: the actions that are best whatever the values are.
 fn certain(q: &[(f64, f64)], plausible: u8, rounding: f64) -> u8 {
-    let (lo, hi) = (largest(q.iter().map(|b| b.0)), largest(q.iter().map(|b| b.1)));
+    let (lo, hi) = ends(q);
     let tau = if lo <= 0.0 && 0.0 <= hi { TIE_TOLERANCE } else { TIE_TOLERANCE * max(1.0, min(lo.abs(), hi.abs())) };
     let sure = |a: usize| q[a].0 >= hi - tau && q.iter().enumerate().all(|(other, o)| other == a || q[a].0 >= o.1 - tau + rounding);
     bits(plausible).filter(|&a| sure(a)).fold(0, |set, a| set | 1 << a)
