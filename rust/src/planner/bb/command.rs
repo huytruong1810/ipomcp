@@ -8,8 +8,9 @@
 //!   nor a look-up counts. It is not part of the work and has no limit.
 //! - `models_met`; `models_by_tables`: their best actions are known from the tables at their own belief; `models_searched`: solved, with at least one
 //!   step of a search inside.
-//! - `--again`: after the decision everything is forgotten but the physics and the tables over physical states, and it is made once more, as a later
-//!   decision would be. It has to come out the same, with no product for tables. Its row stands under `again`.
+//! - `--again`: after the decision everything is forgotten but what follows from the physics alone, that is its laws, their layouts for lists of
+//!   states (`lists.rs`) and the tables over physical states, and it is made once more, as a later decision would be. It has to come out the same,
+//!   with no product for tables. Its row stands under `again`.
 //! - `--clock`: `cpu_seconds`, the processor time from the first step of the decision to the action that it takes, the making of the tables over
 //!   physical states included; the later decision has a clock of its own. Without the flag no clock is read.
 

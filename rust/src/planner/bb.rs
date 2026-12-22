@@ -380,7 +380,8 @@ pub struct Engine {
     lines: Vec<Lines>,
 }
 
-/// What a new count forgets first: all but the tables over physical states; everything.
+/// What a new count forgets first: all but what follows from the physics alone (its laws, the layouts of `lists.rs`, the tables over physical states);
+/// everything.
 #[derive(Clone, Copy, PartialEq)]
 enum Forget {
     Beliefs,
