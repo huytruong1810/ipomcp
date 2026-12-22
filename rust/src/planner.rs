@@ -318,6 +318,9 @@ struct PolicyEntry {
     delta: f64,
 }
 
+/// DIAGNOSTIC (P3), never timed as a method: the memory of the rollout policy, (state, mass) in Python's order. The gap rule never reads it.
+type Memory = Rc<[(u32, f64)]>;
+
 /// The solver bank of one decision: the filter, the integrals, the modeled policies and the frontier tables.
 pub struct Bank {
     physics: Rc<dyn Physics>,
@@ -335,6 +338,8 @@ pub struct Bank {
     /// `_modeled_searches`: (level, reason) -> [searches, simulations, largest, at_budget]; `_modeled_solves`.
     searches: BTreeMap<(usize, &'static str), [u64; 4]>,
     solves: u64,
+    /// DIAGNOSTIC (P3): `_rollout_posterior`, which no cold start empties, in Python either.
+    memories: FxHashMap<(Vec<(u32, u64)>, usize, u32, usize), Memory>,
     /// `_observation_orders`: {observation: position in `get_all_observations`} per agent.
     orders: [Option<FxHashMap<u32, usize>>; 2],
     rewards: FxHashMap<u32, Rc<[f64]>>,
@@ -388,6 +393,8 @@ pub struct Tree {
     nodes: Vec<Node>,
     children: FxHashMap<(usize, usize, u32), usize>,
     model: Rc<Model>,
+    /// DIAGNOSTIC (P3): `_physical_marginal(model)`.
+    memory: Memory,
     simulations: usize,
     /// The root's `visit_count`: the simulations that ran.
     runs: usize,
@@ -395,7 +402,12 @@ pub struct Tree {
 
 impl Tree {
     fn new(model: Rc<Model>) -> Tree {
-        Tree { nodes: vec![Node::default()], children: FxHashMap::default(), model, simulations: 0, runs: 0 }
+        let mut marginal: IndexMap<u32, f64> = IndexMap::new();
+        for (state, _, mass) in &model.belief.as_ref().unwrap().mass {
+            *marginal.entry(*state).or_insert(0.0) += mass;
+        }
+        let memory: Memory = std::hint::black_box(marginal.into_iter().collect());
+        Tree { nodes: vec![Node::default()], children: FxHashMap::default(), model, memory, simulations: 0, runs: 0 }
     }
 
     fn child(&self, node: usize, action: usize, observation: u32) -> Option<usize> {
@@ -478,6 +490,7 @@ impl Bank {
             readers: BTreeSet::new(),
             searches: BTreeMap::new(),
             solves: 0,
+            memories: FxHashMap::default(),
             orders: [None, None],
             rewards: FxHashMap::default(),
             laws: FxHashMap::default(),
@@ -749,6 +762,41 @@ impl Bank {
         belief::forget_digests();
     }
 
+    /// `update_rollout_memory`: tiger's Bayes step with the other agent uniform, stored by its arguments; every other domain keeps the memory.
+    fn next_memory(&mut self, memory: &Memory, action: usize, observation: u32, agent: usize) -> Result<Memory, Error> {
+        if self.physics.name() != "tiger-joint" {
+            return Ok(memory.clone());
+        }
+        let key = (memory.iter().map(|&(s, w)| (s, w.to_bits())).collect::<Vec<_>>(), action, observation, agent);
+        if let Some(known) = self.memories.get(&key) {
+            return Ok(known.iter().copied().collect()); // Python hands out a copy
+        }
+        let others = self.physics.n_actions(1 - agent);
+        let mut posterior: IndexMap<u32, f64> = self.physics.initial().iter().map(|&(s, _)| (s, 0.0)).collect();
+        for &(state, mass) in memory.iter() {
+            for other in 0..others {
+                let joint = if agent == 0 { [action, other] } else { [other, action] };
+                for t in self.physics.transition(state, joint).iter() {
+                    let likelihood = self.physics.observe(t.to, joint, agent).iter().find(|x| x.0 == observation).map_or(0.0, |x| x.1);
+                    *posterior.get_mut(&t.to).unwrap() += mass * t.p * likelihood / others as f64;
+                }
+            }
+        }
+        let evidence = fsum(posterior.values().copied());
+        if evidence == 0.0 {
+            return Err(Error::Other("ValueError: Impossible Tiger observation for the rollout memory".into()));
+        }
+        let next: Memory = posterior.into_iter().map(|(s, w)| (s, w / evidence)).collect();
+        crate::trace::event("memories", || format!("step {agent} {action} {} {} -> {}", self.physics.obs_value(observation).stable(false), self.shown(memory), self.shown(&next)));
+        self.memories.insert(key, next.clone());
+        Ok(next.iter().copied().collect())
+    }
+
+    /// Asked in a trace build alone, for the comparison with Python.
+    fn shown(&self, memory: &Memory) -> String {
+        memory.iter().map(|&(s, w)| format!("{}={}", self.physics.state_text(s).1, crate::num::float_hex(w))).collect::<Vec<_>>().join(" ")
+    }
+
     fn config_of(&self, model: &Model) -> Config {
         if (model.frame.agent, model.frame.level) == self.top { self.own } else { self.lower }
     }
@@ -794,11 +842,15 @@ impl Bank {
             return Err(Error::Other("ValueError: Search budget must evaluate every action".into()));
         }
         let model = tree.model.clone();
+        let memory = tree.memory.clone();
+        if tree.simulations == 0 {
+            crate::trace::event("memories", || format!("search {} {} {} {}", plan.agent, model.frame.level, belief::digest_of(model.belief.as_ref().unwrap()), self.shown(&memory)));
+        }
         for _ in tree.simulations..simulations {
             if self.resolved(plan, tree, 0)? {
                 break;
             }
-            self.simulate(plan, tree, 0, 0, &model)?;
+            self.simulate(plan, tree, 0, 0, &memory, &model)?;
             tree.runs += 1;
         }
         tree.simulations = simulations;
@@ -820,7 +872,7 @@ impl Bank {
     }
 
     /// `_simulate_certified` (the gap rule).
-    fn simulate(&mut self, plan: &Plan, tree: &mut Tree, node: usize, depth: usize, model: &Rc<Model>) -> Result<f64, Error> {
+    fn simulate(&mut self, plan: &Plan, tree: &mut Tree, node: usize, depth: usize, memory: &Memory, model: &Rc<Model>) -> Result<f64, Error> {
         let remaining = self.depth - depth;
         if tree.nodes[node].cert.as_ref().is_none_or(|c| !c.expanded) {
             self.expand(plan, tree, node, model, remaining)?;
@@ -829,7 +881,7 @@ impl Bank {
         if solved && (depth > 0 || self.resolved(plan, tree, node)?) {
             return Ok(tree.nodes[node].cert.as_ref().unwrap().lo.unwrap());
         }
-        self.directed_step(plan, tree, node, depth, model)
+        self.directed_step(plan, tree, node, depth, memory, model)
     }
 
     fn directed_action(&self, plan: &Plan, cert: &Cert, depth: usize) -> Result<usize, Error> {
@@ -848,7 +900,7 @@ impl Bank {
         Ok(tied[argmax(tied.iter().map(|&a| width(a))).unwrap()])
     }
 
-    fn directed_step(&mut self, plan: &Plan, tree: &mut Tree, node: usize, depth: usize, model: &Rc<Model>) -> Result<f64, Error> {
+    fn directed_step(&mut self, plan: &Plan, tree: &mut Tree, node: usize, depth: usize, memory: &Memory, model: &Rc<Model>) -> Result<f64, Error> {
         let remaining = self.depth - depth;
         let action = self.directed_action(plan, tree.nodes[node].cert.as_ref().unwrap(), depth)?;
         let stored = tree.nodes[node].cert.as_ref().unwrap().law[action].clone();
@@ -897,7 +949,8 @@ impl Bank {
                 let lo = tree.nodes[child].cert.as_ref().unwrap().lo;
                 tree.nodes[child].rollout_value = lo;
             } else {
-                self.simulate(plan, tree, child, depth + 1, &next_model)?;
+                let next_memory = std::hint::black_box(self.next_memory(memory, action, observation, plan.agent)?);
+                self.simulate(plan, tree, child, depth + 1, &next_memory, &next_model)?;
             }
         }
         let mut terms = Vec::with_capacity(law.len());
