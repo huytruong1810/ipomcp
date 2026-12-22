@@ -113,14 +113,15 @@ struct Tile {
     /// Where it was cut: the parts of its corners in the new one, and for each corner that has a part the tile in which the new one takes its
     /// place.
     cut: Option<(Vec<f64>, Vec<usize>)>,
-    /// How many solved beliefs have offered it their plans.
-    asked: Option<usize>,
+    /// How many of `Cells::plans` were offered to it, and how many beliefs were solved when it was put together.
+    asked: usize,
+    solved: usize,
     /// Is the other agent's value known all over the tile? Then nothing more is to be learned.
     known: bool,
-    /// The plans that may be the best somewhere in it, with their returns at its corners: no other one leads them all over it. In a known tile
-    /// one for each first action that is best there.
-    plans: Vec<(usize, Box<[f64]>)>,
-    /// The plans of a known tile; else the best at each corner.
+    /// The plans that may be the best somewhere in it: no other one leads them all over it. In a known tile one for each first action that is
+    /// best there.
+    plans: Vec<Plan>,
+    /// The names of the plans of a known tile; else of the best at each corner.
     lead: Vec<usize>,
     /// The first actions that may be best somewhere in it.
     possible: u32,
@@ -128,13 +129,20 @@ struct Tile {
     changed: u64,
 }
 
+/// A plan at a tile: its place in `Cells::plans`, its first action, and its returns at the corners.
+#[derive(Clone, Debug)]
+struct Plan {
+    name: usize,
+    first: usize,
+    returns: Box<[f64]>,
+}
+
 /// What is known at one belief, the corner of a tile.
 struct Known {
     /// By first action: the value of the table over states, and the smallest upper value so far.
     table: Box<[f64]>,
     up: Box<[f64]>,
-    /// By plan: its return, NaN where nobody has asked. The first n repeat an action to the end; then n for every solved belief, one for each
-    /// first action.
+    /// By plan of `Cells::plans`: its return, NaN where nobody has asked.
     returns: Vec<f64>,
     /// How many solved beliefs have been asked for upper values; nobody needs to be asked once the problem was solved here.
     asked: usize,
@@ -161,13 +169,14 @@ pub struct Cells {
     /// The chart of the given beliefs.
     chart_of: FxHashMap<Box<[u32]>, usize>,
     known: FxHashMap<u32, Known>,
+    /// The plans that are asked, by the solved belief that they come from and their first action. The first ones repeat an action to the end. Of a
+    /// solved belief's plans those are asked that return more there than all others with the same first action.
+    plans: Vec<(Option<usize>, usize)>,
     /// How often something that is known has changed.
     now: u64,
     after: FxHashMap<(u32, usize), After>,
     /// Items by the numbers that make them.
     index: FxHashMap<Box<[u64]>, Vec<(Vec<f64>, u32)>>,
-    /// The items that are open cells and not too small.
-    open: Vec<u32>,
     /// Cells that were closed, and simplices that were cut.
     pub closed: u64,
     pub cuts: u64,
@@ -185,7 +194,7 @@ enum Next {
 
 impl Tile {
     fn new(corners: Vec<(u32, Place)>, volume: f64) -> Tile {
-        Tile { corners, volume, cut: None, asked: None, known: false, plans: Vec::new(), lead: Vec::new(), possible: u32::MAX, changed: 0 }
+        Tile { corners, volume, cut: None, asked: 0, solved: 0, known: false, plans: Vec::new(), lead: Vec::new(), possible: u32::MAX, changed: 0 }
     }
 }
 
@@ -225,12 +234,9 @@ impl Spot {
 /// A plan joins those of a tile, by their returns at its corners, unless one of them leads it all over the tile; those that it leads are left out.
 /// A plan with the same first action leads if it returns as much, another one only if it returns more by more than `near`: that several actions are
 /// best everywhere is known from a plan for each. `reads` counts.
-fn offer(plans: &mut Vec<(usize, Box<[f64]>)>, new: (usize, Box<[f64]>), n: usize, near: f64, reads: &mut u64) -> bool {
-    let leads = |x: &(usize, Box<[f64]>), y: &(usize, Box<[f64]>)| {
-        let alike = x.0 % n == y.0 % n;
-        x.1.iter().zip(y.1.iter()).all(|(x, y)| if alike { x >= y } else { x - y > near })
-    };
-    let corners = new.1.len() as u64;
+fn offer(plans: &mut Vec<Plan>, new: Plan, near: f64, reads: &mut u64) -> bool {
+    let leads = |x: &Plan, y: &Plan| x.returns.iter().zip(y.returns.iter()).all(|(v, w)| if x.first == y.first { v >= w } else { v - w > near });
+    let corners = new.returns.len() as u64;
     for old in plans.iter() {
         *reads += corners;
         if leads(old, &new) {
@@ -333,7 +339,7 @@ impl Minds {
         let cells = &self.cells[agent];
         for (belief, k) in &cells.known {
             for (p, value) in k.returns.iter().enumerate().filter(|x| !x.1.is_nan()) {
-                let over = (value - k.up[p % k.up.len()]) / self.largest[agent];
+                let over = (value - k.up[cells.plans[p].1]) / self.largest[agent];
                 if over > 1e-14 {
                     return Err(format!("belief {belief}: plan {p} returns more than the upper value of its first action, by {over:e} of the largest return"));
                 }
@@ -425,11 +431,7 @@ impl Minds {
         let cells = &mut self.cells[agent];
         let (id, item, done) = (cells.cells.len() as u32, self.items.len() as u32, v.possible == v.certain);
         cells.cells.push(Cell { simplices, given, chart, judged: cells.now, tiles, small });
-        if done {
-            cells.closed += 1;
-        } else if !small {
-            cells.open.push(item);
-        }
+        cells.closed += done as u64;
         let certain = if self.config.proven { v.certain } else { 0 };
         self.items.push(Item { agent, level: 1, possible: v.possible, certain, done, version: 0, worked: false, after: None, parts: None, kind: Kind::Cell(id), next: FxHashMap::default() });
         item
@@ -471,15 +473,17 @@ impl Minds {
     }
 
     /// One step on an open cell: what others have learned since is used first; else the problem is solved where it says the most about a corner
-    /// of its largest simplex.
+    /// of its largest simplex. No other cell is looked at: what is learned here helps them when it is their turn.
     pub fn narrow_cell(&mut self, x: u32) -> Result<(), Error> {
         let (agent, id) = self.cell_of(x);
         assert!(!self.items[x as usize].done && self.items[x as usize].parts.is_none(), "This cell needs no work");
         self.counts.rounds[1] += 1;
         let version = self.items[x as usize].version;
-        self.judge_all(agent);
-        if self.items[x as usize].version != version {
-            return Ok(());
+        if self.stale(agent, id) {
+            self.judge(x);
+            if self.items[x as usize].version != version {
+                return Ok(());
+            }
         }
         if self.too_small(x) {
             return Err(undecided());
@@ -501,17 +505,19 @@ impl Minds {
         if let Some(belief) = self.telling(agent, id, &corner) {
             let (side, counts) = (&mut self.side[agent], &mut self.counts);
             if self.floor[agent].solve(side, counts, &self.config, self.narrow[agent], belief) {
-                self.learn_at(agent, belief);
-                self.cells[agent].known.get_mut(&belief).unwrap().solved = true;
+                self.learn_from(agent, belief);
                 self.hear(agent, belief);
             } else {
                 // Nothing more is to be learned.
                 self.cells[agent].cells[id].small = true;
                 self.items[x as usize].version += 1;
                 self.changes.push(x);
+                return Ok(());
             }
         }
-        self.judge_all(agent);
+        if self.stale(agent, id) {
+            self.judge(x);
+        }
         Ok(())
     }
 
@@ -522,22 +528,6 @@ impl Minds {
         if !self.items[x as usize].done {
             let v = self.floor[agent].verdict(self.gamma, &mut self.counts, point, self.rounding[agent]);
             self.learn(x, v);
-        }
-    }
-
-    /// Every open cell of which a tile has changed is judged again.
-    fn judge_all(&mut self, agent: usize) {
-        let items = &self.items;
-        let Cells { open, cells, .. } = &mut self.cells[agent];
-        // A cell may have been closed or cut when it was made.
-        open.retain(|&x| {
-            let item = &items[x as usize];
-            matches!(item.kind, Kind::Cell(id) if !item.done && item.parts.is_none() && !cells[id as usize].small)
-        });
-        for x in open.clone() {
-            if self.stale(agent, self.cell_of(x).1) {
-                self.judge(x);
-            }
         }
     }
 
@@ -683,7 +673,8 @@ impl Minds {
             return whole(cut);
         }
         let top: Vec<f64> = up.iter().map(|up| bits(possible).fold(f64::NEG_INFINITY, |m, y| max(m, up[y]))).collect();
-        let everywhere = |y: usize| (0..plans.len()).any(|p| plans[p] % n == y && corners.clone().all(|k| returns[k][p] >= top[k] - near));
+        let first = |p: usize| self.cells[agent].plans[plans[p]].1;
+        let everywhere = |y: usize| (0..plans.len()).any(|p| first(p) == y && corners.clone().all(|k| returns[k][p] >= top[k] - near));
         if possible.count_ones() == 1 || bits(possible).all(everywhere) {
             return Next::Closed;
         }
@@ -751,9 +742,9 @@ impl Minds {
             for y in 0..spot.up.len() {
                 spot.up[y] = min(spot.up[y], spot.mixed(tile.corners.iter().map(|c| cells.known[&c.0].up[y])) + spot.slip);
             }
-            let returns = tile.plans.iter().map(|p| spot.mixed(p.1.iter().copied()) - spot.slip).collect::<Vec<f64>>();
+            let returns = tile.plans.iter().map(|p| spot.mixed(p.returns.iter().copied()) - spot.slip).collect::<Vec<f64>>();
             let best = argmax(returns.iter().copied()).expect("a plan");
-            (spot.best, spot.reach) = (tile.plans[best].0, returns[best]);
+            (spot.best, spot.reach) = (tile.plans[best].name, returns[best]);
             products += spot.parts.len() * (spot.up.len() + tile.plans.len());
         }
         self.counts.asked[1] += products as u64;
@@ -802,6 +793,24 @@ impl Minds {
         cells.known.insert(belief, known);
     }
 
+    /// The problem at the corner of a tile was just solved: from now on nobody has to be asked for its upper values, and its plans are asked if they
+    /// return more here than all others with the same first action.
+    fn learn_from(&mut self, agent: usize, belief: u32) {
+        self.learn_at(agent, belief);
+        self.cells[agent].known.get_mut(&belief).unwrap().solved = true;
+        // Less than what counts as level with the upper value in `survey`, so that a corner that was solved has a plan that is.
+        let (near, last) = (self.rounding[agent] / 2.0, self.floor[agent].solved() - 1);
+        for y in 0..self.side[agent].n {
+            let others: Vec<usize> = (0..self.cells[agent].plans.len()).filter(|&p| self.cells[agent].plans[p].1 == y).collect();
+            let most = others.into_iter().fold(f64::NEG_INFINITY, |m, p| max(m, self.plan_at(agent, p, belief)));
+            self.cells[agent].plans.push((Some(last), y));
+            if self.plan_at(agent, self.cells[agent].plans.len() - 1, belief) <= most + near {
+                self.cells[agent].plans.pop();
+                self.cells[agent].known.get_mut(&belief).unwrap().returns.pop();
+            }
+        }
+    }
+
     /// Brings the upper values at the corner of a tile up to date with the beliefs solved so far.
     fn learn_at(&mut self, agent: usize, belief: u32) {
         let solved = self.floor[agent].solved();
@@ -829,8 +838,10 @@ impl Minds {
         if let Some(&value) = returns.get(plan).filter(|x| !x.is_nan()) {
             return value;
         }
-        let (n, support) = (self.side[agent].n, self.floor[agent].support(belief));
-        let value = self.floor[agent].tell_plan(&mut self.side[agent], &mut self.counts, plan / n - 1, plan % n, &support);
+        let (from, y) = self.cells[agent].plans[plan];
+        let from = from.expect("a plan that repeats an action has its return from the start");
+        let support = self.floor[agent].support(belief);
+        let value = self.floor[agent].tell_plan(&mut self.side[agent], &mut self.counts, from, y, &support);
         let returns = &mut self.cells[agent].known.get_mut(&belief).expect("the corner of a tile").returns;
         if returns.len() <= plan {
             returns.resize(plan + 1, f64::NAN);
@@ -845,6 +856,9 @@ impl Minds {
         if let Some(&chart) = self.cells[agent].chart_of.get(&key) {
             return chart;
         }
+        if self.cells[agent].plans.is_empty() {
+            self.cells[agent].plans = (0..self.side[agent].n).map(|y| (None, y)).collect();
+        }
         let corners: Vec<(u32, Place)> = given.iter().enumerate().filter(|x| x.1.1 > 0.0).map(|(k, g)| (g.0, vertex(given.len(), k))).collect();
         corners.iter().for_each(|c| self.know_at(agent, c.0));
         let cells = &mut self.cells[agent];
@@ -855,45 +869,47 @@ impl Minds {
 
     /// The plans of the beliefs solved since are offered to a tile, and what is known at its corners is put together.
     fn survey(&mut self, agent: usize, chart: usize, tile: usize) {
-        let (n, solved, wide) = (self.side[agent].n, self.floor[agent].solved(), self.near(agent));
+        let (n, solved, wide, known) = (self.side[agent].n, self.floor[agent].solved(), self.near(agent), self.cells[agent].plans.len());
         let x = &mut self.cells[agent].charts[chart][tile];
-        if x.known || x.asked == Some(solved) && x.changed > 0 {
+        if x.known || x.cut.is_some() || (x.asked, x.solved) == (known, solved) && x.changed > 0 {
             return;
         }
-        let (from, changed_last) = (x.asked.map_or(0, |asked| n * (asked + 1)), x.changed);
+        let (from, changed_last) = (x.asked, x.changed);
         let (corners, mut plans): (Vec<u32>, _) = (x.corners.iter().map(|c| c.0).collect(), std::mem::take(&mut x.plans));
         corners.iter().for_each(|&b| self.learn_at(agent, b));
         let mut changed = newer(&self.cells[agent].known, &corners, changed_last);
-        for p in from..n * (solved + 1) {
-            let returns = corners.iter().map(|&b| self.plan_at(agent, p, b)).collect();
-            changed |= offer(&mut plans, (p, returns), n, wide, &mut self.counts.reads[1]);
+        for name in from..known {
+            let returns = corners.iter().map(|&b| self.plan_at(agent, name, b)).collect();
+            let plan = Plan { name, first: self.cells[agent].plans[name].1, returns };
+            changed |= offer(&mut plans, plan, wide, &mut self.counts.reads[1]);
         }
         let near = self.rounding[agent];
         let cells = &mut self.cells[agent];
         let x = &mut cells.charts[chart][tile];
-        x.asked = Some(solved);
+        (x.asked, x.solved) = (known, solved);
         if !changed {
             x.plans = plans;
             return;
         }
         let at: Vec<&Known> = corners.iter().map(|b| &cells.known[b]).collect();
         let (top, all): (Vec<f64>, _) = (at.iter().map(|k| k.top()).collect(), 0..corners.len());
-        let best: Vec<usize> = all.clone().map(|c| argmax(plans.iter().map(|p| p.1[c])).expect("a plan")).collect();
-        x.lead = best.iter().map(|&p| plans[p].0).collect();
-        if all.clone().all(|c| top[c] - plans[best[c]].1[c] <= near) {
+        let best: Vec<usize> = all.clone().map(|c| argmax(plans.iter().map(|p| p.returns[c])).expect("a plan")).collect();
+        x.lead = best.iter().map(|&p| plans[p].name).collect();
+        if all.clone().all(|c| top[c] - plans[best[c]].returns[c] <= near) {
             // One plan for each action that may be best everywhere; the others are best nowhere inside.
             let reaches = |values: &dyn Fn(usize) -> f64| all.clone().all(|c| values(c) >= top[c] - near);
-            let found: Option<Vec<usize>> = (0..n).filter(|&y| reaches(&|c| at[c].up[y])).map(|y| plans.iter().position(|p| p.0 % n == y && reaches(&|c| p.1[c]))).collect();
+            let of = |y: usize| plans.iter().position(|p| p.first == y && reaches(&|c| p.returns[c]));
+            let found: Option<Vec<usize>> = (0..n).filter(|&y| reaches(&|c| at[c].up[y])).map(of).collect();
             self.counts.reads[1] += (corners.len() * (n + plans.len())) as u64;
             if let Some(found) = found.filter(|f| !f.is_empty()) {
                 x.known = true;
                 plans = found.into_iter().map(|p| plans[p].clone()).collect();
-                x.lead = plans.iter().map(|p| p.0).collect();
+                x.lead = plans.iter().map(|p| p.name).collect();
             }
         }
         x.lead.sort_unstable();
         x.lead.dedup();
-        let out = |y: usize| plans.iter().any(|p| all.clone().all(|c| p.1[c] - at[c].up[y] > wide));
+        let out = |y: usize| plans.iter().any(|p| all.clone().all(|c| p.returns[c] - at[c].up[y] > wide));
         x.possible = (0..n).filter(|&y| !out(y)).fold(0, |m, y| m | 1 << y);
         self.counts.reads[1] += (corners.len() * (n * plans.len() + n + plans.len())) as u64;
         x.plans = plans;
@@ -915,7 +931,7 @@ impl Minds {
                 return None;
             }
             // By corner of the tile and plan.
-            let returns: Vec<Vec<f64>> = (0..x.corners.len()).map(|c| x.plans.iter().filter(|p| x.lead.contains(&p.0)).map(|p| p.1[c]).collect()).collect();
+            let returns: Vec<Vec<f64>> = (0..x.corners.len()).map(|c| x.plans.iter().filter(|p| x.lead.contains(&p.name)).map(|p| p.returns[c]).collect()).collect();
             let reach: Vec<f64> = returns.iter().map(|r| r.iter().copied().fold(f64::NEG_INFINITY, max)).collect();
             let room: Vec<f64> = x.corners.iter().zip(&reach).map(|(c, reach)| cells.known[&c.0].top() - reach).collect();
             let shares: Vec<f64> = room.iter().zip(&spot.parts).map(|(room, w)| w * room).collect();
@@ -938,7 +954,7 @@ impl Minds {
         if at.iter().filter(|&&w| w > 0.0).count() == 1 {
             return x.corners[at.iter().position(|&w| w > 0.0).unwrap()].0;
         }
-        let (corners, volume, asked) = (x.corners.clone(), x.volume, x.asked);
+        let (corners, volume, asked, solved) = (x.corners.clone(), x.volume, x.asked, x.solved);
         let (place, pieces) = divide(corners.iter().map(|c| &c.1), at);
         self.counts.asked[1] += (at.len() * (at.len() + 2)) as u64;
         let given = self.cells[agent].charts[chart][0].corners.iter().map(|c| (c.0, c.1.iter().zip(place.iter()).map(|(x, y)| x * y).sum()));
@@ -957,7 +973,7 @@ impl Minds {
             known.changed = cells.now;
         }
         let old = cells.charts[chart][tile].plans.clone();
-        let new: Vec<f64> = old.iter().map(|p| self.plan_at(agent, p.0, belief)).collect();
+        let new: Vec<f64> = old.iter().map(|p| self.plan_at(agent, p.name, belief)).collect();
         let wide = self.near(agent);
         let mut next = vec![usize::MAX; corners.len()];
         for (k, share) in pieces {
@@ -965,11 +981,11 @@ impl Minds {
             corners[k] = (belief, place.clone());
             let mut piece = Tile::new(corners, volume * share);
             for (p, &here) in old.iter().zip(&new) {
-                let mut returns = p.1.clone();
-                returns[k] = here;
-                offer(&mut piece.plans, (p.0, returns), self.side[agent].n, wide, &mut self.counts.reads[1]);
+                let mut plan = p.clone();
+                plan.returns[k] = here;
+                offer(&mut piece.plans, plan, wide, &mut self.counts.reads[1]);
             }
-            piece.asked = asked;
+            (piece.asked, piece.solved) = (asked, solved);
             let tiles = &mut self.cells[agent].charts[chart];
             next[k] = tiles.len();
             tiles.push(piece);
