@@ -71,6 +71,14 @@ struct Node {
     children: Vec<u32>,
     /// None: the root's initial belief, which samples fresh states (never sampled here).
     belief: Option<Vec<Particle>>,
+    /// An observation node's policy, from when the tree above first asks for it until one of the counts that it is made of changes.
+    policy: Option<Policy>,
+}
+
+/// What `sample_action` draws an action from: the running sums of the probabilities of a node's children at this temperature.
+struct Policy {
+    temperature: f64,
+    sums: Box<[f64]>,
 }
 
 /// A tree's rollout policy: uniformly random, or the authors' shortest-path policy for the runner (`PESPPolicy`), whose
@@ -100,6 +108,27 @@ struct Tree {
     uct_c: f64,
     fail_limit: usize,
     num_sims: usize,
+    #[cfg(test)]
+    policies: tests::Policies,
+}
+
+impl Tree {
+    /// One visit more at NODE. READER is the observation node whose policy is made of this count, itself or the parent of an action node: its policy is dropped.
+    fn visit(&mut self, node: u32, reader: u32) {
+        self.nodes[node as usize].n += 1.0;
+        self.nodes[reader as usize].policy = None;
+    }
+
+    /// The policy at an observation node, from the counts as they stand. A temperature of 1 leaves a count as it is.
+    fn policy(&self, obs_node: u32, temperature: f64) -> Policy {
+        let node = &self.nodes[obs_node as usize];
+        let root_n = node.n.sqrt();
+        let count = |c: u32| self.nodes[c as usize].n;
+        let probs: Vec<f64> = node.children.iter().map(|&c| (if temperature == 1.0 { count(c) } else { pow(count(c), temperature) } / root_n).exp()).collect();
+        let total = py_sum(&probs);
+        let mut sum = 0.0;
+        Policy { temperature, sums: probs.iter().map(|p| { sum += p / total; sum }).collect() }
+    }
 }
 
 const ROOT: u32 = 0;
@@ -200,7 +229,7 @@ impl Agent {
         let mut trees = Vec::new();
         for (k, lvl) in (0..=nesting).rev().enumerate() {
             let tree_ego = (ego + k) % 2;
-            let root = Node { h: u32::MAX, parent: u32::MAX, v: 0.0, n: 0.0, children: vec![], belief: None };
+            let root = Node { h: u32::MAX, parent: u32::MAX, v: 0.0, n: 0.0, children: vec![], belief: None, policy: None };
             trees.push(Tree {
                 rollout: rollouts[tree_ego],
                 ego: tree_ego,
@@ -214,6 +243,8 @@ impl Agent {
                 uct_c,
                 fail_limit,
                 num_sims: simulations,
+                #[cfg(test)]
+                policies: Default::default(),
             });
         }
         Agent {
@@ -367,8 +398,10 @@ impl Agent {
     fn new_node_with(&mut self, t: usize, h: u32, parent: u32, v: f64, n: f64) -> u32 {
         let nodes = &mut self.trees[t].nodes;
         let k = nodes.len() as u32;
-        nodes.push(Node { h, parent, v, n, children: vec![], belief: Some(vec![]) });
-        nodes[parent as usize].children.push(k);
+        nodes.push(Node { h, parent, v, n, children: vec![], belief: Some(vec![]), policy: None });
+        let above = &mut nodes[parent as usize];
+        above.children.push(k);
+        above.policy = None;
         k
     }
 
@@ -460,20 +493,25 @@ impl Agent {
         max_action as usize
     }
 
-    /// `sample_action(history, deterministic=False, temperature)`
+    /// `sample_action(history, deterministic=False, temperature)`. While a tree is searched, the counts of the tree below stand still, so the
+    /// policy at a node is made at the first question and kept until one of its counts changes.
     fn sample_action(&mut self, t: usize, history: u32, temperature: f64) -> usize {
         let obs_node = self.traverse(t, history);
-        let tree = &self.trees[t];
+        let tree = &mut self.trees[t];
         let node = &tree.nodes[obs_node as usize];
         if node.n == 0.0 || node.children.is_empty() {
             let n = tree.n_actions;
             return self.module.choice(n);
         }
-        let root_n = node.n.sqrt();
-        let probs: Vec<f64> = node.children.iter().map(|&c| (pow(tree.nodes[c as usize].n, temperature) / root_n).exp()).collect();
-        let total = py_sum(&probs);
-        let probs: Vec<f64> = probs.iter().map(|p| p / total).collect();
-        let k = self.module.choose(probs.iter().copied());
+        if node.policy.as_ref().is_none_or(|kept| kept.temperature != temperature) {
+            #[cfg(test)]
+            tree.policy_is_made(obs_node, temperature);
+            tree.nodes[obs_node as usize].policy = Some(tree.policy(obs_node, temperature));
+        }
+        #[cfg(test)]
+        tree.policy_is_asked(obs_node, temperature);
+        let node = &tree.nodes[obs_node as usize];
+        let k = self.module.choose_cumulative(&node.policy.as_ref().unwrap().sums);
         tree.nodes[node.children[k] as usize].h as usize
     }
 
@@ -528,15 +566,16 @@ impl Agent {
         let next_particle = Particle { state: next, hist, ended: flag };
         let action_node = self.get_child(t, obs_node, ego_action as u32);
         let child = self.get_child(t, action_node, obs[ego]);
-        self.trees[t].nodes[child as usize].n += 1.0;
+        self.trees[t].visit(child, child);
         self.add_particle(t, child, next_particle);
         if !done {
             self.update_rollouts(t, joint, obs);
             self.rollout_update(t, ego_action, obs[ego]);
             ego_reward += self.gamma * self.simulate(t, next_particle, child, depth + 1);
         }
-        let node = &mut self.trees[t].nodes[action_node as usize];
-        node.n += 1.0;
+        let tree = &mut self.trees[t];
+        tree.visit(action_node, obs_node);
+        let node = &mut tree.nodes[action_node as usize];
         node.v += (ego_reward - node.v) / node.n;
         ego_reward
     }
@@ -597,7 +636,7 @@ impl Agent {
                 }
             }
             self.simulate(t, particle, root, 0);
-            self.trees[t].nodes[root as usize].n += 1.0;
+            self.trees[t].visit(root, root);
         }
     }
 
@@ -908,6 +947,42 @@ mod tests {
     use crate::run::Problem;
     use crate::tests::{draws, made, start_counting};
 
+    /// What the policies of one tree were made of, and how often one was asked for, made, and made again at a node.
+    #[derive(Default)]
+    pub struct Policies {
+        made_of: FxHashMap<u32, (u64, Vec<u64>)>,
+        pub counts: [usize; 3],
+    }
+
+    impl Tree {
+        /// The temperature, the node's count and the counts of its actions.
+        fn made_of(&self, obs_node: u32, temperature: f64) -> (u64, Vec<u64>) {
+            let node = &self.nodes[obs_node as usize];
+            (temperature.to_bits(), std::iter::once(node.n).chain(node.children.iter().map(|&c| self.nodes[c as usize].n)).map(f64::to_bits).collect())
+        }
+
+        /// A policy is never made twice in a row of the same counts.
+        pub fn policy_is_made(&mut self, obs_node: u32, temperature: f64) {
+            let of = self.made_of(obs_node, temperature);
+            let last = self.policies.made_of.insert(obs_node, of);
+            assert_ne!(last.as_ref(), self.policies.made_of.get(&obs_node), "a policy made again of the same counts");
+            self.policies.counts[1] += 1;
+            self.policies.counts[2] += last.is_some() as usize;
+        }
+
+        /// The policy that is about to be drawn from is the one of the counts as they stand, formed as in Python.
+        pub fn policy_is_asked(&mut self, obs_node: u32, temperature: f64) {
+            self.policies.counts[0] += 1;
+            let node = &self.nodes[obs_node as usize];
+            let root_n = node.n.sqrt();
+            let probs: Vec<f64> = node.children.iter().map(|&c| (pow(self.nodes[c as usize].n, temperature) / root_n).exp()).collect();
+            let total = py_sum(&probs);
+            let sums: Vec<u64> = probs.iter().scan(0.0, |sum, p| { *sum += p / total; Some(f64::to_bits(*sum)) }).collect();
+            let kept: Vec<u64> = node.policy.as_ref().unwrap().sums.iter().map(|x| x.to_bits()).collect();
+            assert_eq!(kept, sums, "a kept policy that is not the one of its counts");
+        }
+    }
+
     fn searched(domain: &str, level: usize, simulations: usize) -> Agent {
         crate::belief::reset();
         let opts = Options { end_token: false, end_diag: false };
@@ -946,6 +1021,85 @@ mod tests {
                 }
             }
             assert!(!states.is_empty());
+        }
+    }
+
+    /// Three searches with a history that grows between them: the hooks above look at every policy that is asked for.
+    #[test]
+    fn a_policy_is_kept_until_one_of_its_counts_changes() {
+        let mut agents = Vec::new();
+        for (domain, levels) in [("tiger-joint", 2..=4), ("uav", 2..=3), ("wumpus3", 2..=3), ("rc-cap4", 2..=3), ("pe-r2-c35", 2..=3)] {
+            for level in levels {
+                let physics = make_physics(domain).unwrap();
+                let mut agent = Agent::new(physics.clone(), level, 256, 4, crate::run::GAMMA, 5, Options { end_token: false, end_diag: false });
+                agent.search();
+                for _ in 0..2 {
+                    let root = agent.traverse(0, agent.history) as usize;
+                    let nodes = &agent.trees[0].nodes;
+                    let action = &nodes[nodes[root].children[0] as usize];
+                    let (action, obs) = (action.h, nodes[*action.children.last().unwrap() as usize].h);
+                    agent.update_root(action as usize, obs);
+                    agent.search();
+                }
+                agents.push((format!("{domain}, level {level}"), agent));
+            }
+        }
+        let problem = Problem::from_json(made(("pe-r2-c35", 3, 2, 970001, 2))).unwrap();
+        for level in [2, 3] {
+            let mut pursuit = PursuitAgent::new(problem.physics.clone(), level, 256, 6, 5, "published").unwrap();
+            for &(action, obs) in &problem.history {
+                pursuit.update_root(action, obs);
+                pursuit.search();
+            }
+            agents.push((format!("the authors' model, level {level}"), pursuit.agent));
+        }
+        for (name, agent) in &agents {
+            let [asked, made, again] = agent.trees.iter().fold([0; 3], |sum, tree| [0, 1, 2].map(|k| sum[k] + tree.policies.counts[k]));
+            println!("{name}: {asked} policies asked for, {made} made, {again} of them made again after a change");
+            assert!(asked > 2 * made && again > 0, "{name}: {asked}, {made}, {again}");
+        }
+    }
+
+    /// One by one, everything that a policy is made of.
+    #[test]
+    fn a_policy_follows_each_change() {
+        let mut agent = searched("tiger-joint", 2, 256);
+        let history = particles(&agent, 0).iter().map(|p| p.hist[1]).find(|&h| {
+            let node = agent.trees[1].memo.get(&h).copied();
+            node.is_some_and(|k| agent.trees[1].nodes[k as usize].n > 3.0 && !agent.trees[1].nodes[k as usize].children.is_empty())
+        });
+        let history = history.expect("a node of the lower tree with visits");
+        let node = agent.traverse(1, history);
+        let made = |agent: &Agent| agent.trees[1].policies.counts[1];
+        agent.sample_action(1, history, 1.0);
+        let mut before = made(&agent);
+        let mut asks = |agent: &mut Agent, what: &str, temperature: f64, makes: usize| {
+            // The hook in `sample_action` compares the policy with its counts.
+            agent.sample_action(1, history, temperature);
+            assert_eq!(made(agent) - before, makes, "{what}");
+            before = made(agent);
+        };
+        asks(&mut agent, "nothing changed", 1.0, 0);
+        asks(&mut agent, "another temperature", 0.5, 1);
+        asks(&mut agent, "the same temperature again", 0.5, 0);
+        asks(&mut agent, "back to the first temperature", 1.0, 1);
+        agent.trees[1].visit(node, node);
+        asks(&mut agent, "the node's own count", 1.0, 1);
+        let child = agent.trees[1].nodes[node as usize].children[0];
+        agent.trees[1].visit(child, node);
+        asks(&mut agent, "the count of an action", 1.0, 1);
+        agent.get_child(1, node, 77);
+        asks(&mut agent, "a new action", 1.0, 1);
+        agent.get_child(1, node, 77);
+        asks(&mut agent, "an action that is there already", 1.0, 0);
+    }
+
+    /// Python raises every count to the power of the temperature; to the power 1 it stays the same number.
+    #[test]
+    fn a_count_to_the_power_one_is_the_count() {
+        let mut made = PyRandom::from_int(3);
+        for n in (0..2_000_000).map(f64::from).chain((0..200_000).map(|_| made.choice(1 << 30) as f64 / 7.0)) {
+            assert_eq!(pow(n, 1.0).to_bits(), n.to_bits());
         }
     }
 
