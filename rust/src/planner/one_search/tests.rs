@@ -483,15 +483,18 @@ fn examine_all(domain: &str, level: usize, horizon: usize, steps: usize, seeds: 
             continue;
         }
         problems += 1;
-        // The default on every problem, one of the others in turn, and one of them from the start of the game with the past open.
+        // The default on every problem, one of the others in turn, with the late look and without, and one of them from the start of the game with
+        // the past open.
         let other = &settings[1 + (seed as usize + steps + level) % (settings.len() - 1)];
         let open = Config { open_past: true, ..settings[(seed as usize + 2 * steps + level) % settings.len()].clone() };
+        let other_way = Config { eager: !other.eager, ..other.clone() };
         // The control in its strongest form.
         let control = Config { settle_first: true, shared: true, eager: seed % 2 == 0, ..Config::default() };
         // Models that are looked at when they are met: from i's belief, and what the setting with the open past does not do in this.
         let eager = Config { eager: true, ..Config::default() };
         let other_look = Config { eager: !open.eager, ..open.clone() };
-        for (config, from_start) in [(&settings[0], false), (other, seed % 2 == 0), (&open, true), (&other_look, true), (&control, false), (&eager, seed % 3 == 0)] {
+        let both = [(other, seed % 2 == 0), (&other_way, seed % 2 == 0), (&open, true), (&other_look, true)];
+        for (config, from_start) in [(&settings[0], false), (&control, false), (&eager, seed % 3 == 0)].into_iter().chain(both) {
             match examine(&physics, horizon, &case, config, from_start) {
                 Ok(checked) => rounds += checked,
                 Err(text) => wrong.push(format!("{domain} level {level} H {horizon} steps {steps} seed {seed} from start {from_start} {config:?}: {text}")),
