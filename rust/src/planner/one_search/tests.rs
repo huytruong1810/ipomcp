@@ -1,0 +1,1045 @@
+//! The search against the exact solver, at every round of every decision: the margins, the intervals, the set of every model, and at the end
+//! every history. The problems are made here, on the variants of the domains, so no belief of a study can occur.
+//!
+//! `ONE_SEARCH_CHECK="DOMAIN LEVEL HORIZON STEPS SEEDS;..."` (SEEDS as FIRST-LAST) runs other problems with `cargo test ... more_problems`.
+
+use std::collections::HashSet;
+
+use super::command::{known_digests, refuse_known};
+use super::*;
+use crate::num::argmax;
+use crate::belief::{self, Ctx};
+use crate::domains::{pe_goals, Joint, Native, PursuitEvasion, RunnerChaser, Tiger, Uav, PE_BLOCKED, PE_CHASER_STARTS, PE_RUNNER_STARTS};
+use crate::exact::{build, Exact, REFERENCE_BRANCHES};
+use crate::planner::variants;
+use crate::pyval::V;
+use crate::rng::PyRandom;
+use crate::run::GAMMA;
+
+/// A small domain made at random, for what the five domains show rarely: policies that change with every observation, observations that only
+/// some of the other agent's actions can cause, ties, episodes that end. The rewards depend on both actions.
+struct Small {
+    seed: u64,
+    states: usize,
+    actions: [usize; 2],
+    observations: usize,
+    ends: bool,
+    /// By (state, joint action): (next state, probability).
+    moves: Vec<Vec<(u8, f64)>>,
+    /// By (next state, joint action, agent): the law of the observation.
+    seen: Vec<Vec<f64>>,
+    /// By (state, joint action): the rewards of both agents, and what the next state adds to them.
+    rewards: Vec<[f64; 2]>,
+    goals: Vec<[f64; 2]>,
+}
+
+impl Small {
+    fn new(seed: u64) -> Small {
+        let mut rng = PyRandom::from_text(&format!("one-search/small/{seed}"));
+        let (states, observations) = (2 + rng.choice(3), 2 + rng.choice(2));
+        let actions = [2 + rng.choice(2), 2 + rng.choice(2)];
+        let (ends, whole, noise) = (states > 2 && rng.choice(3) == 0, rng.choice(2) == 0, [0.0, 0.1, 0.3][rng.choice(3)]);
+        let rows = states * actions[0] * actions[1];
+        let mut moves = Vec::new();
+        for _ in 0..rows {
+            let (to, other) = (rng.choice(states) as u8, rng.choice(states) as u8);
+            moves.push(if to == other || rng.choice(3) == 0 { vec![(to, 1.0)] } else { vec![(to, 0.7), (other, 0.3)] });
+        }
+        let mut seen = Vec::new();
+        for _ in 0..2 * rows {
+            // Mostly one observation, or no sign at all.
+            let sign = rng.choice(observations);
+            seen.push(if rng.choice(4) == 0 {
+                vec![1.0 / observations as f64; observations]
+            } else {
+                (0..observations).map(|o| if o == sign { 1.0 - noise } else { noise / (observations - 1) as f64 }).collect()
+            });
+        }
+        let mut reward = || if whole { rng.choice(7) as f64 - 3.0 } else { 8.0 * rng.random() - 4.0 };
+        let rewards = (0..rows).map(|_| [reward(), reward()]).collect();
+        let goals = (0..states).map(|_| [reward(), reward()]).collect();
+        Small { seed, states, actions, observations, ends, moves, seen, rewards, goals }
+    }
+
+    fn row(&self, state: u8, joint: Joint) -> usize {
+        (state as usize * self.actions[0] + joint[0]) * self.actions[1] + joint[1]
+    }
+}
+
+impl Native for Small {
+    type S = u8;
+    fn identity(&self) -> (&'static str, &'static str, V) {
+        ("tests", "Small", V::Int(self.seed as i64))
+    }
+    fn actions(&self, agent: usize) -> &'static [&'static str] {
+        &["a", "b", "c"][..self.actions[agent]]
+    }
+    fn initial(&self) -> Vec<(u8, f64)> {
+        let n = self.states - self.ends as usize;
+        (0..n).map(|k| (k as u8, 1.0 / n as f64)).collect()
+    }
+    fn transition(&self, state: &u8, joint: Joint) -> Vec<(u8, f64)> {
+        self.moves[self.row(*state, joint)].clone()
+    }
+    fn observation(&self, following: &u8, joint: Joint, agent: usize) -> Vec<(V, f64)> {
+        let law = &self.seen[2 * self.row(*following, joint) + agent];
+        law.iter().enumerate().filter(|x| *x.1 > 0.0).map(|(o, &p)| (V::Int(o as i64), p)).collect()
+    }
+    fn reward(&self, state: &u8, joint: Joint, following: &u8, agent: usize) -> f64 {
+        self.rewards[self.row(*state, joint)][agent] + self.goals[*following as usize][agent]
+    }
+    fn terminal(&self, state: &u8) -> bool {
+        self.ends && *state as usize == self.states - 1
+    }
+    fn reward_bounds(&self, agent: usize) -> (f64, f64) {
+        let ends = |list: &[[f64; 2]]| list.iter().map(|x| x[agent]).fold((f64::INFINITY, f64::NEG_INFINITY), |m, x| (min(m.0, x), max(m.1, x)));
+        let (rewards, goals) = (ends(&self.rewards), ends(&self.goals));
+        (rewards.0 + goals.0, rewards.1 + goals.1)
+    }
+    fn all_observations(&self, _agent: usize) -> Vec<V> {
+        (0..self.observations).map(|o| V::Int(o as i64)).collect()
+    }
+    fn value(&self, state: &u8) -> V {
+        V::Int(*state as i64)
+    }
+}
+
+/// A variant of `variants::physics`; "small", a domain made at random; or "any-..." for a domain of the study with sensors, rewards or starts
+/// drawn by the seed.
+fn physics_of(domain: &str, seed: u64) -> Rc<dyn Physics> {
+    let mut rng = PyRandom::from_text(&format!("one-search/{domain}/{seed}"));
+    let mut between = |lo: f64, hi: f64| lo + (hi - lo) * rng.random();
+    let name = format!("{domain}-{seed}");
+    fn tables<D: Native + 'static>(domain: D, name: &str) -> Rc<dyn Physics> {
+        Rc::new(crate::physics::Tables::new(domain, name))
+    }
+    match domain {
+        "small" => tables(Small::new(seed), &name),
+        "any-tiger" => {
+            let growl = [between(0.55, 0.97), between(0.55, 0.97)];
+            tables(Tiger { growl, creak: between(0.4, 0.97), solo_penalty: between(0.0, 10.0).round(), ..Tiger::joint(between(5.0, 60.0).round()) }, &name)
+        }
+        "any-uav" => {
+            let (uav_accuracy, target_accuracy) = (between(0.4, 0.97), between(0.4, 0.97));
+            let (spot_reward, step_cost, cell) = (between(10.0, 100.0).round(), between(0.0, 10.0).round(), between(0.0, 9.0) as i64);
+            tables(Uav { start: (cell / 3, cell % 3), uav_accuracy, target_accuracy, spot_reward, step_cost, ..Uav::default() }, &name)
+        }
+        "any-rc" => loop {
+            let made = RunnerChaser::new(["cap3", "cap4", "cap7"][between(0.0, 3.0) as usize]).unwrap();
+            let cells = (made.height * made.width) as f64;
+            let start = (between(0.0, cells) as i64, between(0.0, cells) as i64);
+            let free = |cell: &i64| !made.blocked.contains(cell) && !made.safe.contains(cell);
+            if start != made.start && start.0 != start.1 && free(&start.0) && free(&start.1) {
+                let name = format!("{domain}-{}-{}-{}", made.layout, start.0, start.1);
+                break tables(RunnerChaser { start, ..made }, &name);
+            }
+        },
+        "any-pe" => loop {
+            let (runner, chaser_start) = (PE_RUNNER_STARTS[between(0.0, 6.0) as usize], between(0.0, 64.0) as i64);
+            // Never the study's own starts.
+            if chaser_start != runner && !PE_BLOCKED.contains(&chaser_start) && !PE_CHASER_STARTS.contains(&chaser_start) {
+                let goals = pe_goals(runner).iter().copied().filter(|&g| g != chaser_start).collect();
+                let name = format!("{domain}-{runner}-{chaser_start}");
+                break tables(PursuitEvasion { chaser_start, goals, ..PursuitEvasion::new(runner, PE_CHASER_STARTS[0]).unwrap() }, &name);
+            }
+        },
+        _ => variants::physics(domain).unwrap(),
+    }
+}
+
+/// A decision of agent i after some steps.
+struct Case {
+    model: Rc<Model>,
+    history: Vec<(usize, u32)>,
+    /// The probability of what i saw, given its actions.
+    probability: f64,
+}
+
+/// `steps` steps of agent i: its own actions uniform, its observations drawn from its own belief, no episode that has ended.
+fn played(physics: &Rc<dyn Physics>, level: usize, horizon: usize, steps: usize, seed: u64) -> Option<Case> {
+    let mut rng = PyRandom::from_text(&format!("one-search/{}/{level}/{horizon}/{steps}/{seed}", physics.name()));
+    let mut exact = Exact::new(physics.clone(), horizon, GAMMA, REFERENCE_BRANCHES, usize::MAX);
+    'again: for _ in 0..50 {
+        let mut case = Case { model: build(physics, level), history: Vec::new(), probability: 1.0 };
+        for _ in 0..steps {
+            let action = rng.choice(physics.n_actions(0));
+            // A nested model may hold an observation impossible that i's belief allows; such a history is no problem.
+            let Ok(branches) = exact.branches(&case.model, action) else { continue 'again };
+            if branches.successors.is_empty() {
+                continue 'again;
+            }
+            let weights: Vec<f64> = branches.successors.iter().map(|s| s.1).collect();
+            let (observation, p, next) = branches.successors[rng.choices(&weights, 1)[0]].clone();
+            case.history.push((action, observation));
+            case.probability *= p;
+            case.model = next;
+        }
+        return Some(case);
+    }
+    None
+}
+
+/// The exact solver beside a search.
+struct Judge {
+    exact: Exact,
+    physics: Rc<dyn Physics>,
+    /// By item: the model it stands for and its exact set of best actions.
+    items: Vec<(Rc<Model>, u32)>,
+    /// The state of every item when it was checked last.
+    seen: Vec<u32>,
+    checks: u64,
+}
+
+const EPS: f64 = 1e-8;
+
+impl Judge {
+    fn new(physics: &Rc<dyn Physics>, horizon: usize) -> Judge {
+        let exact = Exact::new(physics.clone(), horizon, GAMMA, REFERENCE_BRANCHES, usize::MAX);
+        Judge { exact, physics: physics.clone(), items: Vec::new(), seen: Vec::new(), checks: 0 }
+    }
+
+    fn model(&self, agent: usize, level: usize, atoms: impl IntoIterator<Item = (u32, Rc<Model>, f64)>) -> Rc<Model> {
+        belief::model(&belief::frame(agent, level, &self.physics), Some(belief::from_rows(atoms).unwrap()))
+    }
+
+    fn learn_items(&mut self, minds: &Minds) -> Result<(), String> {
+        while self.items.len() < minds.items.len() {
+            let x = self.items.len() as u32;
+            let item = &minds.items[x as usize];
+            let model = match &item.kind {
+                Kind::Random => belief::model(&belief::frame(item.agent, 0, &self.physics), None),
+                Kind::Point { belief, .. } | Kind::Met(Met::Belief(belief)) => {
+                    let random = self.items[minds.random[1 - item.agent] as usize].0.clone();
+                    let support = minds.floor[item.agent].support(*belief);
+                    self.model(item.agent, 1, support.iter().map(|&(s, p)| (s, random.clone(), p)))
+                }
+                Kind::Tree(_) | Kind::Met(_) if item.after.is_some() => {
+                    let (before, action, observation) = item.after.unwrap();
+                    let before = self.items[before as usize].0.clone();
+                    belief::advance(&mut self.exact, &before, action, observation, Some(false)).map_err(|e| e.to_string())?
+                }
+                Kind::Tree(_) | Kind::Met(_) => {
+                    let atoms = minds.trees.values().flatten().find(|found| found.0 == x).expect("the atoms of an item").1.clone();
+                    self.model(item.agent, item.level, atoms.iter().map(|&(s, m, w)| (s, self.items[m as usize].0.clone(), w)))
+                }
+            };
+            let set = if item.level == 0 {
+                (1 << self.physics.n_actions(item.agent)) - 1
+            } else {
+                self.exact.policy(&model).map_err(|e| e.to_string())?.iter().fold(0, |m, &(a, _)| m | 1 << a)
+            };
+            self.items.push((model, set));
+            self.seen.push(u32::MAX);
+        }
+        Ok(())
+    }
+
+    /// Everything that the search claims now, `q` being the exact values of the root's actions and `scale` the probability of the past.
+    fn check(&mut self, minds: &mut Minds, t: &Tree, q: &[f64], scale: f64) -> Result<(), String> {
+        self.learn_items(minds)?;
+        let n = q.len();
+        let (least, most) = minds.late_afresh(t, None).0;
+        if least > scale * (1.0 + 1e-9) || most < scale * (1.0 - 1e-9) {
+            return Err(format!("the past has probability {scale}, not between {least} and {most}"));
+        }
+        let best = q[argmax(q.iter().copied()).unwrap()];
+        let set = (0..n).filter(|&a| q[a] >= best - TIE_TOLERANCE * max(1.0, best.abs())).fold(0u32, |m, a| m | 1 << a);
+        let eps = EPS * max(1.0, best.abs());
+        for x in 0..n {
+            for b in (0..n).filter(|&b| b != x) {
+                // With sums made wrong on purpose only what was worked out afresh has to hold.
+                let kept: &[(&str, &Vec<f64>)] = if minds.skew == 0.0 { &[("margin", &t.margin), ("latest margin", &t.latest)] } else { &[] };
+                for (name, margins) in kept.iter().chain(&[("proven margin", &t.proven)]) {
+                    if margins[x * n + b] > (q[x] - q[b] + eps) * scale {
+                        return Err(format!("{name} of {x} over {b} is {} and the exact difference {} times {scale}", margins[x * n + b], q[x] - q[b]));
+                    }
+                }
+            }
+            // While mass waits in the past the root's intervals hold the rest alone.
+            if minds.skew == 0.0 && !Minds::waits(t) && (t.nodes[0].lo[x] > (q[x] + eps) * scale || t.nodes[0].up[x] < (q[x] - eps) * scale) {
+                return Err(format!("the interval [{}, {}] of action {x} does not hold {}", t.nodes[0].lo[x], t.nodes[0].up[x], q[x]));
+            }
+        }
+        if t.verdict.certain & !set != 0 || set & !t.verdict.possible != 0 {
+            return Err(format!("the verdict {:?} against the best actions {set:b} of {q:?}", t.verdict));
+        }
+        let (leader, regret) = minds.standing(t);
+        if best - q[leader] > regret + eps {
+            return Err(format!("the leader {leader} loses {} and its certified regret is {regret}", best - q[leader]));
+        }
+        for (x, item) in minds.items.iter().enumerate() {
+            if self.seen[x] == item.version {
+                continue;
+            }
+            self.seen[x] = item.version;
+            let (set, possible) = (self.items[x].1, item.possible);
+            if set & !possible != 0 || (item.done && set != possible) {
+                return Err(format!("item {x} of level {} holds {possible:b} (final: {}) and its best actions are {set:b}", item.level, item.done));
+            }
+        }
+        self.checks += 1;
+        Ok(())
+    }
+
+    /// The intervals of every history of the decision's own search and of every search inside a model, and those of every level-1 model.
+    fn check_histories(&mut self, minds: &Minds, t: &Tree) -> Result<(), String> {
+        self.learn_items(minds)?;
+        if minds.skew == 0.0 {
+            self.check_tree(t)?;
+        }
+        for (k, x) in minds.items.iter().enumerate() {
+            match &x.kind {
+                Kind::Tree(Some(inner)) if minds.skew == 0.0 => self.check_tree(inner)?,
+                Kind::Random | Kind::Tree(_) | Kind::Met(_) => {}
+                Kind::Point { point, .. } => {
+                    let q = self.exact.q_values(&self.items[k].0, minds.horizon).map_err(|e| e.to_string())?;
+                    let (lo, up) = minds.floor[x.agent].interval(*point);
+                    for (a, q) in q.iter().enumerate() {
+                        let eps = EPS * max(1.0, q.abs());
+                        if lo[a] > q + eps || up[a] < q - eps {
+                            return Err(format!("model {k}, action {a}: [{}, {}] does not hold {q}", lo[a], up[a]));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Against the exact values of the mass that arrived at each history.
+    fn check_tree(&mut self, t: &Tree) -> Result<(), String> {
+        for (n, node) in t.nodes.iter().enumerate() {
+            let atoms: Vec<(u32, Rc<Model>, f64)> =
+                node.entries.iter().flat_map(|e| e.mass.iter().map(|&(s, w)| (s, self.items[e.item as usize].0.clone(), w))).collect();
+            if atoms.is_empty() {
+                continue;
+            }
+            let total: f64 = atoms.iter().map(|x| x.2).sum();
+            let model = self.model(t.agent, t.level, atoms);
+            let q = self.exact.q_values(&model, node.r).map_err(|e| e.to_string())?;
+            for (a, q) in q.iter().enumerate() {
+                let eps = EPS * max(1.0, q.abs());
+                if node.lo[a] > q * total + eps || node.up[a] < q * total - eps {
+                    return Err(format!("history {n}, action {a}: [{}, {}] does not hold {}", node.lo[a], node.up[a], q * total));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The lower ends of the mass that waits under an opened action belong to one policy, whose action depends on the history alone: they are
+/// worked out again here from the actions at the histories. How many were compared.
+fn check_policy(minds: &mut Minds, t: &Tree) -> Result<u64, String> {
+    let (mut known, mut compared, others) = (FxHashMap::default(), 0, minds.side[t.agent].others);
+    for (n, node) in t.nodes.iter().enumerate() {
+        for a in (0..node.acts.len()).filter(|&a| node.acts[a].opened) {
+            for entry in node.entries.iter().filter(|e| e.passed >> a & 1 == 0) {
+                for b in bits(minds.items[entry.item as usize].possible) {
+                    let value: f64 = entry.mass.iter().map(|&(s, w)| w * followed(minds, t, &mut known, n as u32, a, s, b)).sum();
+                    let kept = entry.lo[a * others + b];
+                    if (value - kept).abs() > EPS * max(1.0, value.abs()) {
+                        return Err(format!("history {n}, action {a}: the policy returns {value} against an item that plays {b}, not {kept}"));
+                    }
+                    compared += 1;
+                }
+            }
+        }
+    }
+    Ok(compared)
+}
+
+/// From state `s` at history `n`, the other playing `b` now and the worst later: the return of `a` and then of the action at each history.
+fn followed(minds: &mut Minds, t: &Tree, known: &mut FxHashMap<(u32, u32), f64>, n: u32, a: usize, s: u32, b: usize) -> f64 {
+    let node = &t.nodes[n as usize];
+    let others = minds.side[t.agent].others;
+    if !node.acts[a].opened {
+        return minds.side[t.agent].pair(node.r, s).lo[a * others + b];
+    }
+    let event = minds.side[t.agent].event(s, a, b);
+    let mut later = 0.0;
+    for x in event.next.iter() {
+        for &(o, p) in x.own.iter() {
+            let kid = node.acts[a].kids.iter().find(|k| k.0 == o).expect("a history of this action").1;
+            let worst = match known.get(&(kid, x.to)) {
+                Some(&worst) => worst,
+                None => {
+                    let act = t.nodes[kid as usize].act_lo;
+                    let worst = (0..others).map(|b| followed(minds, t, known, kid, act, x.to, b)).fold(f64::INFINITY, min);
+                    known.insert((kid, x.to), worst);
+                    worst
+                }
+            };
+            later += x.p * p * worst;
+        }
+    }
+    event.reward + minds.gamma * later
+}
+
+/// One decision with every check, from i's belief or from the start of the game. The rounds checked, or what is wrong.
+fn examine(physics: &Rc<dyn Physics>, horizon: usize, case: &Case, config: &Config, from_start: bool) -> Result<u64, String> {
+    examine_with(physics, horizon, case, config, from_start, 0.0).map(|x| x.0)
+}
+
+/// The same with the sums that are kept made wrong by `skew`: also in how many rounds they claimed more than what is true.
+fn examine_with(physics: &Rc<dyn Physics>, horizon: usize, case: &Case, config: &Config, from_start: bool, skew: f64) -> Result<(u64, u64), String> {
+    let mut judge = Judge::new(physics, horizon);
+    let q = judge.exact.q_values(&case.model, horizon).map_err(|e| e.to_string())?;
+    let mut minds = Minds::new(physics, horizon, GAMMA, config.clone());
+    minds.skew = skew;
+    let tree = if from_start { minds.root_since(&build(physics, case.model.frame.level), &case.history) } else { minds.root_of(&case.model) };
+    let mut tree = tree.map_err(|e| e.to_string())?;
+    let scale = if from_start { case.probability } else { 1.0 };
+    let (mut wrong, mut false_claims) = (None, 0);
+    let finished = minds.run(&mut tree, u64::MAX, |minds, tree| {
+        if wrong.is_some() {
+            // A search that goes on with a wrong number may never end.
+            minds.cap.products = 0;
+        } else {
+            wrong = judge.check(minds, tree, &q, scale).and_then(|_| check_policy(minds, tree)).and_then(|_| if skew == 0.0 { minds.check_kept(tree) } else { Ok(()) }).err();
+            let n = q.len();
+            false_claims += (0..n * n).any(|k| k / n != k % n && tree.margin[k] > (q[k / n] - q[k % n]) * scale + 1e-7) as u64;
+        }
+    });
+    if let Some(wrong) = wrong {
+        return Err(wrong);
+    }
+    if !finished.map_err(|e| e.to_string())? {
+        return Err("the search stopped without a proof".into());
+    }
+    if config.set && tree.verdict.certain != tree.verdict.possible {
+        return Err("the whole set was asked for".into());
+    }
+    judge.check_histories(&minds, &tree)?;
+    for level in 1..LEVELS {
+        // Whatever was not looked at may still do everything.
+        let unseen = minds.items.iter().filter(|x| x.level == level && matches!(x.kind, Kind::Met(_)));
+        let (count, untouched) = unseen.fold((0, true), |(k, all), x| (k + 1, all && x.version == 0 && x.possible.count_ones() as usize == minds.side[x.agent].n));
+        if !untouched || count + minds.counts.looked[level] != minds.counts.met[level] || (count > 0 && config.eager) {
+            return Err(format!("level {level}: {count} models were not looked at, {} were, {} were met", minds.counts.looked[level], minds.counts.met[level]));
+        }
+    }
+    for agent in 0..2 {
+        minds.floor[agent].check_plans(&mut minds.side[agent])?;
+    }
+    for x in 0..minds.items.len() {
+        let Kind::Tree(place) = &mut minds.items[x].kind else { continue };
+        let inner = place.take().expect("a search inside a model");
+        check_policy(&mut minds, &inner)?;
+        if skew == 0.0 {
+            minds.check_kept(&inner)?;
+        }
+        minds.items[x].kind = Kind::Tree(Some(inner));
+    }
+    Ok((judge.checks, false_claims))
+}
+
+/// The settings that the checks go through in turn: every order at every place, every switch, and mixtures.
+fn settings() -> Vec<Config> {
+    let mut out = Vec::new();
+    for (k, &top) in [Order::Pair, Order::Upper, Order::Both].iter().enumerate() {
+        for (j, &low) in [Order::Upper, Order::Pair, Order::Both].iter().enumerate() {
+            let mut inside = [[Order::Pair, Order::Both, Order::Upper][(k + j) % 3]; LEVELS];
+            inside[1] = low;
+            out.push(Config {
+                top,
+                inside,
+                set: (k + j) % 2 == 1,
+                half: k == 1,
+                own_first: j == 2,
+                branch: (k + 2 * j) % 4 == 3,
+                single: (2 * k + j) % 4 == 1,
+                settle_first: k == 2 && j == 2,
+                eager: (k + j) % 2 == 0 && k != 1,
+                share: k != 2 || j == 0,
+                shared: (k != 2 || j == 0) && (k + j) % 2 == 0,
+                merge: j != k,
+                reuse: j == 1,
+                proven: (k + j) % 3 == 1,
+                joint: (2 * k + j) % 3 == 1,
+                open_past: (k + j) % 2 == 0,
+            });
+        }
+    }
+    out.insert(0, Config::default());
+    out
+}
+
+/// `met`: the problems so far, since two seeds may lead to the same one. Those of the list `ONE_SEARCH_KNOWN` are left out.
+fn examine_all(domain: &str, level: usize, horizon: usize, steps: usize, seeds: impl Iterator<Item = u64>, met: &mut HashSet<String>) -> (u64, u64, Vec<String>) {
+    let (settings, mut problems, mut rounds, mut wrong) = (settings(), 0, 0, Vec::new());
+    let known = std::env::var("ONE_SEARCH_KNOWN").map_or(HashSet::new(), |x| known_digests(&std::fs::read_to_string(x).unwrap()).unwrap());
+    for seed in seeds {
+        belief::reset();
+        let physics = physics_of(domain, seed);
+        let Some(case) = played(&physics, level, horizon, steps, seed) else { continue };
+        let digest = belief::digest_of(case.model.belief.as_ref().unwrap()).to_string();
+        if known.contains(&digest) || !met.insert(format!("{} {level} {horizon} {digest}", physics.name())) {
+            continue;
+        }
+        // From level 3 on a model may meet an observation that it holds impossible: then the exact solver has no value either.
+        if let Err(Error::Unsupported(_)) = Exact::new(physics.clone(), horizon, GAMMA, REFERENCE_BRANCHES, usize::MAX).q_values(&case.model, horizon) {
+            assert!(level > 2, "{domain} level {level} seed {seed}: no exact value");
+            continue;
+        }
+        problems += 1;
+        // The default on every problem, one of the others in turn, and one of them from the start of the game with the past open.
+        let other = &settings[1 + (seed as usize + steps + level) % (settings.len() - 1)];
+        let open = Config { open_past: true, ..settings[(seed as usize + 2 * steps + level) % settings.len()].clone() };
+        // The control in its strongest form.
+        let control = Config { settle_first: true, shared: true, eager: seed % 2 == 0, ..Config::default() };
+        // Models that are looked at when they are met: from i's belief, and what the setting with the open past does not do in this.
+        let eager = Config { eager: true, ..Config::default() };
+        let other_look = Config { eager: !open.eager, ..open.clone() };
+        for (config, from_start) in [(&settings[0], false), (other, seed % 2 == 0), (&open, true), (&other_look, true), (&control, false), (&eager, seed % 3 == 0)] {
+            match examine(&physics, horizon, &case, config, from_start) {
+                Ok(checked) => rounds += checked,
+                Err(text) => wrong.push(format!("{domain} level {level} H {horizon} steps {steps} seed {seed} from start {from_start} {config:?}: {text}")),
+            }
+        }
+    }
+    (problems, rounds, wrong)
+}
+
+/// Runs lines "DOMAIN LEVEL HORIZON STEPS FIRST-LAST" and panics at the end if anything was wrong.
+fn run_lines(lines: &[&str]) {
+    let lines: Vec<String> = lines.iter().map(|x| x.to_string()).collect();
+    let run = move || {
+        let (mut all, mut all_rounds, mut all_wrong, mut met) = (0, 0, Vec::new(), HashSet::new());
+        for line in &lines {
+            let words: Vec<&str> = line.split_whitespace().collect();
+            let number = |k: usize| words[k].parse::<usize>().unwrap();
+            let (first, last) = words[4].split_once('-').unwrap();
+            let seeds = first.parse::<u64>().unwrap()..=last.parse::<u64>().unwrap();
+            let (problems, rounds, wrong) = examine_all(words[0], number(1), number(2), number(3), seeds, &mut met);
+            println!("{line}: {problems} problems, {rounds} rounds checked, {} wrong", wrong.len());
+            for text in wrong.iter().take(3) {
+                println!("  WRONG {}", text.chars().take(600).collect::<String>());
+            }
+            all += problems;
+            all_rounds += rounds;
+            all_wrong.extend(wrong);
+        }
+        println!("in all: {all} problems, {all_rounds} rounds checked, {} wrong", all_wrong.len());
+        assert!(all > 0 && all_wrong.is_empty(), "{} decisions are wrong, the first: {}", all_wrong.len(), all_wrong.first().map_or("", |x| x));
+    };
+    std::thread::Builder::new().stack_size(256 << 20).spawn(run).unwrap().join().unwrap();
+}
+
+#[test]
+fn small_domains_made_at_random() {
+    run_lines(&["small 1 4 1 0-19", "small 2 2 1 0-59", "small 2 3 2 100-159", "small 2 4 1 200-209", "small 3 2 2 240-279", "small 3 3 1 300-307"]);
+}
+
+#[test]
+fn small_problems_of_every_domain() {
+    run_lines(&[
+        "tiger-joint-v1 1 3 1 0-5",
+        "tiger-joint-v1 2 1 2 0-5",
+        "tiger-joint-v2 2 2 1 0-7",
+        "tiger-joint-v3 2 2 2 0-7",
+        "tiger-joint-v4 2 3 1 0-3",
+        "tiger-joint-v1 3 2 1 0-3",
+        "uav-v1 1 2 1 0-3",
+        "uav-v3 2 1 1 0-3",
+        "uav-v4 2 2 1 0-2",
+        "rc-cap4-v1 1 4 1 0-3",
+        "rc-cap4-v1 2 3 1 0-5",
+        "rc-cap4-v2 2 4 2 0-5",
+        "pe-r2-v1 2 2 1 0-3",
+        "pe-r23-v2 2 3 2 0-3",
+        "wumpus3-v1 2 1 1 0-1",
+    ]);
+}
+
+/// Sums that are kept from round to round only lead the search. Made wrong on purpose they change the work, but no verdict, no action that is
+/// dropped, no set of a model and no certified regret.
+#[test]
+fn wrong_sums_prove_nothing() {
+    let run = || {
+        let (settings, mut rounds, mut false_claims, mut problems, mut wrong) = (settings(), 0, 0, 0, Vec::new());
+        for (domain, level, horizon, steps, seeds) in
+            [("small", 2, 2, 2, 0..12), ("small", 2, 3, 1, 12..20), ("small", 3, 2, 2, 20..30), ("tiger-joint-v2", 2, 2, 2, 0..4), ("uav-v3", 2, 2, 1, 0..2), ("rc-cap4-v1", 2, 3, 2, 0..3), ("tiger-joint-v1", 3, 2, 1, 0..2)]
+        {
+            for seed in seeds {
+                belief::reset();
+                let physics = physics_of(domain, seed);
+                let Some(case) = played(&physics, level, horizon, steps, seed) else { continue };
+                if Exact::new(physics.clone(), horizon, GAMMA, REFERENCE_BRANCHES, usize::MAX).q_values(&case.model, horizon).is_err() {
+                    continue;
+                }
+                problems += 1;
+                for (k, skew) in [1e-6, -1e-6, 1e-4, 1e-2, -1e-2, 0.2].into_iter().enumerate() {
+                    let other = &settings[1 + (seed as usize + k) % (settings.len() - 1)];
+                    for (config, from_start) in [(&settings[0], false), (&Config { set: true, ..Config::default() }, false), (&Config { open_past: true, ..other.clone() }, true)] {
+                        match examine_with(&physics, horizon, &case, config, from_start, skew) {
+                            Ok(found) => (rounds, false_claims) = (rounds + found.0, false_claims + found.1),
+                            Err(text) => wrong.push(format!("{domain} level {level} H {horizon} steps {steps} seed {seed} sums moved by {skew} from start {from_start} {config:?}: {text}")),
+                        }
+                    }
+                }
+            }
+        }
+        println!("{problems} problems, {rounds} rounds, {false_claims} of them with a margin above the truth, {} wrong", wrong.len());
+        assert!(problems > 25 && false_claims > 500, "too few wrong sums");
+        assert!(wrong.is_empty(), "{} decisions are wrong, the first: {}", wrong.len(), wrong[0]);
+    };
+    std::thread::Builder::new().stack_size(256 << 20).spawn(run).unwrap().join().unwrap();
+}
+
+/// The verdict from the ends of the intervals is that of all margins, ties and values at the thresholds included.
+#[test]
+fn two_forms_of_the_verdict() {
+    let mut rng = PyRandom::from_int(7);
+    let mut kinds = [0; 3];
+    for _ in 0..400_000 {
+        let n = 1 + rng.choice(6);
+        let scale = [1e-3, 1.0, 100.0][rng.choice(3)];
+        let steps = [0.0, 0.0, 0.0, 1e-9, -1e-9, 1e-9 * scale, 1.1e-9, 5e-10, 1e-13, scale, -scale, 0.3 * scale];
+        let mut value = || scale * rng.choice(3) as f64 - scale + steps[rng.choice(12)] + steps[rng.choice(12)];
+        let ends: Vec<(f64, f64)> = (0..n).map(|_| (value(), value())).map(|(x, y)| if x < y { (x, y) } else { (y, x) }).collect();
+        let (lo, up): (Vec<f64>, Vec<f64>) = ends.into_iter().unzip();
+        let best = |x: &[f64]| x.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        for rounding in [0.0, 1e-13, 3e-10] {
+            let whole = verdict(n, |x, b| lo[x] - up[b], best(&lo), best(&up), rounding);
+            assert_eq!(floor::verdict_by_ends(&lo, &up, floor::Top::of(&lo), floor::Top::of(&up), rounding), whole, "{lo:?} {up:?} {rounding}");
+            kinds[(whole.certain != 0) as usize + (whole.certain == whole.possible) as usize] += 1;
+        }
+    }
+    assert!(kinds.iter().all(|&k| k > 10_000), "{kinds:?}");
+}
+
+/// Every nested belief is read once. At the start of a game every atom holds the same model, and in the smallest Wumpus domain each of the three
+/// levels has 2,048 atoms: read for each atom above, they would be 2,048 to the third power before the first product, where no limit looks.
+#[test]
+fn a_nested_belief_is_read_once() {
+    fn atoms(model: &Model, seen: &mut HashSet<u32>) -> usize {
+        match &model.belief {
+            Some(belief) if seen.insert(model.cid) => belief.mass.len() + belief.mass.iter().map(|x| atoms(&x.1, seen)).sum::<usize>(),
+            _ => 0,
+        }
+    }
+    let mut from_the_start = Vec::new();
+    // Small ones first: a program that reads more often fails at them and does not come to the large one.
+    for (domain, horizon, steps) in [("tiger-joint-v1", 2, 2), ("uav-v1", 1, 1), ("tiger-joint-v1", 3, 0), ("uav-v1", 2, 0), ("wumpus3-v1", 1, 0), ("wumpus3-v1", 2, 0)] {
+        belief::reset();
+        let physics = variants::physics(domain).unwrap();
+        let model = if steps == 0 { build(&physics, 3) } else { (0..).find_map(|seed| played(&physics, 3, horizon, steps, seed)).unwrap().model };
+        let mut minds = Minds::new(&physics, horizon, GAMMA, Config::default());
+        minds.cap = Cap { products: 20_000_000, memory_kib: u64::MAX };
+        let mut tree = minds.root_of(&model).unwrap();
+        assert_eq!(minds.atoms_read, atoms(&model, &mut Default::default()), "{domain}, {steps} steps");
+        assert!(minds.run(&mut tree, u64::MAX, |_, _| ()).unwrap(), "{domain} is proven within the limit");
+        if steps == 0 {
+            from_the_start.push((minds.atoms_read, minds.counts.work()));
+        }
+    }
+    assert!(from_the_start == [(6, 84), (24, 8536), (6144, 71680), (6144, 546876)], "{from_the_start:?}");
+}
+
+/// From i's exact belief: the counts as they are without the order of the work in an open past (`Minds::past_first`), those with `Config::eager`
+/// from before the late look was the default. (Work, rounds, histories, models worked on) by problem.
+#[test]
+fn the_default_is_the_same_search_as_before() {
+    let mut found = [Vec::new(), Vec::new()];
+    for (domain, level, horizon, steps) in
+        [("tiger-joint-v1", 2, 3, 2), ("tiger-joint-v4", 2, 3, 3), ("tiger-joint-v2", 3, 2, 2), ("uav-v2", 2, 2, 2), ("uav-v3", 2, 3, 1), ("rc-cap4-v1", 2, 5, 2), ("pe-r23-v2", 2, 3, 2), ("wumpus3-v1", 2, 2, 1)]
+    {
+        for seed in 0..3 {
+            belief::reset();
+            let physics = variants::physics(domain).unwrap();
+            let Some(case) = played(&physics, level, horizon, steps, seed) else { continue };
+            for (eager, found) in [true, false].into_iter().zip(&mut found) {
+                let mut minds = Minds::new(&physics, horizon, GAMMA, Config { eager, ..Config::default() });
+                let mut tree = minds.root_of(&case.model).unwrap();
+                minds.run(&mut tree, u64::MAX, |_, _| ()).unwrap();
+                let sum = |x: &[u64; LEVELS]| x.iter().sum::<u64>();
+                found.push((minds.counts.work(), sum(&minds.counts.rounds), sum(&minds.counts.nodes), sum(&minds.counts.worked)));
+            }
+        }
+    }
+    let eager = [
+        [(774, 8, 18, 2), (774, 8, 18, 2), (774, 8, 18, 2), (39334, 3, 377, 0), (1200, 0, 26, 0), (1200, 0, 26, 0), (12020, 12, 72, 7), (1068, 0, 12, 0)],
+        [(12020, 12, 72, 7), (7922, 40, 58, 5), (6778, 29, 50, 4), (1320, 0, 13, 0), (102428, 1010, 700, 32), (119634, 1234, 852, 41), (31485, 326, 221, 13), (1124, 32, 23, 6)],
+        [(771, 18, 15, 3), (1124, 32, 23, 6), (2576, 1, 34, 0), (2576, 1, 34, 0), (2576, 1, 34, 0), (237776, 11, 20, 2), (78336, 0, 17, 0), (51636, 0, 9, 0)],
+    ];
+    let late = [
+        [(1994, 17, 18, 3), (1994, 17, 18, 3), (702, 10, 12, 2), (34570, 64, 79, 5), (4862, 10, 11, 0), (4862, 10, 11, 0), (4298, 16, 33, 7), (108, 0, 1, 0)],
+        [(4298, 16, 33, 7), (8471, 74, 64, 5), (7601, 66, 59, 4), (1320, 12, 13, 0), (118489, 1214, 805, 39), (120561, 1286, 857, 41), (31203, 342, 216, 13), (1124, 38, 23, 6)],
+        [(731, 21, 14, 3), (1124, 38, 23, 6), (1184, 6, 7, 0), (1184, 6, 7, 0), (1184, 6, 7, 0), (207686, 14, 15, 2), (24000, 0, 1, 0), (3960, 0, 1, 0)],
+    ];
+    assert!(found == [eager.concat(), late.concat()], "{found:?}");
+}
+
+/// `--proof`: whatever the setting, a file comes out whose claim is right and whose parts fit together. Whether it proves the claim is for the second
+/// program to say.
+#[test]
+fn a_proof_of_every_decision() {
+    let run = || {
+        let mut files = 0;
+        for (domain, level, horizon, steps) in
+            [("tiger-joint-v1", 2, 3, 2), ("tiger-joint-v3", 3, 2, 2), ("uav-v2", 2, 2, 1), ("rc-cap4-v1", 2, 4, 2), ("pe-r2-v1", 2, 2, 1), ("small", 1, 3, 2), ("small", 2, 3, 2), ("small", 3, 2, 2)]
+        {
+            for (seed, config) in (0..).zip(settings().into_iter().filter(|config| !config.joint)) {
+                belief::reset();
+                let physics = physics_of(domain, seed);
+                let Some(case) = played(&physics, level, horizon, steps, seed) else { continue };
+                let Ok(q) = Exact::new(physics.clone(), horizon, GAMMA, REFERENCE_BRANCHES, usize::MAX).q_values(&case.model, horizon) else { continue };
+                let (mut minds, prior) = (Minds::new(&physics, horizon, GAMMA, config), build(&physics, level));
+                let Ok(mut t) = minds.root_since(&prior, &case.history) else { continue };
+                if !matches!(minds.run(&mut t, u64::MAX, |_, _| ()), Ok(true)) {
+                    continue;
+                }
+                let action = t.verdict.certain.trailing_zeros() as usize;
+                let text = minds.proof(&mut t, &prior, action, &*physics, domain).unwrap();
+                check_proof(&serde_json::from_str(&text).unwrap(), &physics, level, action, &case.history);
+                let best = q.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                assert!(q[action] >= best - 2.0 * TIE_TOLERANCE * f64::max(1.0, best.abs()));
+                files += 1;
+            }
+        }
+        assert!(files > 40, "{files} files");
+    };
+    std::thread::Builder::new().stack_size(256 << 20).spawn(run).unwrap().join().unwrap();
+}
+
+fn check_proof(file: &serde_json::Value, physics: &Rc<dyn Physics>, level: usize, action: usize, history: &[(usize, u32)]) {
+    let (models, nodes) = (file["models"].as_array().unwrap(), file["nodes"].as_array().unwrap());
+    let number = |x: &serde_json::Value| x.as_u64().unwrap() as usize;
+    let set = |m: &serde_json::Value, key: &str| m[key].as_array().map(|x| x.iter().map(number).collect::<Vec<_>>());
+    assert!(models[0].is_null() && file["format"] == 2);
+    for m in &models[1..] {
+        let (agent, all) = (number(&m["agent"]), physics.n_actions(number(&m["agent"])));
+        assert_eq!((level - number(&m["level"])) % 2, agent);
+        let (may, sure) = (set(m, "may").unwrap_or((0..all).collect()), set(m, "sure").unwrap_or_default());
+        assert!(!may.is_empty() && may.windows(2).all(|x| x[0] < x[1]) && may.iter().all(|&a| a < all) && sure.iter().all(|a| may.contains(a)));
+        assert_eq!(m["trees"].is_array(), m["may"].is_array() || m["sure"].is_array());
+        assert!(set(m, "trees").unwrap_or_default().iter().all(|&n| n < nodes.len()));
+        for step in m["next"].as_array().into_iter().flatten() {
+            let next = &models[number(&step[2])];
+            assert!((&next["agent"], &next["level"]) == (&m["agent"], &m["level"]) && number(&step[1]) < physics.all_observations(agent).len());
+            // Agent i takes the actions of its history, whatever is best; everybody else acts by a proven set.
+            assert!(number(&m["level"]) == level || (may == sure && sure.contains(&number(&step[0]))));
+        }
+        if m["prior"].is_u64() {
+            let below = &models[number(&m["prior"])];
+            assert!(if number(&m["level"]) == 1 { below.is_null() } else { below["prior"].is_u64() && number(&below["level"]) + 1 == number(&m["level"]) });
+        }
+    }
+    for (_, x) in nodes.iter().filter_map(|n| n["open"].as_object()).flatten() {
+        assert!(x["next"].as_array().unwrap().iter().all(|k| number(&k[1]) < nodes.len()));
+        assert!(set(x, "wait").unwrap_or_default().iter().all(|&m| models[m]["sure"].is_array()));
+    }
+    let seen = physics.all_observations(0);
+    let end = history.iter().fold(number(&file["start"]), |m, &(a, o)| {
+        let step = models[m]["next"].as_array().unwrap().iter().find(|x| number(&x[0]) == a && seen[number(&x[1])] == o);
+        number(&step.unwrap()[2])
+    });
+    assert!((number(&file["claim"][0]), number(&file["claim"][1])) == (end, action) && set(&models[end], "sure").unwrap() == [action]);
+}
+
+#[test]
+fn more_problems() {
+    let Some(text) = std::env::var("ONE_SEARCH_CHECK").ok().filter(|x| !x.is_empty()) else { return };
+    run_lines(&text.split(';').map(str::trim).filter(|x| !x.is_empty()).collect::<Vec<_>>());
+}
+
+/// `ONE_SEARCH_MAKE="DOMAIN LEVEL HORIZON STEPS SEEDS WANT;..."` with `ONE_SEARCH_FOLDER` and `ONE_SEARCH_KNOWN`: writes problem files that the
+/// exact solver cannot reach, so without exact values. The other agent acts by its exact policy, as this search proves it; agent i's actions
+/// are uniform among those that cannot end the episode. A listed belief is left out.
+#[test]
+fn make_problems() {
+    let var = |name: &str| std::env::var(name).ok().filter(|x| !x.is_empty());
+    let Some(text) = var("ONE_SEARCH_MAKE") else { return };
+    let folder = var("ONE_SEARCH_FOLDER").expect("ONE_SEARCH_FOLDER");
+    let known = known_digests(&std::fs::read_to_string(var("ONE_SEARCH_KNOWN").expect("ONE_SEARCH_KNOWN")).unwrap()).unwrap();
+    for line in text.split(';').map(str::trim).filter(|x| !x.is_empty()) {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        let [domain, level, horizon, steps, seeds, want] = words[..] else { panic!("six words, not {line:?}") };
+        let (level, horizon, steps, want): (usize, usize, usize, usize) = (level.parse().unwrap(), horizon.parse().unwrap(), steps.parse().unwrap(), want.parse().unwrap());
+        let (first, last) = seeds.split_once('-').expect("FIRST-LAST");
+        let (mut written, mut listed) = (Vec::new(), 0);
+        for seed in first.parse::<u64>().unwrap()..=last.parse().unwrap() {
+            if written.len() == want {
+                break;
+            }
+            belief::reset();
+            let physics = variants::physics(domain).unwrap();
+            let mut replay = replay::Replay::new(&physics, horizon, GAMMA, Cap { products: 2_000_000_000, memory_kib: 2_500_000 });
+            let Some(history) = simulated(&mut replay, &physics, level, steps, seed) else { continue };
+            let model = match replayed(&physics, level, horizon, GAMMA, &history, Cap { products: 4_000_000_000, memory_kib: 2_500_000 }) {
+                Ok((model, _)) => model,
+                Err(e) => {
+                    println!("  {line} seed {seed}: {e}");
+                    continue;
+                }
+            };
+            let belief = model.belief.as_ref().unwrap();
+            let digest = belief::digest_of(belief).to_string();
+            if refuse_known(&digest, &known).is_err() {
+                listed += 1;
+                continue;
+            }
+            if written.contains(&digest) {
+                continue;
+            }
+            let steps_json: Vec<serde_json::Value> = history.iter().map(|&(a, o)| serde_json::json!([physics.action_name(0, a), physics.obs_value(o).to_json()])).collect();
+            let row = serde_json::json!({"domain": domain, "level": level, "horizon": horizon, "seed": seed, "steps": steps, "history": steps_json,
+                                         "support": belief.mass.len(), "digest": digest});
+            std::fs::write(format!("{folder}/n_{domain}_l{level}_h{horizon}_s{steps}_{seed}.json"), format!("{row}\n")).unwrap();
+            written.push(digest);
+        }
+        println!("{line}: {} written, {listed} listed and left out", written.len());
+    }
+}
+
+/// A history of agent i against the other agent's exact policy; none if the episode ends or a nested model meets what it excludes.
+fn simulated(replay: &mut replay::Replay, physics: &Rc<dyn Physics>, level: usize, steps: usize, seed: u64) -> Option<Vec<(usize, u32)>> {
+    let mut rng = PyRandom::from_text(&format!("one-search/made/{seed}"));
+    let mut draw = |law: &[(u32, f64)]| law[rng.choices(&law.iter().map(|x| x.1).collect::<Vec<_>>(), 1)[0]].0;
+    let start = build(physics, level);
+    let mut other = start.belief.as_ref().unwrap().mass[0].1.clone();
+    let mut state = draw(&physics.initial().iter().map(|x| (x.0, x.1)).collect::<Vec<_>>());
+    let mut history = Vec::new();
+    for _ in 0..steps {
+        let b = draw(&belief::action_distribution(replay, &other).ok()?.iter().map(|x| (x.0 as u32, x.1)).collect::<Vec<_>>()) as usize;
+        let safe: Vec<(u32, f64)> =
+            (0..physics.n_actions(0)).filter(|&a| !physics.transition(state, [a, b]).iter().any(|t| physics.terminal(t.to))).map(|a| (a as u32, 1.0)).collect();
+        if safe.is_empty() {
+            return None;
+        }
+        let joint = [draw(&safe) as usize, b];
+        state = draw(&physics.transition(state, joint).iter().map(|t| (t.to, t.p)).collect::<Vec<_>>());
+        if physics.terminal(state) {
+            return None;
+        }
+        history.push((joint[0], draw(&physics.observe(state, joint, 0))));
+        let seen = draw(&physics.observe(state, joint, 1));
+        if other.frame.level > 0 {
+            other = belief::advance(replay, &other, b, seen, Some(false)).ok()?;
+        }
+    }
+    Some(history)
+}
+
+#[test]
+fn a_known_belief_is_refused() {
+    let (free, known) = ("0".repeat(64), "00cb".repeat(16));
+    let line = |digest: &str| format!("pe-r2-c26\t2\t6\t{digest}\tlists/a.tsv,lists/b.tsv");
+    let list = format!("{}\n{}\n", line(&"ab12".repeat(16)), line(&known));
+    let digests = known_digests(&list).unwrap();
+    assert_eq!(digests.len(), 2, "the first line counts: the list has no header");
+    assert!(refuse_known(&known, &digests).is_err());
+    assert!(refuse_known(&free, &digests).is_ok());
+    assert!(refuse_known("6", &digests).is_err(), "a horizon is no digest");
+    // Lists of another form are no guard.
+    assert!(known_digests("").is_err());
+    assert!(known_digests(&format!("domain\tlevel\thorizon\tdigest\tsources\n{list}")).is_err());
+    assert!(known_digests(&format!("pe-r2-c26\t2\t{known}\t6\tlists/a.tsv\n")).is_err());
+}
+
+#[test]
+fn a_verdict_keeps_ties_and_drops_the_rest() {
+    let of = |lo: &[f64], up: &[f64]| {
+        let top = |v: &[f64]| v.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        verdict(lo.len(), |x, b| lo[x] - up[b], top(lo), top(up), 1e-12)
+    };
+    assert_eq!(of(&[1.0, 1.0, 0.0], &[1.0, 1.0, 0.5]), Verdict { possible: 0b011, certain: 0b011 });
+    assert_eq!(of(&[1.0, 0.0, 0.0], &[3.0, 1.5, 0.5]), Verdict { possible: 0b011, certain: 0 });
+    assert_eq!(of(&[2.0, 0.0, 0.0], &[3.0, 1.5, 0.5]), Verdict { possible: 0b001, certain: 0b001 });
+    // Equal within the exact solver's tolerance, and just outside it.
+    assert_eq!(of(&[100.0, 100.0 - 5e-8], &[100.0, 100.0 - 5e-8]), Verdict { possible: 0b11, certain: 0b11 });
+    assert_eq!(of(&[100.0, 100.0 - 2e-7], &[100.0, 100.0 - 2e-7]), Verdict { possible: 0b01, certain: 0b01 });
+}
+
+/// The masses of a search with an open past carry the probability of what agent i has seen, which may be tiny. Neither the verdicts nor the
+/// order of the work depend on it.
+#[test]
+fn the_scale_of_the_past_changes_nothing() {
+    let mut shown = 0;
+    for (domain, level, horizon, steps) in [("tiger-joint-v1", 2, 3, 3), ("tiger-joint-v3", 2, 2, 5), ("tiger-joint-v2", 3, 2, 2), ("uav-v2", 2, 2, 2), ("rc-cap4-v1", 2, 4, 3)] {
+        for seed in 0..5 {
+            belief::reset();
+            let physics = variants::physics(domain).unwrap();
+            let Some(case) = played(&physics, level, horizon, steps, seed) else { continue };
+            let run = |factor: f64, set: bool| {
+                let mut minds = Minds::new(&physics, horizon, GAMMA, Config { open_past: true, set, ..Config::default() });
+                let atoms = minds.atoms_of(&build(&physics, level)).unwrap();
+                let scaled = |mass: Vec<(u32, f64)>| mass.into_iter().map(|(s, w)| (s, w * factor)).collect();
+                let mass = by_item(atoms).1.into_iter().map(|(item, mass)| (steps, item, scaled(mass))).collect();
+                let mut tree = minds.plant_later(0, level, case.history.clone(), mass).unwrap();
+                let mut lines = Vec::new();
+                minds.run(&mut tree, u64::MAX, |minds, tree| lines.push((minds.counts.clone(), minds.standing(tree).0, tree.verdict))).unwrap();
+                lines
+            };
+            // A power of two moves no digit: every round is the same.
+            for set in [false, true] {
+                let whole = run(1.0, set);
+                shown += (whole.len() > 5) as u32;
+                for power in [-20, -30, -43] {
+                    assert!(run(2f64.powi(power), set) == whole, "{domain} level {level} seed {seed}: another search at the scale 2^{power}");
+                }
+            }
+            // Other factors change last digits, by which equal widths are ordered; the set of best actions stays.
+            let q = Exact::new(physics.clone(), horizon, GAMMA, REFERENCE_BRANCHES, usize::MAX).q_values(&case.model, horizon).unwrap();
+            let best = q[argmax(q.iter().copied()).unwrap()];
+            let exact = (0..q.len()).filter(|&a| q[a] >= best - TIE_TOLERANCE * max(1.0, best.abs())).fold(0u32, |m, a| m | 1 << a);
+            for factor in [1.0, 1e-6, 1e-9, 1e-13] {
+                let verdict = run(factor, true).pop().unwrap().2;
+                assert_eq!(verdict, Verdict { possible: exact, certain: exact }, "{domain} level {level} seed {seed} at the scale {factor}: {q:?}");
+            }
+        }
+    }
+    assert!(shown > 10, "too few searches with several rounds");
+}
+
+/// The replay with this search's sets of best actions gives the exact solver's belief to the last bit.
+#[test]
+fn a_replay_without_the_exact_solver() {
+    let mut replayed_problems = 0;
+    let shapes = [("tiger-joint-v1", 2, 3, 3), ("tiger-joint-v3", 2, 2, 6), ("tiger-joint-v2", 3, 2, 2), ("uav-v2", 2, 2, 3), ("rc-cap4-v1", 2, 4, 5), ("pe-r23-v2", 2, 3, 2), ("wumpus3-v1", 2, 1, 1)];
+    for (domain, level, horizon, steps) in shapes {
+        for seed in 0..4 {
+            belief::reset();
+            let physics = variants::physics(domain).unwrap();
+            let Some(case) = played(&physics, level, horizon, steps, seed) else { continue };
+            let exact = super::command::replayed_exactly(&physics, level, horizon, &case.history).unwrap();
+            let model = replayed(&physics, level, horizon, GAMMA, &case.history, Cap::NONE).unwrap().0;
+            let atoms = |m: &Model| m.belief.as_ref().unwrap().mass.iter().map(|(s, other, w)| (*s, other.cid, w.to_bits())).collect::<Vec<_>>();
+            assert!(atoms(&exact) == atoms(&model), "{domain} level {level} seed {seed}: another belief");
+            assert_eq!(belief::digest_of(exact.belief.as_ref().unwrap()), belief::digest_of(model.belief.as_ref().unwrap()));
+            replayed_problems += 1;
+        }
+    }
+    assert!(replayed_problems > 20, "too few problems: {replayed_problems}");
+}
+
+/// A search given up at its cap, anywhere inside: what it says of the decision holds, and it says no more than it has proven.
+#[test]
+fn a_cap_leaves_what_is_proven() {
+    let (mut stopped, mut inside) = (0, 0);
+    for (domain, level, horizon, steps) in [("tiger-joint-v4", 2, 3, 2), ("tiger-joint-v2", 3, 2, 2), ("uav-v2", 2, 2, 2), ("rc-cap4-v1", 2, 4, 2)] {
+        for seed in 0..4 {
+            belief::reset();
+            let physics = variants::physics(domain).unwrap();
+            let Some(case) = played(&physics, level, horizon, steps, seed) else { continue };
+            let q = Exact::new(physics.clone(), horizon, GAMMA, REFERENCE_BRANCHES, usize::MAX).q_values(&case.model, horizon).unwrap();
+            let best = q[argmax(q.iter().copied()).unwrap()];
+            let exact = (0..q.len()).filter(|&a| q[a] >= best - TIE_TOLERANCE * max(1.0, best.abs())).fold(0u32, |m, a| m | 1 << a);
+            let run = |cap: Cap, open_past: bool| {
+                let mut minds = Minds::new(&physics, horizon, GAMMA, Config { open_past, set: true, ..Config::default() });
+                minds.cap = cap;
+                let tree = if open_past { minds.root_since(&build(&physics, level), &case.history) } else { minds.root_of(&case.model) };
+                // The cap may be reached before there is a decision to speak of.
+                let mut tree = match tree {
+                    Err(Error::Budget(_)) => return None,
+                    tree => tree.unwrap(),
+                };
+                let finished = match minds.run(&mut tree, u64::MAX, |_, _| ()) {
+                    Ok(finished) => finished,
+                    Err(Error::Budget(_)) => false,
+                    Err(e) => panic!("{e}"),
+                };
+                Some((finished, minds.standing(&tree), tree.verdict, minds.counts.work() + minds.table_products().iter().sum::<u64>()))
+            };
+            for open_past in [false, true] {
+                let whole = run(Cap::NONE, open_past).unwrap();
+                assert!(whole.0 && whole.2 == Verdict { possible: exact, certain: exact });
+                for part in [0, 1, 3, 10, 30, 60, 90, 99] {
+                    let limit = whole.3 * part / 100;
+                    let Some((finished, (leader, regret), verdict, _)) = run(Cap { products: limit, ..Cap::NONE }, open_past) else { continue };
+                    assert!(best - q[leader] <= regret + 1e-8 * max(1.0, best.abs()), "{domain} seed {seed}: the leader loses more than {regret}");
+                    assert!(exact & !verdict.possible == 0 && verdict.certain & !exact == 0, "{domain} seed {seed}: {verdict:?} against {exact:b}");
+                    stopped += !finished as u32;
+                    inside += (!finished && verdict.possible.count_ones() < q.len() as u32) as u32;
+                }
+                // Any process is larger than 1 KiB.
+                assert!(run(Cap { memory_kib: 1, ..Cap::NONE }, open_past).is_none_or(|x| !x.0 || whole.3 == x.3));
+            }
+        }
+    }
+    assert!(stopped > 40 && inside > 5, "too few searches were given up: {stopped}, {inside} of them with an action excluded");
+}
+
+/// One run with marks notes what runs with these budgets return, and a later decision with the same tables is the same decision.
+#[test]
+fn marks_and_a_later_decision() {
+    let run = |json: &serde_json::Map<String, serde_json::Value>, flags: &str| {
+        belief::reset();
+        let path = std::env::temp_dir().join(format!("one_search_marks_{}.json", std::process::id()));
+        std::fs::write(&path, serde_json::Value::Object(json.clone()).to_string()).unwrap();
+        let problem = variants::load(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let words: Vec<String> = flags.split_whitespace().map(String::from).collect();
+        super::command::decide(&problem, &crate::run::Args::parse(&words)).unwrap()
+    };
+    let (mut reached, mut problems, mut stopped) = (0, 0, 0);
+    for (domain, horizon, steps) in [("tiger-joint-v1", 3, 1), ("tiger-joint-v4", 3, 2), ("uav-v2", 2, 1), ("rc-cap7-v2", 5, 1)] {
+        for seed in 0..4 {
+            belief::reset();
+            let physics = variants::physics(domain).unwrap();
+            let Some(case) = played(&physics, 2, horizon, steps, seed) else { continue };
+            problems += 1;
+            let history: Vec<serde_json::Value> = case.history.iter().map(|&(a, o)| serde_json::json!([physics.action_name(0, a), physics.obs_value(o).to_json()])).collect();
+            // As the command makes it: another way to the same belief differs in last digits.
+            let model = replayed(&physics, 2, horizon, GAMMA, &case.history, Cap::NONE).unwrap().0;
+            let digest = belief::digest_of(model.belief.as_ref().unwrap()).to_string();
+            let json = serde_json::json!({"domain": domain, "level": 2, "horizon": horizon, "steps": steps, "seed": seed, "history": history, "digest": digest});
+            let json = json.as_object().unwrap();
+            // The belief is made here, so no list of known ones is needed.
+            let whole = run(json, "--registered --again --marks 0,50,1000,5000,20000,1000000000000");
+            assert_eq!(whole["again"]["returned_action"], whole["returned_action"]);
+            assert_eq!(whole["again"]["table_products"], serde_json::json!([0, 0]));
+            for line in whole["marks"].as_array().unwrap() {
+                let stopped = run(json, &format!("--registered --budget {}", line["mark"]));
+                for (key, value) in line.as_object().unwrap().iter().filter(|x| x.0 != "mark") {
+                    assert_eq!(&stopped[key], value, "{domain} seed {seed}, budget {}: {key}", line["mark"]);
+                }
+                reached += 1;
+            }
+            // A run that was given up has the counts reached and tells nothing that is read off a search in the middle of a step.
+            for flags in ["", "--settle", "--settle --shared", "--from-start"] {
+                let row = run(json, &format!("--registered --replay exact --limit 40 {flags}"));
+                let end = row["end"].as_str().unwrap();
+                assert!(row["proven"] == !end.starts_with("unfinished") && row["work"].is_u64() && row["models_met"].is_array());
+                if end.starts_with("unfinished") {
+                    assert!(row["open_at_the_end"].is_null() && row["returned_action"].is_null() == end.starts_with("unfinished before"), "{end}");
+                    stopped += 1;
+                }
+            }
+            assert_eq!(whole["marks"].as_array().unwrap().len(), [0, 50, 1000, 5000, 20000].iter().filter(|&&m| whole["work"].as_u64().unwrap() >= m).count());
+        }
+    }
+    assert!(problems > 10 && reached > 2 * problems, "too few marks reached: {reached} in {problems} problems");
+    assert!(stopped > 2 * problems, "too few runs were given up: {stopped} in {problems} problems");
+}
+
+/// A budget stops after the first round that reaches it, where the trace of the whole run has the same line.
+#[test]
+fn a_budget_gives_the_line_of_the_trace() {
+    belief::reset();
+    let physics = variants::physics("tiger-joint-v1").unwrap();
+    let run = |model: &Model, budget: u64| {
+        let mut minds = Minds::new(&physics, 3, GAMMA, Config::default());
+        let mut tree = minds.root_of(model).unwrap();
+        let mut lines = Vec::new();
+        minds.run(&mut tree, budget, |minds, tree| lines.push((minds.counts.clone(), minds.standing(tree)))).unwrap();
+        lines
+    };
+    let mut shown = 0;
+    for model in (0..20).filter_map(|seed| played(&physics, 2, 3, 1, seed)).map(|case| case.model) {
+        let whole = run(&model, u64::MAX);
+        if whole.len() < 10 {
+            continue;
+        }
+        shown += 1;
+        // Worked out from the state at the stop, so it may rise for a while; at the end it is 0.
+        assert!(whole.iter().all(|line| line.1.1 >= 0.0) && whole.last().unwrap().1.1 == 0.0);
+        let middle = whole[whole.len() / 2].0.work();
+        for budget in [0, 1, middle, middle + 1, u64::MAX] {
+            let stop = whole.iter().position(|line| line.0.work() >= budget).unwrap_or(whole.len() - 1);
+            assert!(run(&model, budget) == whole[..=stop], "budget {budget}");
+        }
+    }
+    assert!(shown > 0, "no decision with enough rounds");
+}
