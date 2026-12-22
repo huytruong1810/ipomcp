@@ -15,7 +15,9 @@ use crate::exact::TIE_TOLERANCE;
 use crate::num::{argmax, max, min};
 use crate::physics::Physics;
 
+mod cells;
 mod command;
+pub mod density;
 mod floor;
 mod replay;
 mod side;
@@ -25,6 +27,7 @@ mod tree;
 
 pub use command::{decide, main};
 pub use replay::replayed;
+use cells::Cells;
 use floor::Floor;
 use side::Side;
 use tree::Tree;
@@ -223,6 +226,8 @@ pub struct Item {
     worked: bool,
     /// The model before the last step and that step, for a model whose search has a past.
     pub after: Option<(u32, usize, u32)>,
+    /// A cell that was cut: the items that have taken its place, with their parts of its mass.
+    pub parts: Option<Rc<[(u32, f64)]>>,
     kind: Kind,
     /// After (own action, observation).
     next: FxHashMap<(usize, u32), u32>,
@@ -235,6 +240,8 @@ enum Kind {
     Point { belief: u32, point: u32 },
     /// A model of level 2 and above: a search of its own over its histories. None while that search runs.
     Tree(Option<Box<Tree>>),
+    /// Infinitely many models of level 1 (`cells.rs`).
+    Cell(u32),
 }
 
 /// (state, item, weight).
@@ -254,6 +261,7 @@ pub struct Minds {
     random: [u32; 2],
     side: [Side; 2],
     floor: [Floor; 2],
+    cells: [Cells; 2],
     pub counts: Counts,
     pub cap: Cap,
     /// Steps since the start, for the looks at the memory and at the tables, which cost something themselves.
@@ -292,6 +300,7 @@ impl Minds {
             random: [0; 2],
             side: [Side::new(physics, 0, gamma, horizon), Side::new(physics, 1, gamma, horizon)],
             floor: [Floor::new(&config), Floor::new(&config)],
+            cells: Default::default(),
             config,
             counts: Counts::default(),
             cap: Cap::NONE,
@@ -337,7 +346,7 @@ impl Minds {
         self.counts.met[level] += 1;
         self.counts.by_tables[level] += done as u64;
         let certain = if self.config.proven { v.certain } else { 0 };
-        self.items.push(Item { agent, level, possible: v.possible, certain, done, version: 0, worked: false, after: None, kind, next: FxHashMap::default() });
+        self.items.push(Item { agent, level, possible: v.possible, certain, done, version: 0, worked: false, after: None, parts: None, kind, next: FxHashMap::default() });
         self.items.len() as u32 - 1
     }
 
@@ -444,6 +453,9 @@ impl Minds {
     /// One step inside an item. Its set of possible actions can only shrink. `threat`: the action that would hurt the plan above most.
     pub fn narrow(&mut self, x: u32, threat: Option<usize>) -> Result<(), Error> {
         self.allowed()?;
+        if let Kind::Cell(_) = self.items[x as usize].kind {
+            return self.narrow_cell(x);
+        }
         if self.ask(x) {
             return Ok(());
         }
@@ -452,7 +464,7 @@ impl Minds {
         let (agent, level) = (item.agent, item.level);
         let rounds = self.counts.rounds[level];
         let v = match &mut item.kind {
-            Kind::Random => unreachable!("a level-0 model is settled"),
+            Kind::Random | Kind::Cell(_) => unreachable!("a level-0 model is settled, a cell is worked on above"),
             Kind::Point { point, .. } => {
                 let point = *point;
                 let (side, counts) = (&mut self.side[agent], &mut self.counts);
@@ -485,7 +497,8 @@ impl Minds {
     /// What was opened for one model of level 1 may have settled others.
     fn hear(&mut self, agent: usize) {
         for point in self.floor[agent].news() {
-            let x = self.roots[agent][&point];
+            // A point that was solved for a cell is no model of its own.
+            let Some(&x) = self.roots[agent].get(&point) else { continue };
             if !self.items[x as usize].done {
                 let v = self.floor[agent].verdict(point, self.rounding[agent]);
                 self.learn(x, v);
@@ -511,6 +524,10 @@ impl Minds {
     /// Work on an item until its set is final.
     pub fn close(&mut self, x: u32) -> Result<(), Error> {
         while !self.items[x as usize].done {
+            if self.items[x as usize].parts.is_some() || self.too_small(x) {
+                // Its parts are closed where they arrive; what is too small to be cut stays open.
+                return Ok(());
+            }
             self.narrow(x, None)?;
         }
         Ok(())
@@ -535,6 +552,7 @@ impl Minds {
                 after.into_iter().map(|(o, belief)| (o, self.point_item_at(agent, belief))).collect()
             }
             Kind::Tree(_) => self.kids_of(x, action)?,
+            Kind::Cell(_) => self.cells_after(x, action)?,
         };
         for (o, next) in after {
             self.items[x as usize].next.insert((action, o), next);

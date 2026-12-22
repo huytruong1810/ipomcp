@@ -388,7 +388,7 @@ impl Floor {
 }
 
 /// Masses (state, weight), sorted by state: their total, and the merged masses scaled to total 1.
-fn normalized(mass: impl Iterator<Item = (u32, f64)>) -> (f64, Vec<(u32, f64)>) {
+pub fn normalized(mass: impl Iterator<Item = (u32, f64)>) -> (f64, Vec<(u32, f64)>) {
     let mut out: Vec<(u32, f64)> = Vec::new();
     for (s, w) in mass {
         match out.last_mut() {

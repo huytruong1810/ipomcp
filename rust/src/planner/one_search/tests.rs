@@ -13,6 +13,8 @@ use crate::pyval::V;
 use crate::rng::PyRandom;
 use crate::run::GAMMA;
 
+mod density;
+
 /// A small domain made at random, for what the five domains show rarely: policies that change with every observation, observations that only
 /// some of the other agent's actions can cause, ties, episodes that end. The rewards depend on both actions.
 struct Small {
@@ -170,6 +172,7 @@ impl Judge {
             let item = &minds.items[x as usize];
             let model = match &item.kind {
                 Kind::Random => belief::model(&belief::frame(item.agent, 0, &self.physics), None),
+                Kind::Cell(_) => unreachable!("cells have tests of their own"),
                 Kind::Point { belief, .. } => {
                     let random = self.items[minds.random[1 - item.agent] as usize].0.clone();
                     let support = minds.floor[item.agent].support(*belief);
@@ -247,7 +250,7 @@ impl Judge {
         self.check_tree(t)?;
         for (k, x) in minds.items.iter().enumerate() {
             match &x.kind {
-                Kind::Random | Kind::Tree(None) => {}
+                Kind::Random | Kind::Tree(None) | Kind::Cell(_) => {}
                 Kind::Tree(Some(inner)) => self.check_tree(inner)?,
                 Kind::Point { point, .. } => {
                     let q = self.exact.q_values(&self.items[k].0, minds.horizon).map_err(|e| e.to_string())?;

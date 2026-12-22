@@ -232,6 +232,10 @@ fn mean(row: &[f64], possible: u32) -> f64 {
     bits(possible).map(|b| row[b]).sum::<f64>() / possible.count_ones() as f64
 }
 
+fn scaled(mass: &[(u32, f64)], share: f64) -> Vec<(u32, f64)> {
+    mass.iter().map(|&(s, w)| (s, w * share)).collect()
+}
+
 /// The sum of two masses, each sorted by state.
 fn merged(x: Vec<(u32, f64)>, y: Vec<(u32, f64)>) -> Vec<(u32, f64)> {
     let mut all = x;
@@ -304,6 +308,9 @@ impl Minds {
     /// New mass of one item, `since` own steps ago.
     fn arrive_at(&mut self, t: &mut Tree, since: usize, item: u32, mass: Vec<(u32, f64)>) -> Result<(), Error> {
         self.meet(item)?;
+        if let Some(parts) = self.items[item as usize].parts.clone() {
+            return parts.iter().try_for_each(|&(part, share)| self.arrive_at(t, since, part, scaled(&mass, share)));
+        }
         if since == NOW {
             t.arrived += mass.iter().map(|x| x.1).sum::<f64>();
             return self.arrive(t, 0, item, mass);
@@ -443,11 +450,17 @@ impl Minds {
         if t.past.is_empty() {
             return Ok(());
         }
-        while let Some(e) = t.nodes[0].entries.iter().position(|e| e.since > 0 && e.passed == 0 && self.items[e.item as usize].done) {
+        let ready = |item: &Item| item.done || item.parts.is_some();
+        while let Some(e) = t.nodes[0].entries.iter().position(|e| e.since > 0 && e.passed == 0 && ready(&self.items[e.item as usize])) {
             let entry = &mut t.nodes[0].entries[e];
             // It is no part of the root any more.
             entry.passed = u32::MAX;
             let (item, since, mass) = (entry.item, entry.since, std::mem::take(&mut entry.mass));
+            if !self.items[item as usize].done {
+                self.arrive_at(t, since, item, mass)?;
+                Self::mark(t, 0, (1 << self.side[t.agent].n) - 1);
+                continue;
+            }
             let (a, o) = t.past[t.past.len() - since];
             let (possible, level) = (self.items[item as usize].possible, self.items[item as usize].level);
             let q = 1.0 / possible.count_ones() as f64;
@@ -542,6 +555,9 @@ impl Minds {
     /// New mass of one item at a history.
     fn arrive(&mut self, t: &mut Tree, n: u32, item: u32, mass: Vec<(u32, f64)>) -> Result<(), Error> {
         self.meet(item)?;
+        if let Some(parts) = self.items[item as usize].parts.clone() {
+            return parts.iter().try_for_each(|&(part, share)| self.arrive(t, n, part, scaled(&mass, share)));
+        }
         let (done, version, level) = (self.items[item as usize].done, self.items[item as usize].version, self.items[item as usize].level);
         let side = &mut self.side[t.agent];
         let (own, others) = (side.n, side.others);
@@ -901,6 +917,11 @@ impl Minds {
                 }
                 let places = if item.done {
                     t.places.swap_remove_index(k).unwrap().1.1
+                } else if item.parts.is_some() {
+                    for n in t.places.swap_remove_index(k).unwrap().1.1 {
+                        self.replace(t, n, x)?;
+                    }
+                    continue;
                 } else {
                     let place = t.places.get_index_mut(k).unwrap().1;
                     place.0 = item.version;
@@ -964,6 +985,15 @@ impl Minds {
             }
         }
         Ok(())
+    }
+
+    /// The mass of a cell that was cut becomes the mass of its parts where it waits.
+    fn replace(&mut self, t: &mut Tree, n: u32, x: u32) -> Result<(), Error> {
+        let node = &mut t.nodes[n as usize];
+        let Some(e) = node.at.remove(&x).map(|e| e as usize) else { return Ok(()) };
+        let mass = std::mem::take(&mut node.entries[e].mass);
+        (node.entries[e].passed, node.gone[e], node.open[e]) = (u32::MAX, u32::MAX, false);
+        self.arrive(t, n, x, mass)
     }
 
     /// What waits under the opened action `a` is charged with the policy that is used now.
@@ -1193,8 +1223,12 @@ impl Minds {
     /// The verdict of the margins proven so far.
     fn conclude(&mut self, t: &mut Tree) {
         let n = self.side[t.agent].n;
-        let (node, margin, rounding) = (&t.nodes[0], &t.margin, self.rounding[t.agent]);
+        let (node, margin, mut rounding) = (&t.nodes[0], &t.margin, self.rounding[t.agent]);
         let (least, most) = self.reach(t);
+        let charge = self.charge(t.agent);
+        if charge > 0.0 {
+            rounding += charge / most;
+        }
         let v = if !Self::waits(t) {
             // Everything has come to the root: the same as in a search without a past.
             verdict(n, |x, b| margin[x * n + b] / most, node.lo[node.act_lo] / most, node.up[node.act_up] / most, rounding)
@@ -1251,7 +1285,7 @@ impl Minds {
                 let width = ends[own + a] - ends[a];
                 if !node.open[e] {
                     waiting += width;
-                } else if n > 0 {
+                } else if n > 0 && !self.too_small(node.entries[e].item) {
                     open.item(node.entries[e].item, weight * width, (n, e, a, rival));
                 }
             }
@@ -1267,6 +1301,9 @@ impl Minds {
         let others = self.side[t.agent].others;
         let node = &t.nodes[0];
         for (e, entry) in node.entries.iter().enumerate() {
+            if self.too_small(entry.item) {
+                continue;
+            }
             if node.open[e] {
                 open.item(entry.item, self.width_at_root(t, e, x, b), (0, e, x, false));
             } else if entry.since > NOW && entry.passed == 0 {
@@ -1445,7 +1482,7 @@ impl Minds {
                 Work::Flow(n, e, a) => self.flow(t, n, e, a),
                 Work::Own(n, a) => self.push(t, n, a)?,
                 // One of them may have settled another.
-                Work::Item(x, threat) if !self.items[x as usize].done => self.narrow(x, Some(threat))?,
+                Work::Item(x, threat) if !self.items[x as usize].done && self.items[x as usize].parts.is_none() => self.narrow(x, Some(threat))?,
                 Work::Item(..) => {}
             }
         }
@@ -1513,7 +1550,8 @@ impl Minds {
                 return Ok(true);
             }
             // What waits in the past still moves the probability of the past, by which ties are told from small differences.
-            let first = t.nodes[0].entries.iter().find(|e| e.since > NOW && e.passed == 0).expect("mass that waits").item;
+            let waiting = t.nodes[0].entries.iter().filter(|e| e.since > NOW && e.passed == 0);
+            let first = waiting.map(|e| e.item).find(|&x| !self.too_small(x)).ok_or_else(undecided)?;
             self.counts.rounds[t.level] += 1;
             return self.work(t, vec![Work::Item(first, self.items[first as usize].possible.trailing_zeros() as usize)], &[], one);
         }
