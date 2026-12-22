@@ -129,13 +129,56 @@ impl Floor {
         }
         let p = &self.points[point as usize];
         let shared = self.shared.as_mut().expect("the solved models");
-        let table = shared.open.remove(&point).expect("a model that was open").0;
+        let table = match shared.open.remove(&point) {
+            Some(open) => open.0,
+            // The others had settled it.
+            None => self.beliefs[p.belief as usize].support.iter().fold(vec![0.0; side.n], |sum, &(s, w)| {
+                let known = side.known(p.r, s);
+                sum.iter().enumerate().map(|(a, v)| v + w * known[side.n + a]).collect()
+            }).into(),
+        };
         for a in 0..side.n {
             shared.follows.insert((point, a as u8), p.below[a].is_some());
         }
         let less = p.up.iter().zip(table.iter()).map(|(up, table)| min(0.0, up - table)).collect();
         shared.order.insert(0, shared.solved.len() as u32);
         shared.solved.push(Solved { point, belief: self.beliefs[p.belief as usize].support.clone(), less, plans: vec![Vec::new(); side.n] });
+    }
+
+    /// For a cell: the problem at a belief is solved for every first action, unless it has been.
+    pub fn solve(&mut self, side: &mut Side, counts: &mut Counts, config: &Config, narrow: f64, belief: u32) {
+        let point = self.point(side, counts, belief, side.horizon());
+        if self.shared.as_ref().expect("the solved models").solved.iter().all(|x| x.point != point) {
+            self.keep(side, counts, config, narrow, point);
+        }
+    }
+
+    /// For a cell: what solved model `k` says about another belief. Lowers the upper values `up`, where `table` are those of the table over
+    /// states, and adds what its plans return there, by first action.
+    #[allow(clippy::too_many_arguments)]
+    pub fn tell(&mut self, side: &mut Side, counts: &mut Counts, k: usize, belief: &[(u32, f64)], table: &[f64], up: &mut [f64], returns: &mut Vec<f64>) {
+        let mut shared = self.shared.take().expect("the solved models");
+        let solved = &shared.solved[k];
+        let mut ratio = f64::INFINITY;
+        for &(s, p) in solved.belief.iter() {
+            counts.asked[1] += 1;
+            ratio = min(ratio, belief.binary_search_by_key(&s, |x| x.0).map_or(0.0, |at| belief[at].1 / p));
+            if ratio == 0.0 {
+                break;
+            }
+        }
+        if ratio > 0.0 {
+            for (y, value) in up.iter_mut().enumerate() {
+                *value = min(*value, table[y] + ratio * solved.less[y]);
+            }
+            counts.asked[1] += side.n as u64;
+        }
+        for y in 0..side.n {
+            let value = belief.iter().map(|&(s, w)| w * self.return_from(&mut shared, side, counts, k as u32, y, s)).sum();
+            counts.asked[1] += belief.len() as u64;
+            returns.push(value);
+        }
+        self.shared = Some(shared);
     }
 
     /// The return from state `s` of the plan of solved model `k` that begins with `a`.

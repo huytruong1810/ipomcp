@@ -227,6 +227,8 @@ pub struct Tree {
     /// changed, nothing has for this search, and it goes on with the same work.
     again: Option<(usize, Vec<Work>)>,
     places: FxHashMap<u32, Place>,
+    /// Cells that were cut, and the histories where their mass still waits as a whole.
+    divided: Vec<(u32, Vec<u32>)>,
     /// The histories to bring up to date, by their depth: the deepest first.
     heap: BinaryHeap<(usize, u32)>,
     /// How much of `Minds::changes` the bounds have taken over.
@@ -282,6 +284,10 @@ fn mean(row: &[f64], possible: u32) -> f64 {
     bits(possible).map(|b| row[b]).sum::<f64>() / possible.count_ones() as f64
 }
 
+fn scaled(mass: &[(u32, f64)], share: f64) -> Vec<(u32, f64)> {
+    mass.iter().map(|&(s, w)| (s, w * share)).collect()
+}
+
 /// The sum of two masses, each sorted by state.
 fn merged(x: Vec<(u32, f64)>, y: Vec<(u32, f64)>) -> Vec<(u32, f64)> {
     let mut all = x;
@@ -323,6 +329,7 @@ impl Minds {
             policies: 0,
             again: None,
             places: FxHashMap::default(),
+            divided: Vec::new(),
             heap: BinaryHeap::new(),
             heard: self.changes.len(),
             plans: FxHashMap::default(),
@@ -371,6 +378,9 @@ impl Minds {
     /// New mass of one item at a history.
     fn arrive(&mut self, t: &mut Tree, n: u32, item: u32, mass: Vec<(u32, f64)>) -> Result<(), Error> {
         self.meet(item)?;
+        if let Some(parts) = self.items[item as usize].parts.clone() {
+            return parts.iter().try_for_each(|&(part, share)| self.arrive(t, n, part, scaled(&mass, share)));
+        }
         let Item { done, version, level, .. } = self.items[item as usize];
         let side = &mut self.side[t.agent];
         let (own, others) = (side.n, side.others);
@@ -768,7 +778,7 @@ impl Minds {
     pub fn settle(&mut self, t: &mut Tree) -> Result<(), Error> {
         self.hear_changes(t);
         // The mass of items that waits at steps of the past goes on as soon as they are settled.
-        while self.go_on(t)? {
+        while self.replace(t)? || self.go_on(t)? {
             self.hear_changes(t);
         }
         self.bring_up(t);
@@ -812,10 +822,35 @@ impl Minds {
                 self.measure(t, k);
                 Self::mark(t, 0, all);
             }
-            if !done {
+            if self.items[x as usize].parts.is_some() {
+                t.divided.push((x, place.histories));
+            } else if !done {
                 t.places.insert(x, place);
             }
         }
+    }
+
+    /// The mass of a cell that was cut becomes the mass of its parts, wherever it waits in the look-ahead. False if there is none.
+    fn replace(&mut self, t: &mut Tree) -> Result<bool, Error> {
+        let Some(&(x, _)) = t.divided.last() else { return Ok(false) };
+        self.meet_parts(x)?;
+        // From here on nothing can fail.
+        let all = (1 << self.side[t.agent].n) - 1;
+        for n in t.divided.pop().unwrap().1 {
+            let node = &mut t.nodes[n as usize];
+            let Some(e) = node.at.remove(&x).map(|e| e as usize) else { continue };
+            let read = node.count(e, all, all, t.verdict.possible, -1.0);
+            node.open[e] = false;
+            node.unsettled -= 1;
+            // It is nowhere any more.
+            let entry = &mut node.entries[e];
+            entry.passed = u32::MAX;
+            entry.lo.iter_mut().chain(entry.up.iter_mut()).for_each(|v| *v = 0.0);
+            let mass = std::mem::take(&mut entry.mass);
+            self.counts.reads[t.level] += (read + node.add_up(t.verdict.possible)) as u64;
+            self.arrive(t, n, x, mass)?;
+        }
+        Ok(true)
     }
 
     /// Nothing is left to be done by the sums that are kept, but they may be wrong by rounding: all of them are added up anew, and with them the
@@ -995,10 +1030,22 @@ impl Minds {
         }
     }
 
+    /// Works the margins of own action `x` out afresh.
+    pub fn audit(&mut self, t: &mut Tree, x: usize) {
+        let pairs: Vec<(usize, usize)> = (0..self.side[t.agent].n).filter(|&b| b != x).map(|b| (x, b)).collect();
+        if !Self::waits(t) {
+            return self.prove(t, &pairs);
+        }
+        for pair in pairs {
+            self.weigh(t, pair.0, pair.1);
+            self.prove(t, &[pair]);
+        }
+    }
+
     /// The verdict on `n` own actions with these lower bounds on their differences, the best value being in `ends` and the probability of what
     /// the agent has seen in the past in `reach`: all of them carry it.
     fn verdict_of(&self, t: &Tree, n: usize, margin: impl Fn(usize, usize) -> f64, ends: (f64, f64), (least, most): (f64, f64)) -> Verdict {
-        let rounding = self.rounding[t.agent];
+        let rounding = self.rounding[t.agent] + self.charge(t.agent) / most;
         if !Self::waits(t) {
             // Everything has come to the root: the same as in a search without a past.
             return verdict(n, |x, b| margin(x, b) / most, ends.0 / most, ends.1 / most, rounding);
@@ -1174,7 +1221,7 @@ impl Minds {
                 Work::Flow(n, e, a) => self.flow(t, n, e, a),
                 Work::Own(n, a) => self.push(t, n, a)?,
                 // One of them may have settled another.
-                Work::Item(x, threat) if !self.items[x as usize].done => self.narrow(x, Some(threat))?,
+                Work::Item(x, threat) if !self.items[x as usize].done && self.items[x as usize].parts.is_none() => self.narrow(x, Some(threat))?,
                 Work::Item(..) => {}
             }
         }
@@ -1248,7 +1295,8 @@ impl Minds {
         if Self::finished(t, one) {
             return Ok(true);
         }
-        let first = t.past.first().map(|x| Work::Item(x, self.items[x as usize].possible.trailing_zeros() as usize));
+        let first = t.past.waiting().map(|late| late.item).find(|&x| !self.too_small(x));
+        let first = first.map(|x| Work::Item(x, self.items[x as usize].possible.trailing_zeros() as usize));
         let work = first.or_else(|| self.anything(t, &bits(t.verdict.possible).collect::<Vec<_>>())).ok_or_else(undecided)?;
         self.counts.rounds[t.level] += 1;
         self.work(t, vec![work], &[], one)

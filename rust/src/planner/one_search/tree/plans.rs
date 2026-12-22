@@ -209,7 +209,7 @@ impl Minds {
     /// The width of an item over all its places in these plans, the action of it that is worst at the widest one, and how many numbers were read.
     fn width_in(&self, t: &Tree, plans: &Plans, x: u32, a: usize, b: Option<usize>) -> (f64, usize, usize) {
         let (own, others) = (self.side[t.agent].n, self.side[t.agent].others);
-        let Some(place) = t.places.get(&x) else { return (0.0, 0, 1) };
+        let Some(place) = t.places.get(&x).filter(|_| !self.too_small(x)) else { return (0.0, 0, 1) };
         let item = &self.items[x as usize];
         let (mut sum, mut widest, mut read) = (0.0, (0.0, 0), place.histories.len() + place.late.len());
         let mut found = |width: f64, worst: &dyn Fn() -> usize| {
@@ -321,7 +321,7 @@ impl Minds {
             if node.r > 1 && node.settled[a] > 0 {
                 return Some(Work::Own(n, a));
             }
-            if let Some(e) = node.open.iter().position(|&open| open) {
+            if let Some(e) = (0..node.open.len()).find(|&e| node.open[e] && !self.too_small(node.entries[e].item)) {
                 return Some(Work::Item(node.entries[e].item, self.items[node.entries[e].item as usize].possible.trailing_zeros() as usize));
             }
         }

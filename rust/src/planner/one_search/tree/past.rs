@@ -14,7 +14,7 @@ use rustc_hash::FxHashMap;
 
 use super::super::{bits, Item, Minds};
 use super::plans::Widest;
-use super::{extremes, merged, worst_action, worst_of, Place, Tree, Work, NOW};
+use super::{extremes, merged, scaled, worst_action, worst_of, Place, Tree, Work, NOW};
 use crate::belief::Error;
 use crate::num::max;
 
@@ -98,12 +98,12 @@ impl Past {
         }
     }
 
-    fn measure(&mut self, k: u32, ends: [f64; 4]) -> usize {
+    fn measure(&mut self, k: u32, ends: [f64; 4], width: f64) -> usize {
         let late = self.late[k as usize].as_mut().expect("mass that waits");
         let old = std::mem::replace(&mut late.ends, ends);
         (0..4).for_each(|j| self.sums[j] += ends[j] - old[j]);
         self.changes += 1;
-        8 + self.widths.set(k as usize, ends[3] - ends[2])
+        8 + self.widths.set(k as usize, width)
     }
 
     /// What is kept is what a new start finds, up to rounding.
@@ -149,6 +149,9 @@ impl Minds {
     /// New mass of one item, `since` own steps ago.
     pub(super) fn arrive_late(&mut self, t: &mut Tree, since: usize, item: u32, mass: Vec<(u32, f64)>) -> Result<(), Error> {
         self.meet(item)?;
+        if let Some(parts) = self.items[item as usize].parts.clone() {
+            return parts.iter().try_for_each(|&(part, share)| self.arrive_late(t, since, part, scaled(&mass, share)));
+        }
         if since == NOW {
             t.arrived += mass.iter().map(|x| x.1).sum::<f64>();
             return self.arrive(t, 0, item, mass);
@@ -200,11 +203,12 @@ impl Minds {
         let item = &self.items[late.item as usize];
         let ends = |row: usize| (extremes(|k| late.lo[row * others + k], item).0, extremes(|k| late.up[row * others + k], item).1);
         let (chance, part) = (ends(0), ends(1));
+        let width = if self.too_small(late.item) { 0.0 } else { part.1 - part.0 };
         t.news.stirred.push(late.item);
-        if item.done {
+        if item.done || item.parts.is_some() {
             t.past.ready.insert((Reverse(late.since), k));
         }
-        self.counts.reads[t.level] += (4 * others + t.past.measure(k, [chance.0, chance.1, part.0, part.1]) + t.past.add_up()) as u64;
+        self.counts.reads[t.level] += (4 * others + t.past.measure(k, [chance.0, chance.1, part.0, part.1], width) + t.past.add_up()) as u64;
         #[cfg(test)]
         t.past.sums.iter_mut().zip([1.0, -1.0, 1.0, -1.0]).for_each(|(sum, sign)| *sum += sign * self.skew * self.largest[t.agent]);
     }
@@ -218,6 +222,13 @@ impl Minds {
         let (possible, level) = (self.items[item as usize].possible, self.items[item as usize].level);
         let q = 1.0 / possible.count_ones() as f64;
         let mut after: IndexMap<u32, Vec<(u32, f64)>> = IndexMap::new();
+        if !self.items[item as usize].done {
+            // A cell that was cut: its mass becomes that of its parts, and none of it goes on.
+            self.meet_parts(item)?;
+            self.pass(t, k);
+            self.arrive_late(t, since, item, mass)?;
+            return Ok(true);
+        }
         for (s, w) in mass {
             for b in bits(possible) {
                 let event = self.side[t.agent].event(s, a, b);
@@ -240,18 +251,23 @@ impl Minds {
             self.meet(next)?;
         }
         // From here on nothing can fail.
-        t.past.measure(k, [0.0; 4]);
-        t.past.late[k as usize] = None;
-        t.past.at.remove(&(since, item));
-        t.past.waiting.remove(&(Reverse(since), k));
-        t.past.ready.remove(&(Reverse(since), k));
-        self.counts.reads[t.level] += (8 + t.past.add_up()) as u64;
-        t.news.stirred.push(item);
+        self.pass(t, k);
         for (next, mass) in after {
             self.arrive_late(t, since - 1, next, merged(mass, Vec::new()))?;
         }
-        Self::mark(t, 0, (1 << self.side[t.agent].n) - 1);
         Ok(true)
+    }
+
+    /// This mass does not wait any more.
+    fn pass(&mut self, t: &mut Tree, k: u32) {
+        t.past.measure(k, [0.0; 4], 0.0);
+        let late = t.past.late[k as usize].take().expect("mass that waits");
+        t.past.at.remove(&(late.since, late.item));
+        t.past.waiting.remove(&(Reverse(late.since), k));
+        t.past.ready.remove(&(Reverse(late.since), k));
+        self.counts.reads[t.level] += (8 + t.past.add_up()) as u64;
+        t.news.stirred.push(late.item);
+        Self::mark(t, 0, (1 << self.side[t.agent].n) - 1);
     }
 
     /// From state `s`, `since` steps ago, by what the other did then: a bound on the return of own action `x` now less that of `b`, times the
