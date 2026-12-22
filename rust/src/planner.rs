@@ -17,6 +17,10 @@ use crate::num::{argmax, fsum, max, min, pow};
 use crate::physics::Physics;
 use crate::run::{action_map, cpu_seconds, greedy_policy, loss, row_head, Args, Problem, GAMMA};
 
+pub mod bb;
+pub mod made;
+pub mod variants;
+
 /// `max(iterable)` of Python: the first of equal values.
 fn pmax(values: impl IntoIterator<Item = f64>) -> f64 {
     let values: Vec<f64> = values.into_iter().collect();
