@@ -321,11 +321,10 @@ fn examine_density(problem: &Problem, seed: u64) -> Result<(u64, u64), String> {
     for settle in [true, false] {
         let mut wrong = None;
         let largest = Minds::new(&problem.physics, problem.horizon, GAMMA, config(settle)).largest[0];
-        let (_, chosen) = run(problem, settle, |minds, tree| {
+        let (_, chosen) = run(problem, settle, |_, tree| {
             let n = q.len();
-            // What the thin layers may add is charged when the search concludes, so it is allowed here. The pieces do not tell what the
-            // models do in the cells that stay open.
-            let slack = EPS * largest + 4.0 * largest * (minds.cells[1].thin + left_open);
+            // The pieces do not tell what the models do in the cells that stay open.
+            let slack = EPS * largest + 4.0 * largest * left_open;
             for x in 0..n {
                 for b in (0..n).filter(|&b| b != x) {
                     let (claimed, true_one) = (tree.margin[x * n + b], (q[x] - q[b]) * probability);

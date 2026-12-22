@@ -1045,7 +1045,7 @@ impl Minds {
     /// The verdict on `n` own actions with these lower bounds on their differences, the best value being in `ends` and the probability of what
     /// the agent has seen in the past in `reach`: all of them carry it.
     fn verdict_of(&self, t: &Tree, n: usize, margin: impl Fn(usize, usize) -> f64, ends: (f64, f64), (least, most): (f64, f64)) -> Verdict {
-        let rounding = self.rounding[t.agent] + self.charge(t.agent) / most;
+        let rounding = self.rounding[t.agent];
         if !Self::waits(t) {
             // Everything has come to the root: the same as in a search without a past.
             return verdict(n, |x, b| margin(x, b) / most, ends.0 / most, ends.1 / most, rounding);

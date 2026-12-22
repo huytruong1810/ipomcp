@@ -31,8 +31,7 @@ use crate::rng::PyRandom;
 use crate::run::{Args, GAMMA};
 
 /// The loss up to which an action counts as best, as a part of the largest return that i can have. Two equally good actions could not be told
-/// apart at the tolerance of the single models: cells that are too small to be cut stay open, and rounding hides what the other agent does on
-/// thin layers of the others.
+/// apart at the tolerance of the single models, since cells that are too small to be cut stay open.
 pub const LOSS: f64 = 1e-6;
 
 /// (state, probability), sorted by state.
@@ -301,7 +300,7 @@ pub fn decide(minds: &mut Minds, t: &mut Tree, mut look: impl FnMut(&mut Minds, 
 fn loss(minds: &Minds, t: &Tree, margin: &[f64], x: usize) -> f64 {
     // Margins carry the probability of what the agent has seen, which is known up to an interval that may begin at 0.
     let (n, (least, most)) = (minds.side[0].n, minds.reach(t));
-    let charge = minds.rounding[0] * most + minds.charge(0);
+    let charge = minds.rounding[0] * most;
     let short = bits(t.verdict.possible).filter(|&b| b != x).fold(0.0, |m, b| max(m, charge - margin[x * n + b]));
     if short > 0.0 { short / least / minds.largest[0] } else { 0.0 }
 }
@@ -342,7 +341,6 @@ fn row(problem: &Problem, args: &Args) -> Result<Map<String, J>, String> {
     out.insert("cells_closed".into(), J::from(cells(true)));
     out.insert("cells_open".into(), J::from(cells(false)));
     out.insert("cuts".into(), J::from(minds.cells[1].cuts));
-    out.insert("thin".into(), J::from(minds.cells[1].thin));
     let c = &minds.counts;
     out.insert("models_met".into(), J::from(c.met[1]));
     out.insert("models_worked_on".into(), J::from(c.worked[1]));

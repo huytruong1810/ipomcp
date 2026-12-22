@@ -22,8 +22,7 @@
 //!
 //! A density gives no weight to the models for which two actions tie by chance, so here an action is best only if no other is better: the
 //! tolerance for ties of the single models plays no part. Rounding does: an action that is behind at one corner, and level with the best up to
-//! rounding at the others, may still be best on a thin layer opposite to that corner. The volume of these layers is added up in
-//! `Cells::thin`, and every margin is charged with it.
+//! rounding at the others, may still be best near these. So a sliver around them is cut off, which stays open.
 
 use std::rc::Rc;
 
@@ -36,13 +35,11 @@ use crate::num::{argmax, argmin, max, min};
 
 /// The belief behind an impossible history.
 pub const NONE: u32 = u32::MAX;
-/// A simplex below this part of the prior is not cut any more and nothing is solved for it: it stays open. The second value holds for the
+/// A simplex below this part of all mixtures is not cut any more and nothing is solved for it: it stays open. The second value holds for the
 /// control that closes every cell where it is met.
-const SMALL: [f64; 2] = [1e-10, 1e-7];
+const SMALL: [f64; 2] = [1e-8, 1e-7];
 /// While something can be learned at a corner, a free cut has to put an action out on about this part of the simplex.
 const WORTH: f64 = 0.2;
-/// An action is out only if the layer on which it may still be best is at most the first part of the prior and the second of the simplex.
-const THIN: (f64, f64) = (1e-8, 1e-3);
 
 /// A mixture of the given beliefs, by their parts.
 pub type Place = Rc<[f64]>;
@@ -68,7 +65,7 @@ pub struct Simplex {
     pub corners: Vec<Corner>,
     /// Its part of all mixtures.
     pub volume: f64,
-    /// The first actions that may be best somewhere inside, thin layers aside.
+    /// The first actions that may be best somewhere inside.
     pub possible: u32,
     /// The corner with the most room between upper values and plans; None if there is no room at any.
     ask: Option<usize>,
@@ -82,7 +79,7 @@ struct Cell {
     chart: usize,
     /// How many solved beliefs and how many tiles there were when it was judged.
     judged: (usize, usize),
-    /// All simplices are too small to be cut.
+    /// Not to be worked on: all simplices are too small to be cut, or rounding alone keeps it open.
     small: bool,
 }
 
@@ -151,8 +148,6 @@ pub struct Cells {
     index: FxHashMap<Box<[u64]>, Vec<(Vec<f64>, u32)>>,
     /// The items that are open cells.
     open: Vec<u32>,
-    /// The volume on which the other agent may act otherwise than its cells say.
-    pub thin: f64,
     /// Cells that were closed, and simplices that were cut.
     pub closed: u64,
     pub cuts: u64,
@@ -379,11 +374,6 @@ impl Minds {
         (self.items[x as usize].agent, id as usize)
     }
 
-    /// On the thin layers of its cells the other agent may act otherwise than the search assumes, under each of the two actions of a margin.
-    pub fn charge(&self, agent: usize) -> f64 {
-        4.0 * self.largest[agent] * self.cells[1 - agent].thin
-    }
-
     /// `meet` for an item and for whatever has taken its place.
     pub fn meet_parts(&mut self, x: u32) -> Result<(), Error> {
         self.meet(x)?;
@@ -425,11 +415,14 @@ impl Minds {
         };
         if let Some(belief) = self.telling(agent, id, &corner) {
             let (side, counts) = (&mut self.side[agent], &mut self.counts);
-            if !self.floor[agent].solve(side, counts, &self.config, self.narrow[agent], belief) {
-                // Nothing more is to be learned: rounding keeps the cell open.
-                return Err(undecided());
+            if self.floor[agent].solve(side, counts, &self.config, self.narrow[agent], belief) {
+                self.hear(agent);
+            } else {
+                // Nothing more is to be learned.
+                self.cells[agent].cells[id].small = true;
+                self.items[x as usize].version += 1;
+                self.changes.push(x);
             }
-            self.hear(agent);
         }
         self.judge_all(agent);
         Ok(())
@@ -471,7 +464,7 @@ impl Minds {
         }
         if groups.len() == 1 {
             let (done, possible, simplices) = groups.pop().unwrap();
-            let (judged, small) = (self.news(agent), self.all_small(&simplices));
+            let (judged, small) = (self.news(agent), self.cells[agent].cells[id].small || self.all_small(&simplices));
             self.cells[agent].closed += done as u64;
             let cell = &mut self.cells[agent].cells[id];
             let item = &mut self.items[x as usize];
@@ -516,36 +509,49 @@ impl Minds {
         let returns: Vec<Vec<f64>> = at.iter().map(|a| plans.iter().map(|&p| a.mixed(|b| cells.known[&b].returns[p]) - a.slip).collect()).collect();
         self.counts.asked[1] += (plans.len() * at.iter().map(|a| a.parts.len()).sum::<usize>()) as u64;
         self.counts.reads[1] += (plans.len() * live.len() * n) as u64;
-        let corners = 0..live.len();
-        let weight = |k: usize| x.corners[live[k]].weight;
-        let (mut possible, mut thin) = (x.possible, 0.0);
+        let (corners, small) = (0..live.len(), self.small());
+        let (mut possible, mut sliver) = (x.possible, None);
         for y in bits(x.possible) {
-            let mut layer = f64::INFINITY;
-            for p in 0..plans.len() {
+            let mut around = None;
+            let out = (0..plans.len()).any(|p| {
                 let over: Vec<f64> = corners.clone().map(|k| returns[k][p] - up[k][y]).collect();
                 if over.iter().any(|&d| d < -near) {
-                    continue;
+                    return false;
                 }
                 // With rounding the plan may be behind by twice as much at a corner. So where the action is better, a corner at which the plan
                 // is ahead has less than this part in the belief.
                 let part: Vec<f64> = over.iter().map(|&d| 2.0 * near / (max(d, 0.0) + near)).collect();
                 if part.iter().sum::<f64>() < 1.0 {
-                    layer = 0.0;
-                    break;
+                    return true;
                 }
-                for k in corners.clone().filter(|&k| part[k] < 1.0) {
-                    let others = part[k] * corners.clone().filter(|&l| l != k).fold(0.0, |m, l| max(m, weight(l)));
-                    layer = min(layer, x.volume * (live.len() - 1) as f64 * others / (weight(k) * (1.0 - part[k]) + others));
+                // Else it may still be best around the corners that are level.
+                let (ahead, level) = (argmin(part.iter().copied()).unwrap(), argmax(part.iter().copied()).unwrap());
+                let mut at = vec![0.0; live.len()];
+                at[ahead] = (live.len() + 1) as f64 * part[ahead];
+                at[level] = 1.0 - at[ahead];
+                let of_volume = |k: usize| at[k] / x.corners[live[k]].weight;
+                let share = of_volume(ahead) / (of_volume(ahead) + of_volume(level));
+                if around.is_none() && at[level] > 0.5 && share * x.volume < small {
+                    around = Some(at);
                 }
-            }
-            if layer <= min(THIN.0, THIN.1 * x.volume) {
+                false
+            });
+            if out {
                 possible &= !(1 << y);
-                thin += layer;
+            } else {
+                sliver = sliver.or(around);
             }
         }
         assert!(possible != 0, "An action is always left");
         x.possible = possible;
-        self.cells[agent].thin += thin;
+        let whole = |cut: Vec<f64>| {
+            let mut at = vec![0.0; x.corners.len()];
+            live.iter().zip(cut).for_each(|(&k, w)| at[k] = w);
+            Next::Cut(at)
+        };
+        if let Some(cut) = sliver.filter(|_| x.volume >= small) {
+            return whole(cut);
+        }
         let top: Vec<f64> = up.iter().map(|up| bits(possible).fold(f64::NEG_INFINITY, |m, y| max(m, up[y]))).collect();
         let everywhere = |y: usize| (0..plans.len()).any(|p| plans[p] % n == y && corners.clone().all(|k| returns[k][p] >= top[k] - near));
         if possible.count_ones() == 1 || bits(possible).all(everywhere) {
@@ -554,18 +560,14 @@ impl Minds {
         let room: Vec<f64> = returns.iter().zip(&top).map(|(r, top)| top - r.iter().copied().fold(f64::NEG_INFINITY, max)).collect();
         let widest = argmax(room.iter().copied()).unwrap();
         x.ask = (room[widest] > near).then_some(live[widest]);
-        if x.volume < self.small() {
+        if x.volume < small {
             return Next::Open;
         }
         let cut = match x.ask {
             Some(_) => leaving(&up, &returns, possible, near, WORTH),
             None => meeting(&returns, near).or_else(|| leaving(&up, &returns, possible, near, 0.0)),
         };
-        cut.map_or(Next::Open, |cut| {
-            let mut at = vec![0.0; x.corners.len()];
-            live.iter().zip(cut).for_each(|(&k, w)| at[k] = w);
-            Next::Cut(at)
-        })
+        cut.map_or(Next::Open, whole)
     }
 
     /// Cuts a simplex at the models that believe this mixture of what is believed at its corners.
@@ -764,6 +766,9 @@ impl Minds {
     /// Cuts a tile at the point with these parts of its corners; the belief there.
     fn cut_tile(&mut self, agent: usize, chart: usize, tile: usize, at: &[f64]) -> u32 {
         let x = &self.cells[agent].charts[chart][tile];
+        if at.iter().filter(|&&w| w > 0.0).count() == 1 {
+            return x.corners[at.iter().position(|&w| w > 0.0).unwrap()].0;
+        }
         let (corners, volume) = (x.corners.clone(), x.volume);
         let belief = self.between(agent, &corners.iter().zip(at).filter(|x| *x.1 > 0.0).map(|(c, &w)| (c.0, w)).collect::<Vec<_>>());
         let (place, pieces) = divide(corners.iter().map(|c| &c.1), at);
