@@ -28,7 +28,7 @@ mod plans;
 pub use alone::{reached, Claim};
 use joint::Flow;
 use past::Past;
-use plans::{News, Plans, Widths};
+use plans::{Log, News, Plans, Widths};
 
 /// The mass of one item at one history.
 #[derive(Clone)]
@@ -114,9 +114,9 @@ pub struct Node {
     settled: Vec<u32>,
     ready: Vec<u32>,
     /// Once the history has been in a plan: the entries whose part has changed since, and by the action there the widths of the open masses.
-    stirred: Option<Vec<u32>>,
-    /// The history that this one is a copy of, and how long its list of changes was then.
-    copied: Option<(u32, usize)>,
+    stirred: Option<Log>,
+    /// The history that this one is a copy of, how long its list of changes was then, and `Tree::laid` at that time.
+    copied: Option<(u32, usize, u32)>,
     widths: Vec<(usize, Widths)>,
     /// For the checks: the changes since the sums were right, and how wrong they are, by `Minds::skew`.
     #[cfg(test)]
@@ -254,6 +254,8 @@ pub struct Tree {
     heard: usize,
     /// The plans of the pairs of own actions that the search has worked on, with what is open in them, and what they have to hear of.
     plans: FxHashMap<(usize, Option<usize>), Plans>,
+    /// How often all plans were laid out again.
+    laid: u32,
     news: News,
     /// `[x * n + b]`: lower bounds on value(x) - value(b) at the root. The largest so far and the last one, both from the sums that are kept;
     /// the largest that was worked out afresh; and what `margin` was at that time.
@@ -350,6 +352,7 @@ impl Minds {
             pairs: 0,
             heard: self.changes.len(),
             plans: FxHashMap::default(),
+            laid: 0,
             news: News::default(),
             margin: vec![f64::NEG_INFINITY; n * n],
             latest: vec![f64::NEG_INFINITY; n * n],
@@ -711,10 +714,12 @@ impl Minds {
 
     /// A copy of history `n` for the way `from`.
     fn split(&mut self, t: &mut Tree, n: u32, from: Way) -> u32 {
-        let copy = t.nodes.len() as u32;
+        let (copy, laid) = (t.nodes.len() as u32, t.laid);
+        // The two share the list of the changes so far.
+        let stirred = t.nodes[n as usize].stirred.as_mut().map(Log::fork);
         let mut node = t.nodes[n as usize].clone();
         (node.above, node.whole, node.dirty, node.held) = (vec![from], None, 0, None);
-        node.copied = node.stirred.as_ref().map(|stirred| (n, stirred.len()));
+        (node.copied, node.stirred) = (stirred.as_ref().map(|stirred| (n, stirred.len(), laid)), stirred);
         for (a, act) in node.acts.iter().enumerate() {
             act.kids.iter().enumerate().for_each(|(k, x)| t.nodes[x.1 as usize].above.push((copy, a, k)));
         }
@@ -725,7 +730,7 @@ impl Minds {
         }
         // The masses themselves have just been gathered.
         self.counts.reads[t.level] += (node.entries.len() + node.worst.len()) as u64;
-        self.counts.reads[t.level] += (node.stirred.as_ref().map_or(0, Vec::len) + 2 * node.widths.len() * node.entries.len()) as u64;
+        self.counts.reads[t.level] += node.widths.iter().map(|widths| widths.1.own()).sum::<usize>() as u64;
         self.counts.reads[t.level] += node.acts.iter().map(|act| act.kids.len() + act.returns.values().map(|x| x.parts.len()).sum::<usize>()).sum::<usize>() as u64;
         t.nodes.push(node);
         t.nodes[from.0 as usize].acts[from.1].kids[from.2].1 = copy;
@@ -990,8 +995,7 @@ impl Minds {
         if t.news.long() {
             // The plans are laid out again when they are needed.
             (t.news, t.plans) = Default::default();
-            t.nodes.iter_mut().for_each(|node| (node.stirred, node.copied, node.widths) = Default::default());
-            self.counts.reads[t.level] += t.nodes.len() as u64;
+            t.laid += 1;
         }
         let pairs = std::mem::take(&mut t.pairs);
         if changed != 0 || pairs != 0 {
