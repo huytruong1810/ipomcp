@@ -146,18 +146,9 @@ impl Minds {
         if Self::waits(t) { (t.arrived + t.past.sums[0], t.arrived + t.past.sums[1]) } else { (t.arrived, t.arrived) }
     }
 
-    /// The mass of an item comes to a step of an open past or, with `NOW`, to the root.
-    fn meet_at(&mut self, x: u32, since: usize) -> Result<(), Error> {
-        self.meet(x)?;
-        if since > NOW && self.config.open_past && self.config.look_back {
-            self.see(x)?;
-        }
-        Ok(())
-    }
-
     /// New mass of one item, `since` own steps ago.
     pub(super) fn arrive_late(&mut self, t: &mut Tree, since: usize, item: u32, mass: Vec<(u32, f64)>) -> Result<(), Error> {
-        self.meet_at(item, since)?;
+        self.meet(item)?;
         if since == NOW {
             t.arrived += mass.iter().map(|x| x.1).sum::<f64>();
             return self.arrive(t, 0, item, mass);
@@ -246,7 +237,7 @@ impl Minds {
             }
         }
         for &next in after.keys() {
-            self.meet_at(next, since - 1)?;
+            self.meet(next)?;
         }
         // From here on nothing can fail.
         t.past.measure(k, [0.0; 4]);

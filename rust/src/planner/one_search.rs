@@ -104,8 +104,6 @@ pub struct Config {
     /// A model is looked at as soon as it is met. Else every action is possible for it until the first step of work on it, and none of its tables
     /// is read before.
     pub eager: bool,
-    /// With an open past: a model whose mass comes to a step that is over is looked at there. The look costs less than to weigh its mass.
-    pub look_back: bool,
     /// Models of level 1 share one graph of beliefs.
     pub share: bool,
     /// Histories of one search with the same steps to go and the same mass up to a factor, waiting mass included, are one history.
@@ -138,7 +136,6 @@ impl Default for Config {
             single: false,
             settle_first: false,
             eager: false,
-            look_back: false,
             share: true,
             shared: false,
             merge: true,
