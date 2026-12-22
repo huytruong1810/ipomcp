@@ -793,7 +793,7 @@ impl Minds {
         let mut row = vec![0.0; 2 * n];
         for &(s, p) in support.iter() {
             let table = self.side[agent].known(self.horizon, s);
-            row.iter_mut().zip(table.iter()).for_each(|(v, t)| *v += p * t);
+            row.iter_mut().zip(table.0.iter().chain(table.1)).for_each(|(v, t)| *v += p * t);
         }
         self.counts.lookups[1] += (row.len() * support.len()) as u64;
         let cells = &mut self.cells[agent];

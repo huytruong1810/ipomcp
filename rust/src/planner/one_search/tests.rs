@@ -486,15 +486,18 @@ fn examine_all(domain: &str, level: usize, horizon: usize, steps: usize, seeds: 
             continue;
         }
         problems += 1;
-        // The default on every problem, one of the others in turn, and one of them from the start of the game with the past open.
+        // The default on every problem, one of the others in turn, with the late look and without, and one of them from the start of the game with
+        // the past open.
         let other = &settings[1 + (seed as usize + steps + level) % (settings.len() - 1)];
         let open = Config { open_past: true, ..settings[(seed as usize + 2 * steps + level) % settings.len()].clone() };
+        let other_way = Config { eager: !other.eager, ..other.clone() };
         // The control in its strongest form.
         let control = Config { settle_first: true, shared: true, eager: seed % 2 == 0, ..Config::default() };
         // Models that are looked at when they are met: from i's belief, and what the setting with the open past does not do in this.
         let eager = Config { eager: true, ..Config::default() };
         let other_look = Config { eager: !open.eager, ..open.clone() };
-        for (config, from_start) in [(&settings[0], false), (other, seed % 2 == 0), (&open, true), (&other_look, true), (&control, false), (&eager, seed % 3 == 0)] {
+        let both = [(other, seed % 2 == 0), (&other_way, seed % 2 == 0), (&open, true), (&other_look, true)];
+        for (config, from_start) in [(&settings[0], false), (&control, false), (&eager, seed % 3 == 0)].into_iter().chain(both) {
             match examine(&physics, horizon, &case, config, from_start) {
                 Ok(checked) => rounds += checked,
                 Err(text) => wrong.push(format!("{domain} level {level} H {horizon} steps {steps} seed {seed} from start {from_start} {config:?}: {text}")),
@@ -612,6 +615,34 @@ fn two_forms_of_the_verdict() {
     assert!(kinds.iter().all(|&k| k > 10_000), "{kinds:?}");
 }
 
+/// Every nested belief is read once. At the start of a game every atom holds the same model, and in the smallest Wumpus domain each of the three
+/// levels has 2,048 atoms: read for each atom above, they would be 2,048 to the third power before the first product, where no limit looks.
+#[test]
+fn a_nested_belief_is_read_once() {
+    fn atoms(model: &Model, seen: &mut HashSet<u32>) -> usize {
+        match &model.belief {
+            Some(belief) if seen.insert(model.cid) => belief.mass.len() + belief.mass.iter().map(|x| atoms(&x.1, seen)).sum::<usize>(),
+            _ => 0,
+        }
+    }
+    let mut from_the_start = Vec::new();
+    // Small ones first: a program that reads more often fails at them and does not come to the large one.
+    for (domain, horizon, steps) in [("tiger-joint-v1", 2, 2), ("uav-v1", 1, 1), ("tiger-joint-v1", 3, 0), ("uav-v1", 2, 0), ("wumpus3-v1", 1, 0), ("wumpus3-v1", 2, 0)] {
+        belief::reset();
+        let physics = variants::physics(domain).unwrap();
+        let model = if steps == 0 { build(&physics, 3) } else { (0..).find_map(|seed| played(&physics, 3, horizon, steps, seed)).unwrap().model };
+        let mut minds = Minds::new(&physics, horizon, GAMMA, Config::default());
+        minds.cap = Cap { products: 20_000_000, memory_kib: u64::MAX };
+        let mut tree = minds.root_of(&model).unwrap();
+        assert_eq!(minds.atoms_read, atoms(&model, &mut Default::default()), "{domain}, {steps} steps");
+        assert!(minds.run(&mut tree, u64::MAX, |_, _| ()).unwrap(), "{domain} is proven within the limit");
+        if steps == 0 {
+            from_the_start.push((minds.atoms_read, minds.counts.work()));
+        }
+    }
+    assert!(from_the_start == [(6, 84), (24, 8536), (6144, 71680), (6144, 546876)], "{from_the_start:?}");
+}
+
 /// From i's exact belief: the counts as they are without the order of the work in an open past (`Minds::past_first`), those with `Config::eager`
 /// from before the late look was the default. (Work, rounds, histories, models worked on) by problem.
 #[test]
@@ -635,12 +666,12 @@ fn the_default_is_the_same_search_as_before() {
     }
     let eager = [
         [(774, 8, 18, 2), (774, 8, 18, 2), (774, 8, 18, 2), (39334, 3, 377, 0), (1200, 0, 26, 0), (1200, 0, 26, 0), (12020, 12, 72, 7), (1068, 0, 12, 0)],
-        [(12020, 12, 72, 7), (7922, 40, 58, 5), (6778, 29, 50, 4), (1320, 0, 13, 0), (102428, 1010, 700, 32), (119634, 1234, 852, 41), (31485, 326, 221, 13), (1124, 32, 23, 6)],
+        [(12020, 12, 72, 7), (7892, 40, 58, 5), (7026, 30, 51, 4), (1320, 0, 13, 0), (102303, 1010, 700, 32), (119279, 1235, 853, 41), (31398, 326, 221, 13), (1124, 32, 23, 6)],
         [(771, 18, 15, 3), (1124, 32, 23, 6), (2576, 1, 34, 0), (2576, 1, 34, 0), (2576, 1, 34, 0), (237776, 11, 20, 2), (78336, 0, 17, 0), (51636, 0, 9, 0)],
     ];
     let late = [
-        [(1994, 17, 18, 3), (1994, 17, 18, 3), (702, 10, 12, 2), (34570, 64, 79, 5), (4862, 10, 11, 0), (4862, 10, 11, 0), (4298, 16, 33, 7), (108, 0, 1, 0)],
-        [(4298, 16, 33, 7), (8471, 74, 64, 5), (7601, 66, 59, 4), (1320, 12, 13, 0), (118489, 1214, 805, 39), (120561, 1286, 857, 41), (31203, 342, 216, 13), (1124, 38, 23, 6)],
+        [(1994, 17, 18, 3), (1994, 17, 18, 3), (702, 10, 12, 2), (32750, 64, 79, 5), (4742, 10, 11, 0), (4742, 10, 11, 0), (4298, 16, 33, 7), (108, 0, 1, 0)],
+        [(4298, 16, 33, 7), (8191, 74, 64, 5), (7371, 66, 59, 4), (1320, 12, 13, 0), (117338, 1209, 802, 39), (120376, 1286, 857, 41), (31093, 342, 216, 13), (1124, 38, 23, 6)],
         [(731, 21, 14, 3), (1124, 38, 23, 6), (1184, 6, 7, 0), (1184, 6, 7, 0), (1184, 6, 7, 0), (207686, 14, 15, 2), (24000, 0, 1, 0), (3960, 0, 1, 0)],
     ];
     assert!(found == [eager.concat(), late.concat()], "{found:?}");

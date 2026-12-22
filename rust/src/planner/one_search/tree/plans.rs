@@ -188,7 +188,7 @@ impl Minds {
             for a in 0..own {
                 let weight: f64 = plans.at.get(&n).into_iter().flatten().flatten().filter(|place| place.0 == a).map(|place| place.1).sum();
                 // A history that is gone counts nothing any more.
-                let width = if node.r > 1 && node.settled.get(a).is_some_and(|&count| count > 0) { weight * (node.sums[own + a] - node.sums[a]) } else { 0.0 };
+                let width = if node.r > 1 && node.settled.get(a).is_some_and(|&count| count > 0) { weight * (node.sum(own + a) - node.sum(a)) } else { 0.0 };
                 if width > 0.0 || plans.waits.contains(&(n, a)) {
                     read += 4 + plans.settled.set(plans.waits.insert_full((n, a)).0, width);
                 }
