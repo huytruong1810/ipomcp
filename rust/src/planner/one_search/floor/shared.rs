@@ -177,15 +177,13 @@ impl Floor {
         }
     }
 
-    /// For a cell: adds what the plans of solved model `k` return at another belief, by first action.
-    pub fn tell_plans(&mut self, side: &mut Side, counts: &mut Counts, k: usize, belief: &[(u32, f64)], returns: &mut Vec<f64>) {
+    /// For a cell: what the plan of solved model `k` that begins with `y` returns at another belief.
+    pub fn tell_plan(&mut self, side: &mut Side, counts: &mut Counts, k: usize, y: usize, belief: &[(u32, f64)]) -> f64 {
         let mut shared = self.shared.take().expect("the solved models");
-        for y in 0..side.n {
-            let value = belief.iter().map(|&(s, w)| w * self.return_from(&mut shared, side, counts, k as u32, y, s)).sum();
-            counts.asked[1] += belief.len() as u64;
-            returns.push(value);
-        }
+        let value = belief.iter().map(|&(s, w)| w * self.return_from(&mut shared, side, counts, k as u32, y, s)).sum();
+        counts.asked[1] += belief.len() as u64;
         self.shared = Some(shared);
+        value
     }
 
     /// The return from state `s` of the plan of solved model `k` that begins with `a`.

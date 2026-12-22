@@ -348,6 +348,9 @@ fn row(problem: &Problem, args: &Args) -> Result<Map<String, J>, String> {
     out.insert("work".into(), J::from(c.work()));
     out.insert("reads".into(), J::from(c.reads.iter().sum::<u64>()));
     out.insert("histories".into(), J::from(tree.nodes.len()));
+    // Every counter by itself, by level of the agent whose problem it is.
+    let kinds = [("rows", c.rows), ("updates", c.updates), ("vectors", c.vectors), ("plans", c.plans), ("lookups", c.lookups), ("asked", c.asked), ("reads", c.reads)];
+    out.insert("counted".into(), J::Object(kinds.iter().map(|(name, by_level)| (name.to_string(), J::from(by_level.to_vec()))).collect()));
     if args.has("values") {
         let node = &tree.nodes[0];
         out.insert("values".into(), J::from((0..n).map(|a| json!([action(a), node.lo[a] / arrived, node.up[a] / arrived])).collect::<Vec<J>>()));

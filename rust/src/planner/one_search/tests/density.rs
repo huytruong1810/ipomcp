@@ -1,7 +1,7 @@
 //! Decisions against infinitely many models (`cells.rs`), on the variants of the domains and on small domains made at random:
 //!
 //! - One model of the density is followed through its cells: at every history exactly one simplex holds it, what it believes there is what
-//!   the corners say, and its exact set of best actions is what a closed cell claims, or inside what an open one leaves possible.
+//!   the cell says, and its exact set of best actions is what a closed cell claims, or inside what an open one leaves possible.
 //! - A simplex has the part of the prior that its corners span, and the parts of a cell add up to it.
 //! - Between two or three beliefs of the other agent the simplices of all cells, over all its histories, divide the line or the triangle into
 //!   pieces on which a model does the same in every history. So the exact solver with one model for each piece has the exact values of the
@@ -155,12 +155,8 @@ fn follow(minds: &mut Minds, others: &mut Others, problem: &Problem, rng: &mut P
     // A model whose belief does not change any more comes after itself.
     while seen < 8 {
         // To the part that holds the model.
-        let mut inside = None;
+        let mut inside: Option<Given> = None;
         loop {
-            let holds = |minds: &Minds, item: u32| match minds.items[item as usize].kind {
-                Kind::Cell(id) => minds.cells[1].simplices(id).iter().find_map(|s| parts_at(s, &place).filter(|p| p.iter().all(|&v| v >= -1e-12)).map(|p| (s.clone(), p))),
-                _ => None,
-            };
             if let Some(parts) = minds.items[item as usize].parts.clone() {
                 let found: Vec<u32> = parts.iter().map(|p| p.0).filter(|&p| within(minds, p, &place)).collect();
                 if found.len() != 1 {
@@ -169,17 +165,20 @@ fn follow(minds: &mut Minds, others: &mut Others, problem: &Problem, rng: &mut P
                 item = found[0];
                 continue;
             }
-            if let Kind::Cell(_) = minds.items[item as usize].kind {
-                inside = Some(holds(minds, item).ok_or_else(|| format!("no simplex of item {item} holds the model at {place:?}"))?);
+            if let Kind::Cell(id) = minds.items[item as usize].kind {
+                if !minds.cells[1].simplices(id).iter().any(|s| parts_at(s, &place).is_some_and(|p| p.iter().all(|&v| v >= -1e-12))) {
+                    return Err(format!("no simplex of item {item} holds the model at {place:?}"));
+                }
+                inside = Some(minds.cells[1].given(id).clone());
             }
             break;
         }
         // What it believes.
         let mut row: Vec<(u32, f64)> = Vec::new();
         match (&inside, &minds.items[item as usize].kind) {
-            (Some((simplex, parts)), _) => {
-                for (corner, part) in simplex.corners.iter().zip(parts).filter(|x| x.0.weight > 0.0) {
-                    row.extend(minds.floor[1].support(corner.belief).iter().map(|&(s, p)| (s, part * corner.weight * p)));
+            (Some(given), _) => {
+                for (g, x) in given.iter().zip(&place).filter(|x| x.0.1 > 0.0) {
+                    row.extend(minds.floor[1].support(g.0).iter().map(|&(s, p)| (s, x * g.1 * p)));
                 }
             }
             (None, &Kind::Point { belief, .. } | &Kind::Met(Met::Belief(belief))) => row.extend(minds.floor[1].support(belief).iter()),
@@ -190,7 +189,7 @@ fn follow(minds: &mut Minds, others: &mut Others, problem: &Problem, rng: &mut P
         row.iter().for_each(|&(s, w)| *left.entry(s).or_default() += w / total);
         model.belief.as_ref().unwrap().mass.iter().for_each(|x| *left.entry(x.0).or_default() -= x.2);
         if left.values().any(|d| d.abs() > 1e-9) {
-            return Err(format!("item {item}: the corners give the model at {place:?} another belief, by {left:?}"));
+            return Err(format!("item {item}: the cell gives the model at {place:?} another belief, by {left:?}"));
         }
         // What it does.
         let (best, claimed, done) = (others.best(&model), minds.items[item as usize].possible, minds.items[item as usize].done);
