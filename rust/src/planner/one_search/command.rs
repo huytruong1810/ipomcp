@@ -1,11 +1,14 @@
 //! The row of `decide --planner one-search`.
 //!
-//! - `--budget N`: stop after the first round at which the work reaches N products, and return the leader with its certified regret.
+//! - `--budget N`: stop after the first round at which the work (`Counts::work`) reaches N, and return the leader with its certified regret.
+//! - `--marks N,N,...`: note in one run what a run with each of these budgets would return, for the budgets that the work reaches.
 //! - `--trace`: one line for the state before the first round and after every round, so that one run holds the whole curve.
-//! - `--top pair|upper|both`, `--inside RULE,...` (levels 1, 2, ...; also `threat`), `--half`, `--own-first`, `--branch`, `--settle`, `--no-share`, `--merge`, `--reuse`,
+//! - `--again`: afterwards everything but the physics and the tables over physical states is forgotten, and the same decision is made once
+//!   more, as a later decision with the same tables would be. It has to come out the same, with no product for tables.
+//! - `--top pair|upper|both`, `--inside RULE,...` (levels 1, 2, ...; also `threat`), `--half`, `--own-first`, `--branch`, `--settle`, `--no-share`, `--no-merge`, `--reuse`,
 //!   `--proven`, `--single`, `--joint`, `--open-past`, `--set`: see `Config`.
-//! - `--from-start`: the search begins at the start of the game and also does the work of agent i's own updates; `past_work` is the part of
-//!   the work that was done before the first round of the decision.
+//! - `--from-start`: the search begins at the start of the game and also does the work of agent i's own updates; `past_products` and
+//!   `past_work` are the parts done before the first round of the decision.
 //! - `--known FILE`: the beliefs that must not be run; the command refuses them. Only `--registered` lifts this.
 //! - `--clock`: CPU seconds in the row and in the trace. Without it no clock is read.
 
@@ -89,7 +92,7 @@ fn config(args: &Args) -> Result<Config, String> {
     }
     (c.half, c.own_first, c.branch, c.set) = (args.has("half"), args.has("own-first"), args.has("branch"), args.has("set"));
     (c.share, c.reuse, c.proven, c.single) = (!args.has("no-share"), args.has("reuse"), args.has("proven"), args.has("single"));
-    (c.settle_first, c.merge) = (args.has("settle"), args.has("merge"));
+    (c.settle_first, c.merge) = (args.has("settle"), !args.has("no-merge"));
     (c.joint, c.open_past) = (args.has("joint"), args.has("open-past"));
     Ok(c)
 }
@@ -109,8 +112,8 @@ fn counts(c: &Counts, level: usize) -> Map<String, J> {
         ("rows", &c.rows),
         ("updates", &c.updates),
         ("vectors", &c.vectors),
-        ("glances", &c.glances),
-        ("looks", &c.looks),
+        ("lookups", &c.lookups),
+        ("reads", &c.reads),
         ("opened", &c.opened),
         ("histories", &c.nodes),
         ("rounds", &c.rounds),
@@ -122,6 +125,7 @@ fn counts(c: &Counts, level: usize) -> Map<String, J> {
     ];
     let mut out = Map::new();
     out.insert("work".into(), J::from(c.work()));
+    out.insert("products".into(), J::from(c.products()));
     for (kind, by_level) in kinds {
         out.insert(kind.into(), J::from(by_level[1..=level].to_vec()));
     }
@@ -219,58 +223,88 @@ fn start(problem: &Problem, args: &Args) -> Result<Rc<Model>, String> {
 
 fn search(problem: &Problem, model: &Model, args: &Args) -> Result<Map<String, J>, String> {
     let config = config(args)?;
-    let budget = match args.get("budget") {
-        Some(text) => text.parse::<u64>().map_err(|_| format!("bad --budget {text}"))?,
-        None => u64::MAX,
-    };
-    let clock = args.has("clock");
-    let physics = problem.physics.clone();
+    let budget = numbers(args, "budget")?.pop().unwrap_or(u64::MAX);
     let mut row = row_head(problem, "one-search", if budget == u64::MAX { -1 } else { budget as i64 }, 0, 0, 0);
     let inside: Vec<&str> = config.inside[1..problem.level.max(2)].iter().map(|&o| name(o)).collect();
     row.insert(
         "options".into(),
-        json!({"top": name(config.top), "inside": inside, "half": config.half, "own_first": config.own_first, "branch": config.branch, "settle": config.settle_first, "share": config.share, "merge": config.merge, "reuse": config.reuse, "proven": config.proven, "single": config.single, "joint": config.joint, "open_past": config.open_past, "set": config.set}),
+        json!({"top": name(config.top), "inside": inside, "half": config.half, "own_first": config.own_first, "branch": config.branch,
+               "settle": config.settle_first, "share": config.share, "merge": config.merge, "reuse": config.reuse, "proven": config.proven,
+               "single": config.single, "joint": config.joint, "open_past": config.open_past, "set": config.set}),
     );
-    let searching = if clock { cpu_seconds() } else { 0.0 };
-    let mut minds = Minds::new(&physics, problem.horizon, GAMMA, config);
-    let tree = if args.has("from-start") { minds.root_since(&exact::build(&physics, problem.level), &problem.history) } else { minds.root_of(model) };
-    let mut tree = tree.map_err(|e| e.to_string())?;
-    row.insert("from_start".into(), J::Bool(args.has("from-start")));
-    row.insert("past_work".into(), J::from(minds.counts.work()));
-    let action = |a: usize| physics.action_name(0, a);
-    let mut trace = Vec::new();
-    let tracing = args.has("trace");
-    let finished = minds.run(&mut tree, budget, |minds, tree| {
-        if !tracing {
-            return;
+    let mut minds = Minds::new(&problem.physics, problem.horizon, GAMMA, config);
+    let first = decision(&mut minds, problem, model, args, budget)?;
+    if args.has("again") {
+        let again = decision(&mut minds.later(&problem.physics), problem, model, args, budget)?;
+        let own = |row: &Map<String, J>| row.iter().filter(|x| !matches!(x.0.as_str(), "table_products" | "cpu_seconds" | "marks" | "trace")).map(|x| x.1.clone()).collect::<Vec<J>>();
+        if own(&again) != own(&first) || again["table_products"] != json!([0, 0]) {
+            return Err("the same decision came out in another way with the tables of the first".into());
         }
+        row.insert("again".into(), J::Object(again));
+    }
+    row.extend(first);
+    Ok(row)
+}
+
+/// The numbers behind a flag, separated by commas; none without the flag.
+fn numbers(args: &Args, flag: &str) -> Result<Vec<u64>, String> {
+    let Some(text) = args.get(flag) else { return Ok(Vec::new()) };
+    text.split(',').map(|x| x.parse::<u64>().map_err(|_| format!("bad --{flag} {text}"))).collect()
+}
+
+/// One decision and its counts.
+fn decision(minds: &mut Minds, problem: &Problem, model: &Model, args: &Args, budget: u64) -> Result<Map<String, J>, String> {
+    let (clock, tracing, from_start) = (args.has("clock"), args.has("trace"), args.has("from-start"));
+    let mut marks = numbers(args, "marks")?;
+    marks.sort_unstable();
+    let started = if clock { cpu_seconds() } else { 0.0 };
+    let tables = minds.table_products();
+    let action = |a: usize| problem.physics.action_name(0, a);
+    let names = |set: u32| J::from(bits(set).map(action).collect::<Vec<_>>());
+    let tree = if from_start { minds.root_since(&exact::build(&problem.physics, problem.level), &problem.history) } else { minds.root_of(model) };
+    let mut tree = tree.map_err(|e| e.to_string())?;
+    let past = (minds.counts.products(), minds.counts.work());
+    let state = |minds: &Minds, tree: &Tree| {
         let (leader, regret) = minds.standing(tree);
         let mut line = Map::new();
-        line.insert("leader".into(), J::from(action(leader)));
+        line.insert("returned_action".into(), J::from(action(leader)));
         line.insert("regret".into(), J::from(regret));
         line.extend(counts(&minds.counts, problem.level));
         if clock {
-            line.insert("cpu_seconds".into(), J::from(cpu_seconds() - searching));
+            line.insert("cpu_seconds".into(), J::from(cpu_seconds() - started));
         }
-        trace.push(J::Object(line));
+        line
+    };
+    let (mut trace, mut marked, mut reached) = (Vec::new(), Vec::new(), 0);
+    let finished = minds.run(&mut tree, budget, |minds, tree| {
+        if tracing {
+            trace.push(J::Object(state(minds, tree)));
+        }
+        while marks.get(reached).is_some_and(|&mark| minds.counts.work() >= mark) {
+            let mut line = state(minds, tree);
+            line.insert("mark".into(), J::from(marks[reached]));
+            marked.push(J::Object(line));
+            reached += 1;
+        }
     });
     let finished = finished.map_err(|e| e.to_string())?;
-    let (leader, regret) = minds.standing(&tree);
-    let names = |set: u32| J::from(bits(set).map(action).collect::<Vec<_>>());
+    let mut row = state(minds, &tree);
     row.insert("proven".into(), J::Bool(finished));
     row.insert("best_actions".into(), names(tree.verdict.certain));
     row.insert("possible_actions".into(), names(tree.verdict.possible));
-    row.insert("returned_action".into(), J::from(action(leader)));
-    row.insert("regret".into(), J::from(regret));
-    row.insert("loss".into(), loss(&*physics, &[(leader, 1.0)], &problem.q));
-    row.extend(counts(&minds.counts, problem.level));
-    row.insert("table_products".into(), J::from(minds.side.iter().map(|x| x.table_products()).collect::<Vec<u64>>()));
+    row.insert("loss".into(), loss(&*problem.physics, &[(minds.standing(&tree).0, 1.0)], &problem.q));
+    let made = minds.table_products();
+    row.insert("table_products".into(), J::from([0, 1].map(|k| made[k] - tables[k]).to_vec()));
     row.insert("open_at_the_end".into(), minds.left_open(&tree));
+    if from_start {
+        row.insert("past_products".into(), J::from(past.0));
+        row.insert("past_work".into(), J::from(past.1));
+    }
     if tracing {
         row.insert("trace".into(), J::Array(trace));
     }
-    if clock {
-        row.insert("cpu_seconds".into(), J::from(cpu_seconds() - searching));
+    if !marks.is_empty() {
+        row.insert("marks".into(), J::Array(marked));
     }
     Ok(row)
 }

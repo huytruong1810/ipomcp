@@ -376,6 +376,48 @@ fn the_scale_of_the_past_changes_nothing() {
     assert!(shown > 10, "too few searches with several rounds");
 }
 
+/// One run with marks notes what runs with these budgets return, and a later decision with the same tables is the same decision.
+#[test]
+fn marks_and_a_later_decision() {
+    let run = |json: &serde_json::Map<String, serde_json::Value>, flags: &str| {
+        belief::reset();
+        let path = std::env::temp_dir().join(format!("one_search_marks_{}.json", std::process::id()));
+        std::fs::write(&path, serde_json::Value::Object(json.clone()).to_string()).unwrap();
+        let problem = variants::load(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let words: Vec<String> = flags.split_whitespace().map(String::from).collect();
+        super::command::decide(&problem, &crate::run::Args::parse(&words)).unwrap()
+    };
+    let (mut reached, mut problems) = (0, 0);
+    for (domain, horizon, steps) in [("tiger-joint-v1", 3, 1), ("tiger-joint-v4", 3, 2), ("uav-v2", 2, 1), ("rc-cap7-v2", 5, 1)] {
+        for seed in 0..4 {
+            belief::reset();
+            let physics = variants::physics(domain).unwrap();
+            let Some(case) = played(&physics, 2, horizon, steps, seed) else { continue };
+            problems += 1;
+            let history: Vec<serde_json::Value> = case.history.iter().map(|&(a, o)| serde_json::json!([physics.action_name(0, a), physics.obs_value(o).to_json()])).collect();
+            // As the command makes it: another way to the same belief differs in last digits.
+            let model = super::command::replayed(&physics, 2, horizon, &case.history).unwrap();
+            let digest = belief::digest_of(model.belief.as_ref().unwrap()).to_string();
+            let json = serde_json::json!({"domain": domain, "level": 2, "horizon": horizon, "steps": steps, "seed": seed, "history": history, "digest": digest});
+            let json = json.as_object().unwrap();
+            // The belief is made here, so no list of known ones is needed.
+            let whole = run(json, "--registered --again --marks 0,50,1000,5000,20000,1000000000000");
+            assert_eq!(whole["again"]["returned_action"], whole["returned_action"]);
+            assert_eq!(whole["again"]["table_products"], serde_json::json!([0, 0]));
+            for line in whole["marks"].as_array().unwrap() {
+                let stopped = run(json, &format!("--registered --budget {}", line["mark"]));
+                for (key, value) in line.as_object().unwrap().iter().filter(|x| x.0 != "mark") {
+                    assert_eq!(&stopped[key], value, "{domain} seed {seed}, budget {}: {key}", line["mark"]);
+                }
+                reached += 1;
+            }
+            assert_eq!(whole["marks"].as_array().unwrap().len(), [0, 50, 1000, 5000, 20000].iter().filter(|&&m| whole["work"].as_u64().unwrap() >= m).count());
+        }
+    }
+    assert!(problems > 10 && reached > 2 * problems, "too few marks reached: {reached} in {problems} problems");
+}
+
 /// A budget stops after the first round that reaches it, where the trace of the whole run has the same line.
 #[test]
 fn a_budget_gives_the_line_of_the_trace() {

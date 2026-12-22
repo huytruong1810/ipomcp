@@ -166,7 +166,7 @@ impl Floor {
         if r == 1 {
             up.copy_from_slice(&lo);
         }
-        counts.glances[1] += (support.len() * n * if r == 1 { 1 } else { 2 }) as u64;
+        counts.lookups[1] += (support.len() * n * if r == 1 { 1 } else { 2 }) as u64;
         counts.nodes[1] += 1;
         let id = self.points.len() as u32;
         let wide = lo.iter().zip(&up).map(|(l, u)| u - l).collect();
@@ -232,7 +232,7 @@ impl Floor {
             up += gamma * w * q.1;
             wide = if gamma * w * q.2 > wide { gamma * w * q.2 } else { wide };
         }
-        counts.glances[1] += 2 * below.len() as u64;
+        counts.reads[1] += 2 * below.len() as u64;
         let p = &mut self.points[point as usize];
         // Both intervals hold the value: keep what is known, but never let rounding cross the ends.
         lo = if lo > p.lo[a] { lo } else { p.lo[a] };
@@ -275,7 +275,7 @@ impl Floor {
     #[allow(clippy::too_many_arguments)]
     pub fn round(&mut self, side: &mut Side, counts: &mut Counts, config: &Config, narrow: f64, rounding: f64, point: u32, threat: Option<usize>) -> Result<(Verdict, u64), Error> {
         let v = self.verdict(point, rounding);
-        counts.looks[1] += (side.n * side.n) as u64;
+        counts.reads[1] += (side.n * side.n) as u64;
         if v.possible == v.certain {
             return Ok((v, 0));
         }
@@ -335,7 +335,7 @@ impl Floor {
                 let (lo, up, wide) = self.points[q as usize].summary();
                 if config.branch { up - lo } else { wide }
             };
-            counts.looks[1] += (below.len() * side.n) as u64;
+            counts.reads[1] += (below.len() * side.n) as u64;
             let k = argmax(below.iter().map(|&(q, w)| w * width(q))).expect("a following belief");
             let (q, w) = below[k];
             weight *= side.gamma * w;

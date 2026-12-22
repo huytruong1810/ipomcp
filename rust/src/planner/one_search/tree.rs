@@ -161,7 +161,7 @@ pub struct Open {
     items: Vec<OpenItem>,
     /// By item: its place in `items` plus 1, or 0.
     at: Vec<u32>,
-    looks: u64,
+    reads: u64,
 }
 
 struct OpenItem {
@@ -320,7 +320,7 @@ impl Minds {
                     row.iter_mut().zip(chance.iter()).for_each(|(v, p)| *v += w * p);
                 }
             }
-            self.counts.glances[t.level] += (2 * mass.len() * others) as u64;
+            self.counts.lookups[t.level] += (2 * mass.len() * others) as u64;
         } else {
             // It will be settled before anybody asks how likely the past is.
             up[..others].fill(mass.iter().map(|x| x.1).sum());
@@ -367,7 +367,7 @@ impl Minds {
             for (k, value) in row.iter_mut().enumerate() {
                 *value = if upper { table.up[x * others + k] - self.returns(t, 0, b, s, k) } else { self.returns(t, 0, x, s, k) - table.up[b * others + k] };
             }
-            self.counts.glances[t.level] += others as u64;
+            self.counts.lookups[t.level] += others as u64;
         }
         let row: Rc<[f64]> = row.into();
         t.ahead.insert((since, x, b, s, upper), (policy, row.clone()));
@@ -393,7 +393,7 @@ impl Minds {
                 let ahead = self.ahead(t, since, x, b, s, upper);
                 row.iter_mut().zip(ahead.iter()).for_each(|(v, d)| *v += w * d);
             }
-            self.counts.glances[t.level] += (mass.len() * others) as u64;
+            self.counts.lookups[t.level] += (mass.len() * others) as u64;
             let entry = &mut t.nodes[0].entries[e];
             entry.mass = mass;
             (if upper { &mut entry.up } else { &mut entry.lo })[others..].copy_from_slice(&row);
@@ -544,7 +544,7 @@ impl Minds {
                 lo[k] += w * pair.lo[k];
             }
         }
-        self.counts.glances[t.level] += (mass.len() * own * others * if node.r == 1 { 1 } else { 2 }) as u64;
+        self.counts.lookups[t.level] += (mass.len() * own * others * if node.r == 1 { 1 } else { 2 }) as u64;
         match node.at.get(&item).copied().filter(|&e| node.entries[e as usize].passed == 0) {
             Some(e) => {
                 let entry = &mut node.entries[e as usize];
@@ -602,7 +602,7 @@ impl Minds {
             let (l, u) = (&entry.lo[a * others..(a + 1) * others], &entry.up[a * others..(a + 1) * others]);
             (ends[a], ends[own + a]) = if item.done { (mean(l, item.possible), mean(u, item.possible)) } else { (extremes(|k| l[k], item).0, extremes(|k| u[k], item).1) };
         }
-        self.counts.looks[t.level] += (2 * others) as u64 * actions.count_ones() as u64;
+        self.counts.reads[t.level] += (2 * others) as u64 * actions.count_ones() as u64;
         if n > 0 || item.done {
             return;
         }
@@ -614,7 +614,7 @@ impl Minds {
                 if x != b && (actions >> x | actions >> b) & 1 == 1 {
                     let (l, u) = (&entry.lo[x * others..(x + 1) * others], &entry.up[b * others..(b + 1) * others]);
                     gaps[x * own + b] = extremes(|k| l[k] - u[k], item).0;
-                    self.counts.looks[t.level] += 2 * others as u64;
+                    self.counts.reads[t.level] += 2 * others as u64;
                 }
             }
         }
@@ -958,7 +958,7 @@ impl Minds {
                 }
                 t.nodes[n as usize].entries[e].lo[a * others + b] = sum;
             }
-            self.counts.glances[t.level] += mass.len() as u64 * possible.count_ones() as u64;
+            self.counts.lookups[t.level] += mass.len() as u64 * possible.count_ones() as u64;
             t.nodes[n as usize].entries[e].mass = mass;
             self.refresh(t, n, e, 1 << a);
         }
@@ -985,7 +985,7 @@ impl Minds {
                             by_observation.len() - 1
                         });
                         by_observation[k].1.iter_mut().zip(above.iter()).for_each(|(v, u)| *v += w * next.p * p * u);
-                        self.counts.glances[t.level] += own as u64;
+                        self.counts.lookups[t.level] += own as u64;
                     }
                 }
             }
@@ -1020,7 +1020,7 @@ impl Minds {
             below.insert(o, (up.clone(), up));
         }
         let mut whole = 0.0;
-        let mut looks = 0;
+        let mut reads = 0;
         for &e in &inside {
             let entry = &node.entries[e];
             let possible = self.items[entry.item as usize].possible;
@@ -1030,7 +1030,7 @@ impl Minds {
                 for (o, values) in &flow[b].as_ref().unwrap().1 {
                     let sum = &mut below.entry(*o).or_insert_with(|| (vec![0.0; own], vec![0.0; own])).1;
                     sum.iter_mut().zip(values.iter()).for_each(|(t, v)| *t += v / possible.count_ones() as f64);
-                    looks += own;
+                    reads += own;
                 }
             }
         }
@@ -1060,7 +1060,7 @@ impl Minds {
                     let values = at(b);
                     let top = (0..own).map(|x| values.map_or(0.0, |v| v[x]) - middle[x] + share * sum[x]).fold(f64::NEG_INFINITY, |m, x| if x > m { x } else { m });
                     together[i * others + b] += gamma * (top - share * tops[j]);
-                    looks += 2 * own;
+                    reads += 2 * own;
                 }
             }
             let (now, before) = (&together[i * others..(i + 1) * others], &entry.alone[a * others..(a + 1) * others]);
@@ -1068,7 +1068,7 @@ impl Minds {
             sum_together += top(now);
             sum_alone += top(before);
         }
-        self.counts.looks[t.level] += looks as u64;
+        self.counts.reads[t.level] += reads as u64;
         // Either all of them together or each alone: a mixture of the two would be no bound.
         let better = sum_together < sum_alone;
         for (i, &e) in inside.iter().enumerate() {
@@ -1093,7 +1093,7 @@ impl Minds {
             went.0 += gamma * factor * kid.lo[kid.act_lo];
             went.1 += gamma * factor * kid.up[kid.act_up];
         }
-        self.counts.looks[t.level] += (2 * act.kids.len() + 2 * t.nodes[n as usize].entries.len()) as u64;
+        self.counts.reads[t.level] += (2 * act.kids.len() + 2 * t.nodes[n as usize].entries.len()) as u64;
         let node = &mut t.nodes[n as usize];
         node.acts[a].went = went;
         let (mut lo, mut up) = went;
@@ -1140,7 +1140,7 @@ impl Minds {
         let (n, others, waits) = (self.side[t.agent].n, self.side[t.agent].others, Self::waits(t));
         let node = &t.nodes[0];
         let mut margins: Vec<f64> = pairs.iter().map(|&(x, b)| node.acts[x].went.0 - node.acts[b].went.1).collect();
-        self.counts.looks[t.level] += (node.entries.len() * pairs.len()) as u64;
+        self.counts.reads[t.level] += (node.entries.len() * pairs.len()) as u64;
         for (e, gone) in node.gone.iter().enumerate() {
             if node.open[e] {
                 let gaps = &node.gaps[n * n * e..n * n * (e + 1)];
@@ -1218,7 +1218,7 @@ impl Minds {
         for (n, a, weight) in Self::plan(t, a, true, self.gamma) {
             let node = &t.nodes[n as usize];
             let mut waiting = 0.0;
-            open.looks += node.entries.len() as u64;
+            open.reads += node.entries.len() as u64;
             for (e, (gone, ends)) in node.gone.iter().zip(node.ends.chunks_exact(2 * own)).enumerate() {
                 if gone >> a & 1 == 1 {
                     continue;
@@ -1250,7 +1250,7 @@ impl Minds {
                 open.item(entry.item, width, (0, e, x, false));
             }
         }
-        open.looks += node.entries.len() as u64;
+        open.reads += node.entries.len() as u64;
         self.walk(t, x, false, open);
         if let Some(b) = b {
             self.walk(t, b, true, open);
@@ -1293,7 +1293,7 @@ impl Minds {
         for (e, entry) in node.entries.iter().enumerate().filter(|x| node.open[x.0]) {
             widest(&mut best, self.width_at_root(t, e, x, b), Work::Item(entry.item, self.threat(t, (0, e, x, false), b)));
         }
-        self.counts.looks[t.level] += node.entries.len() as u64;
+        self.counts.reads[t.level] += node.entries.len() as u64;
         best
     }
 
@@ -1341,7 +1341,7 @@ impl Minds {
             let mut open = std::mem::take(&mut self.open);
             open.clear();
             self.open_parts(t, x, b, &mut open);
-            self.counts.looks[t.level] += std::mem::take(&mut open.looks);
+            self.counts.reads[t.level] += std::mem::take(&mut open.reads);
             let own = argmax(open.own.values().copied()).map(|k| open.own.get_index(k).unwrap()).filter(|o| *o.1 > narrow);
             let item = argmax(open.items.iter().map(|m| m.width)).map(|k| &open.items[k]).filter(|m| m.width > narrow);
             let on = |m: &OpenItem| Work::Item(m.item, self.threat(t, (m.widest.1, m.widest.2, m.widest.3, m.widest.4), b));

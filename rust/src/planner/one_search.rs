@@ -129,7 +129,7 @@ impl Default for Config {
             single: false,
             settle_first: false,
             share: true,
-            merge: false,
+            merge: true,
             reuse: false,
             proven: false,
             joint: false,
@@ -153,10 +153,10 @@ pub struct Counts {
     pub updates: [u64; LEVELS],
     /// The same behind the vectors of the lower policy.
     pub vectors: [u64; LEVELS],
-    /// Products of a mass with an entry of a table or of a vector.
-    pub glances: [u64; LEVELS],
-    /// Entries read to bring intervals and margins up to date and to find the next step.
-    pub looks: [u64; LEVELS],
+    /// Products of a mass at one physical state with an entry of a table or of a policy vector.
+    pub lookups: [u64; LEVELS],
+    /// Numbers read to bring intervals and margins up to date and to find the next step.
+    pub reads: [u64; LEVELS],
     /// Actions opened at a history, histories with mass, rounds.
     pub opened: [u64; LEVELS],
     pub nodes: [u64; LEVELS],
@@ -170,9 +170,14 @@ pub struct Counts {
 }
 
 impl Counts {
-    /// The products of all kinds but the glances: what `--budget` limits.
-    pub fn work(&self) -> u64 {
+    /// Openings, updates and policy vectors.
+    pub fn products(&self) -> u64 {
         self.rows.iter().chain(&self.updates).chain(&self.vectors).sum()
+    }
+
+    /// The products and the look-ups: the measure of the work, which `--budget` limits.
+    pub fn work(&self) -> u64 {
+        self.products() + self.lookups.iter().sum::<u64>()
     }
 }
 
@@ -271,6 +276,16 @@ impl Minds {
             minds.random[agent] = minds.add(agent, 0, Verdict { possible: all, certain: all }, Kind::Random);
         }
         minds
+    }
+
+    /// What a later decision begins with: the physics and the tables over physical states. Everything else is forgotten.
+    pub fn later(self, physics: &Rc<dyn Physics>) -> Minds {
+        Minds { side: self.side, ..Minds::new(physics, self.horizon, self.gamma, self.config) }
+    }
+
+    /// By agent: the products behind the tables over physical states that have been made.
+    pub fn table_products(&self) -> [u64; 2] {
+        [0, 1].map(|k| self.side[k].table_products())
     }
 
     fn add(&mut self, agent: usize, level: usize, v: Verdict, kind: Kind) -> u32 {
