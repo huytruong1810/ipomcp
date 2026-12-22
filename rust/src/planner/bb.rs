@@ -138,6 +138,8 @@ struct Work {
     /// Models whose actions were needed: settled by the bounds of their root alone, and the others.
     by_tables: u64,
     searched: u64,
+    /// Of both, those that ended before a first round.
+    at_start: u64,
     rounds: u64,
     longest: u64,
     /// Histories with bounds of their own, actions opened at them, and nested beliefs formed for histories and for models.
@@ -923,6 +925,7 @@ impl Engine {
         let work = &mut self.work[root.model.frame.level];
         work.rounds += t.rounds;
         work.longest = work.longest.max(t.rounds);
+        work.at_start += (t.rounds == 0) as u64;
         if t.rounds == 0 && !root.opened.contains(&true) {
             work.by_tables += 1;
         } else {

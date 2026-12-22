@@ -66,7 +66,8 @@ fn is_digest(text: &str) -> bool {
     text.len() == 64 && text.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-/// A history of `steps` steps against an exactly solved j, drawn as `reference` draws it (`exact::history`); none if the episode ends in it.
+/// A history of `steps` steps against an exactly solved j, drawn as `reference` draws it (`exact::history`); none if the episode ends in it or j
+/// sees something that its model of i excludes.
 pub fn history(bank: &mut Exact, mut other: Rc<Model>, steps: usize, seed: i64) -> Result<Option<Vec<(usize, u32)>>, Error> {
     let physics = bank.physics.clone();
     let mut world = PyRandom::from_text(&format!("reachable/{seed}"));
@@ -100,7 +101,12 @@ pub fn history(bank: &mut Exact, mut other: Rc<Model>, steps: usize, seed: i64) 
         let private = physics.observe(state, joint, 1);
         let private = private[draw(&mut world, private.iter().map(|x| x.1).collect())].0;
         if other.frame.level > 0 {
-            other = belief::advance(bank, &other, b, private, Some(false))?;
+            other = match belief::advance(bank, &other, b, private, Some(false)) {
+                Ok(next) => next,
+                // i acted against j's model of it, from level 3 on: `reference` has no row for such a seed either.
+                Err(Error::Unsupported(_)) => return Ok(None),
+                Err(e) => return Err(e),
+            };
         }
     }
     Ok(Some(out))
@@ -129,10 +135,13 @@ pub fn main(args: &Args) -> Result<(), String> {
             ended += 1;
             continue;
         };
-        let mut agent = start.clone();
-        for &(a, o) in &taken {
-            agent = belief::advance(&mut bank, &agent, a, o, Some(false)).map_err(failed)?;
-        }
+        let agent = match taken.iter().try_fold(start.clone(), |m, &(a, o)| belief::advance(&mut bank, &m, a, o, Some(false))) {
+            Err(Error::Unsupported(_)) => {
+                ended += 1;
+                continue;
+            }
+            agent => agent.map_err(failed)?,
+        };
         let b = agent.belief.clone().unwrap();
         let digest = belief::digest_of(&b).to_string();
         if !met.insert(digest.clone()) {
@@ -151,6 +160,6 @@ pub fn main(args: &Args) -> Result<(), String> {
         std::fs::write(&path, format!("{row}\n")).map_err(|e| format!("{}: {e}", path.display()))?;
         written += 1;
     }
-    println!("{name} level {level} horizon {horizon} steps {steps}: {written} written, {listed} listed and left out, {ended} histories ended early");
+    println!("{name} level {level} horizon {horizon} steps {steps}: {written} written, {listed} listed and left out, {ended} seeds without a history");
     Ok(())
 }
