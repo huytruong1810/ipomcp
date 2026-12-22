@@ -10,6 +10,7 @@ use std::rc::Rc;
 use rustc_hash::FxHashMap;
 
 use super::rounding_allowance;
+use super::state_tables::Side;
 use crate::belief::{Error, Model};
 use crate::exact::TIE_TOLERANCE;
 use crate::num::{max, min};
@@ -18,7 +19,6 @@ use crate::physics::Physics;
 mod command;
 mod floor;
 mod replay;
-mod side;
 #[cfg(test)]
 mod tests;
 mod tree;
@@ -26,7 +26,6 @@ mod tree;
 pub use command::{decide, main};
 pub use replay::replayed;
 use floor::Floor;
-use side::Side;
 use tree::Tree;
 
 /// Levels 0 to 4.
@@ -303,7 +302,7 @@ impl Minds {
             #[cfg(test)]
             skew: 0.0,
             rounding,
-            narrow: [TIE_TOLERANCE * 1e-3; 2],
+            narrow: rounding.map(|x| max(TIE_TOLERANCE * 1e-3, x)),
             largest: largest.map(|x| max(1.0, x)),
         };
         for agent in 0..2 {

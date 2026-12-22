@@ -16,7 +16,7 @@ use std::rc::Rc;
 
 use rustc_hash::FxHashMap;
 
-use super::super::side::Side;
+use super::super::Side;
 use super::super::{bits, Config, Counts, Verdict};
 use super::Floor;
 use crate::num::{argmax, min};

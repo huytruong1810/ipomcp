@@ -7,8 +7,7 @@ use std::rc::Rc;
 
 use rustc_hash::FxHashMap;
 
-use super::side::Side;
-use super::{bits, quantized, undecided, Config, Counts, Order, Verdict, SAME};
+use super::{bits, quantized, undecided, Config, Counts, Order, Side, Verdict, SAME};
 use crate::belief::Error;
 use crate::num::argmax;
 
