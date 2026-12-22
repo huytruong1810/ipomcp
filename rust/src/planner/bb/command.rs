@@ -1,5 +1,5 @@
-//! `ipomcp search FILE ... --method NAME[,NAME ...] --known LIST [--limit PRODUCTS] [--memory KIB] [--out FILE] [--trace] [--again] [--warm]`: one
-//! JSON line for each problem file and method, with values and counts, never a time. `ipomcp search --make ...` writes problem files (`made.rs`).
+//! `ipomcp search FILE ... --method NAME[,NAME ...] --known LIST [--limit PRODUCTS] [--memory KIB] [--out FILE] [--trace] [--again] [--warm]
+//! [--clock]`: one JSON line for each problem file and method, with values and counts. `ipomcp search --make ...` writes problem files (`made.rs`).
 //!
 //! - `rows`: products of nested beliefs (openings and updates). `lookups`: products of a mass at one physical state with one entry of a table.
 //!   `table_making`: products behind the tables over physical states. `--limit` holds for all three together; a run that reaches it, or the limit of
@@ -10,6 +10,8 @@
 //!   step of a search inside.
 //! - `--again`: after the decision everything is forgotten but the physics and the tables over physical states, and it is made once more, as a later
 //!   decision would be. It has to come out the same, with no product for tables. Its row stands under `again`.
+//! - `--clock`: `cpu_seconds`, the processor time from the first step of the decision to the action that it takes, the making of the tables over
+//!   physical states included; the later decision has a clock of its own. Without the flag no clock is read.
 
 use std::io::Write;
 use std::path::Path;
@@ -23,7 +25,7 @@ use super::{leader, work_json, Engine, Forget, Rules};
 use crate::belief::{self, Error, Model};
 use crate::exact::{build, TIE_TOLERANCE};
 use crate::num::max;
-use crate::run::{Args, Problem};
+use crate::run::{cpu_seconds, Args, Problem};
 
 pub fn main(argv: &[String]) -> Result<(), String> {
     let args = Args::parse(argv);
@@ -37,6 +39,7 @@ pub fn main(argv: &[String]) -> Result<(), String> {
         cold: !args.has("warm"),
         trace: args.has("trace"),
         again: args.has("again"),
+        clock: args.has("clock"),
     };
     let mut methods = Vec::new();
     for name in args.str_or("method", "bb").split(',') {
@@ -65,6 +68,7 @@ pub(super) struct How {
     pub cold: bool,
     pub trace: bool,
     pub again: bool,
+    pub clock: bool,
 }
 
 /// i's decision in one problem by one method: the check of the belief, the replay of i's history, the check again, then the decision, cold unless
@@ -109,11 +113,11 @@ pub(super) fn decision(problem: &Problem, method: &str, rules: Rules, how: How, 
     if how.cold {
         row.insert("replay".into(), replay(&mut engine));
     }
-    let first = outcome(&mut engine, problem, &model, how.trace)?;
+    let first = outcome(&mut engine, problem, &model, how)?;
     if how.again && first["proven"] == true {
         engine.restart(Forget::Beliefs);
-        let again = outcome(&mut engine, problem, &model, how.trace)?;
-        let own = |row: &Map<String, J>| row.iter().filter(|x| x.0 != "table_making").map(|x| x.1.clone()).collect::<Vec<J>>();
+        let again = outcome(&mut engine, problem, &model, how)?;
+        let own = |row: &Map<String, J>| row.iter().filter(|x| x.0 != "table_making" && x.0 != "cpu_seconds").map(|x| x.1.clone()).collect::<Vec<J>>();
         if own(&again) != own(&first) || again["table_making"] != 0 {
             return Err("the same decision came out in another way with the tables of the first".into());
         }
@@ -131,9 +135,12 @@ fn replay(engine: &mut Engine) -> J {
 }
 
 /// One decision and its counts.
-fn outcome(engine: &mut Engine, problem: &Problem, model: &Rc<Model>, trace: bool) -> Result<Map<String, J>, String> {
+fn outcome(engine: &mut Engine, problem: &Problem, model: &Rc<Model>, how: How) -> Result<Map<String, J>, String> {
     let (mut row, mut lines) = (Map::new(), Vec::new());
-    let (end, q, rounds) = engine.decide(model, trace.then_some(&mut lines));
+    let started = how.clock.then(cpu_seconds);
+    let (end, q, rounds) = engine.decide(model, how.trace.then_some(&mut lines));
+    let taken = (!q.is_empty()).then(|| leader(&q));
+    let seconds = started.map(|started| cpu_seconds() - started);
     let name = |a: usize| problem.physics.action_name(0, a).to_string();
     let stopped = match end {
         Ok(()) => None,
@@ -141,9 +148,8 @@ fn outcome(engine: &mut Engine, problem: &Problem, model: &Rc<Model>, trace: boo
         Err(e) => return Err(e.to_string()),
     };
     let mut ending = "unfinished";
-    if !q.is_empty() {
+    if let Some(leader) = taken {
         let (certain, plausible) = plausible_sets(&q, TIE_TOLERANCE, engine.plans[0].rounding).map_err(|e| e.to_string())?;
-        let leader = leader(&q);
         if stopped.is_none() {
             // What the end proves: all best actions, the value and one best action, or one best action only.
             let closed = (0..q.len()).all(|a| q[a].1 - q[leader].0 <= engine.plans[0].epsilon);
@@ -171,7 +177,10 @@ fn outcome(engine: &mut Engine, problem: &Problem, model: &Rc<Model>, trace: boo
     row.insert("table_making".into(), J::from(engine.table_making()));
     row.insert("bookkeeping".into(), J::from(bookkeeping));
     row.insert("levels".into(), levels);
-    if trace {
+    if let Some(seconds) = seconds {
+        row.insert("cpu_seconds".into(), J::from(seconds));
+    }
+    if how.trace {
         row.insert("trace".into(), J::Array(lines));
     }
     Ok(row)

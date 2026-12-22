@@ -1203,6 +1203,14 @@ fn listed_beliefs_are_refused() {
     let row: J = serde_json::from_str(&std::fs::read_to_string(folder.join("again")).unwrap()).unwrap();
     assert!(row["proven"] == true && row["again"]["proven"] == true && row["again"]["rows"] == row["rows"] && row["again"]["lookups"] == row["lookups"]);
     assert!(row["again"]["table_making"] == 0 && row["table_making"].as_u64().unwrap() > 0);
+    // With the clock the same row and two times more.
+    main(&words(format!("{file} --method bb-early --again --clock --known {free} --out {}", folder.join("clock").display()))).unwrap();
+    let mut timed: J = serde_json::from_str(&std::fs::read_to_string(folder.join("clock")).unwrap()).unwrap();
+    for part in ["", "/again"] {
+        let seconds = timed.pointer_mut(part).unwrap().as_object_mut().unwrap().remove("cpu_seconds").unwrap();
+        assert!(seconds.as_f64().unwrap() > 0.0);
+    }
+    assert_eq!(timed, row);
     // One product less than it needs, then less than the replay needs: both leave a row with the counts reached.
     let sum = |row: &J| ["rows", "lookups", "table_making"].iter().map(|key| row[key].as_u64().unwrap()).sum::<u64>();
     let whole: J = serde_json::from_str(std::fs::read_to_string(folder.join("rows")).unwrap().lines().nth(1).unwrap()).unwrap();
