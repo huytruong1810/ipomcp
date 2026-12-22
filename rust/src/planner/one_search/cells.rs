@@ -11,10 +11,11 @@
 //! - an action is best everywhere if a plan that begins with it reaches the largest upper value at every corner;
 //! - a simplex is closed if one action is left, or if all that are left are best everywhere.
 //!
-//! An open simplex is cut where a plan meets the upper value of an action, or where two plans meet, which costs no solution. After every
-//! history the closed simplices with the same actions form one cell, which acts and moves on like one model, and the open ones with the same
-//! possible actions another, which is one open item for the search over histories. A cut divides the mass as it divides the volume, for every
-//! physical state alike, since the chance of an observation of the other agent does not depend on what it believes.
+//! An open simplex is cut where a plan leaves the upper values of all other actions behind, so that a part of it is closed, or where two plans
+//! meet, which costs no solution. After every history the closed simplices with the same actions form one cell, which acts and moves on like
+//! one model, and the open ones with the same possible actions another, which is one open item for the search over histories. A cut divides the
+//! mass as it divides the volume, for every physical state alike, since the chance of an observation of the other agent does not depend on what
+//! it believes.
 //!
 //! Where is the problem to be solved next? Many cells lie between the same beliefs b_k, so a solution at the corner of one may say little about
 //! the others. The beliefs between the b_k are a chart that all of them share. It is solved at its corners first, then where the best plans of
@@ -41,7 +42,7 @@ pub const NONE: u32 = u32::MAX;
 /// A simplex below this part of all mixtures is not cut any more and nothing is solved for it: it stays open. The second value holds for the
 /// control that closes every cell where it is met.
 const SMALL: [f64; 2] = [1e-8, 1e-7];
-/// While something can be learned at a corner, a free cut has to put an action out on about this part of the simplex.
+/// While something can be learned at a corner, a free cut has to close about this part of the simplex.
 const WORTH: f64 = 0.2;
 
 /// A mixture of the given beliefs, by their parts.
@@ -319,6 +320,31 @@ fn leaving(up: &[&[f64]], returns: &[Vec<f64>], possible: u32, near: f64, least:
         }
     }
     widest.1.map(|over| crossing(&over))
+}
+
+/// The part around a corner where the best plan there returns more than the upper values of all actions but one, so that it is closed, if it is
+/// more than `least` of the simplex: a cut that makes it, one of at most K - 1. `up` by corner and action.
+fn closing(up: &[&[f64]], returns: &[Vec<f64>], possible: u32, near: f64, least: f64) -> Option<Vec<f64>> {
+    let mut largest = (least, None);
+    for (k, best) in returns.iter().map(|r| argmax(r.iter().copied()).unwrap()).enumerate() {
+        // Behind the cut the plan is ahead by more than rounding.
+        let over = |l: usize, y: usize| returns[l][best] - up[l][y] - 2.0 * near;
+        let out = bits(possible).filter(|&y| over(k, y) > 0.0).fold(0, |m, y| m | 1u32 << y);
+        if (possible & !out).count_ones() != 1 {
+            continue;
+        }
+        // How far the part goes towards each other corner.
+        let far = |l: usize| bits(out).map(|y| (over(k, y), over(l, y))).map(|(here, there)| if there < 0.0 { here / (here - there) } else { 1.0 }).fold(1.0, min);
+        let far: Vec<f64> = (0..up.len()).map(|l| if l == k { 1.0 } else { far(l) }).map(|x| if x > 1.0 - 1e-9 { 1.0 } else { x }).collect();
+        let part: f64 = far.iter().product();
+        if part > largest.0 && part < 1.0 {
+            let l = argmin(far.iter().copied()).unwrap();
+            let mut at = vec![0.0; up.len()];
+            (at[l], at[k]) = (far[l], 1.0 - far[l]);
+            largest = (part, Some(at));
+        }
+    }
+    largest.1
 }
 
 #[cfg(test)]
@@ -693,7 +719,10 @@ impl Minds {
             return Next::Open;
         }
         let cut = match x.ask {
-            Some(_) => leaving(&up, &returns, possible, near, WORTH),
+            Some(_) => {
+                self.counts.reads[1] += (live.len() * live.len() * possible.count_ones() as usize) as u64;
+                closing(&up, &returns, possible, near, WORTH)
+            }
             None => meeting(&returns, near).or_else(|| leaving(&up, &returns, possible, near, 0.0)),
         };
         cut.map_or(Next::Open, whole)
@@ -831,7 +860,7 @@ impl Minds {
         for k in known.asked..solved {
             self.floor[agent].tell(&mut self.counts, k, &support, &known.table, &mut known.up);
         }
-        self.counts.reads[1] += (up.len() * (solved - known.asked)) as u64;
+        self.counts.reads[1] += (up.len() + solved - known.asked) as u64;
         known.asked = solved;
         if known.up != up {
             *now += 1;
