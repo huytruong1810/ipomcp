@@ -374,7 +374,11 @@ fn examine_density(problem: &Problem, seed: u64) -> Result<(u64, u64), String> {
     for settle in [true, false] {
         let mut wrong = None;
         let largest = Minds::new(&problem.physics, problem.horizon, GAMMA, config(settle)).largest[0];
-        let (_, chosen) = run(problem, settle, |_, tree| {
+        let (_, chosen) = run(problem, settle, |minds, tree| {
+            // What the search keeps from round to round is what a new start finds.
+            if wrong.is_none() {
+                wrong = minds.check_kept(tree).err().map(|e| format!("settled {settle}: {e}"));
+            }
             let n = q.len();
             // The pieces do not tell what the models do in the cells that stay open.
             let slack = EPS * largest + 4.0 * largest * left_open;

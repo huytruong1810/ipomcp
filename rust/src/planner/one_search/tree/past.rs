@@ -106,9 +106,9 @@ impl Past {
         8 + self.widths.set(k as usize, width)
     }
 
-    /// What is kept is what a new start finds, up to rounding.
+    /// What is kept is what a new start finds, up to rounding. `idle`: whether nobody works on an item.
     #[cfg(test)]
-    pub fn check(&self) -> Result<(), String> {
+    pub fn check(&self, idle: impl Fn(u32) -> bool) -> Result<(), String> {
         for j in 0..4 {
             let sum: f64 = self.waiting().map(|late| late.ends[j]).sum();
             let room = 1e-10 * self.waiting().map(|late| late.ends[j].abs()).fold(1e-3, max);
@@ -116,7 +116,7 @@ impl Past {
                 return Err(format!("sum {j} over the past is {} and {sum} after a new start", self.sums[j]));
             }
         }
-        let widest = self.waiting().map(|late| late.ends[3] - late.ends[2]).fold(0.0, max);
+        let widest = self.waiting().filter(|late| !idle(late.item)).map(|late| late.ends[3] - late.ends[2]).fold(0.0, max);
         if self.widths.first().map_or(0.0, |w| w.1) != widest || self.at.len() != self.waiting.len() {
             return Err(format!("the widest part of the past is {widest}, not {:?}", self.widths.first()));
         }

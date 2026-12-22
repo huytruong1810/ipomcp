@@ -210,7 +210,7 @@ impl Judge {
             let item = &minds.items[x as usize];
             let model = match &item.kind {
                 Kind::Random => belief::model(&belief::frame(item.agent, 0, &self.physics), None),
-                Kind::Cell(_) => unreachable!("cells have tests of their own"),
+                Kind::Cell(_) | Kind::Set => unreachable!("cells have tests of their own"),
                 Kind::Point { belief, .. } | Kind::Met(Met::Belief(belief)) => {
                     let random = self.items[minds.random[1 - item.agent] as usize].0.clone();
                     let support = minds.floor[item.agent].support(*belief);
@@ -293,7 +293,7 @@ impl Judge {
         for (k, x) in minds.items.iter().enumerate() {
             match &x.kind {
                 Kind::Tree(Some(inner)) if minds.skew == 0.0 => self.check_tree(inner)?,
-                Kind::Random | Kind::Tree(_) | Kind::Met(_) | Kind::Cell(_) => {}
+                Kind::Random | Kind::Tree(_) | Kind::Met(_) | Kind::Cell(_) | Kind::Set => {}
                 Kind::Point { point, .. } => {
                     let q = self.exact.q_values(&self.items[k].0, minds.horizon).map_err(|e| e.to_string())?;
                     let (lo, up) = minds.floor[x.agent].interval(*point);
@@ -461,6 +461,7 @@ fn settings() -> Vec<Config> {
                 proven: (k + j) % 3 == 1,
                 joint: (2 * k + j) % 3 == 1,
                 open_past: (k + j) % 2 == 0,
+                last: false,
             });
         }
     }

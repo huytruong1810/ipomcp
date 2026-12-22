@@ -271,7 +271,7 @@ pub fn begin(minds: &mut Minds, problem: &Problem, points: Option<usize>) -> Res
 }
 
 pub fn config(settle: bool) -> Config {
-    Config { shared: true, open_past: true, settle_first: settle, eager: true, ..Config::default() }
+    Config { shared: true, open_past: true, settle_first: settle, eager: true, last: true, ..Config::default() }
 }
 
 /// Works until an action is proven to lose at most `LOSS`, and returns it with what it can lose (see there). `look` sees every round.
@@ -349,7 +349,7 @@ fn row(problem: &Problem, args: &Args) -> Result<Map<String, J>, String> {
     out.insert("reads".into(), J::from(c.reads.iter().sum::<u64>()));
     out.insert("histories".into(), J::from(tree.nodes.len()));
     // Every counter by itself, by level of the agent whose problem it is.
-    let kinds = [("rows", c.rows), ("updates", c.updates), ("vectors", c.vectors), ("plans", c.plans), ("lookups", c.lookups), ("asked", c.asked), ("reads", c.reads)];
+    let kinds = [("rows", c.rows), ("updates", c.updates), ("vectors", c.vectors), ("plans", c.plans), ("lookups", c.lookups), ("asked", c.asked), ("reads", c.reads), ("rounds", c.rounds)];
     out.insert("counted".into(), J::Object(kinds.iter().map(|(name, by_level)| (name.to_string(), J::from(by_level.to_vec()))).collect()));
     if args.has("values") {
         let node = &tree.nodes[0];

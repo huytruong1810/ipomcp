@@ -124,6 +124,9 @@ pub struct Config {
     /// A step that is over may keep items that are not settled, for agent i from the start of the game and for models of level 2 and above
     /// from the prior; else everything met there is settled first.
     pub open_past: bool,
+    /// Where one step is left, the settled items with the same actions are one entry of a history, and so are the open ones at one state with the
+    /// same possible actions (`tree/last.rs`). Not with `branch`, `single` and `joint`, and not inside models.
+    pub last: bool,
 }
 
 impl Default for Config {
@@ -147,6 +150,7 @@ impl Default for Config {
             proven: false,
             joint: false,
             open_past: false,
+            last: false,
         }
     }
 }
@@ -252,6 +256,8 @@ enum Kind {
     Met(Met),
     /// Infinitely many models of level 1 (`cells.rs`).
     Cell(u32),
+    /// Stands for all items with its possible actions at histories with one step to go (`tree/last.rs`).
+    Set,
 }
 
 /// What tells a model from others before it is looked at.
@@ -557,7 +563,7 @@ impl Minds {
         let (agent, level, possible) = (item.agent, item.level, item.possible);
         let rounds = self.counts.rounds[level];
         let v = match &mut item.kind {
-            Kind::Random | Kind::Cell(_) => unreachable!("a level-0 model is settled, a cell is worked on above"),
+            Kind::Random | Kind::Cell(_) | Kind::Set => unreachable!("a level-0 model is settled, a cell is worked on above, and nobody works on a set"),
             Kind::Met(_) => unreachable!("this model was looked at a moment ago"),
             Kind::Point { point, .. } => {
                 let point = *point;
@@ -655,6 +661,7 @@ impl Minds {
             Kind::Tree(_) => self.kids_of(x, action)?,
             Kind::Cell(_) => self.cells_after(x, action)?,
             Kind::Met(_) => unreachable!("a model that acts is settled"),
+            Kind::Set => unreachable!("nothing follows the last step"),
         };
         for (o, next) in after {
             self.items[x as usize].next.insert((action, o), next);

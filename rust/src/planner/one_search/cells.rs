@@ -177,6 +177,8 @@ pub struct Cells {
     after: FxHashMap<(u32, usize), After>,
     /// Items by the numbers that make them.
     index: FxHashMap<Box<[u64]>, Vec<(Vec<f64>, u32)>>,
+    /// The items that stand for many others where one step is left, by the state of the open ones and the possible actions (`tree/last.rs`).
+    pub sets: FxHashMap<(Option<u32>, u32), u32>,
     /// Cells that were closed, and simplices that were cut.
     pub closed: u64,
     pub cuts: u64,
@@ -466,10 +468,15 @@ impl Minds {
         parts.iter().flat_map(|parts| parts.iter()).try_for_each(|part| self.meet_parts(part.0))
     }
 
-    /// An open cell that is too small to be worked on.
+    /// An open cell that is too small to be worked on, or an open item that only stands for others.
     pub fn too_small(&self, x: u32) -> bool {
         let item = &self.items[x as usize];
-        matches!(item.kind, Kind::Cell(id) if !item.done && self.cells[item.agent].cells[id as usize].small)
+        !item.done
+            && match item.kind {
+                Kind::Cell(id) => self.cells[item.agent].cells[id as usize].small,
+                Kind::Set => true,
+                _ => false,
+            }
     }
 
     /// One step on an open cell: what others have learned since is used first; else the problem is solved where it says the most about a corner
@@ -503,9 +510,10 @@ impl Minds {
             }
         };
         if let Some(belief) = self.telling(agent, id, &corner) {
-            let (side, counts) = (&mut self.side[agent], &mut self.counts);
-            if self.floor[agent].solve(side, counts, &self.config, self.narrow[agent], belief) {
-                self.learn_from(agent, belief);
+            if !self.cells[agent].known[&belief].solved {
+                let (side, counts) = (&mut self.side[agent], &mut self.counts);
+                let k = self.floor[agent].solve(side, counts, &self.config, self.narrow[agent], belief);
+                self.learn_from(agent, belief, k);
                 self.hear(agent, belief);
             } else {
                 // Nothing more is to be learned.
@@ -793,17 +801,17 @@ impl Minds {
         cells.known.insert(belief, known);
     }
 
-    /// The problem at the corner of a tile was just solved: from now on nobody has to be asked for its upper values, and its plans are asked if they
-    /// return more here than all others with the same first action.
-    fn learn_from(&mut self, agent: usize, belief: u32) {
+    /// The problem at the corner of a tile is solved, by model `k`: from now on nobody has to be asked for its upper values, and its plans are asked
+    /// if they return more here than all others with the same first action.
+    fn learn_from(&mut self, agent: usize, belief: u32, k: usize) {
         self.learn_at(agent, belief);
         self.cells[agent].known.get_mut(&belief).unwrap().solved = true;
         // Less than what counts as level with the upper value in `survey`, so that a corner that was solved has a plan that is.
-        let (near, last) = (self.rounding[agent] / 2.0, self.floor[agent].solved() - 1);
+        let near = self.rounding[agent] / 2.0;
         for y in 0..self.side[agent].n {
             let others: Vec<usize> = (0..self.cells[agent].plans.len()).filter(|&p| self.cells[agent].plans[p].1 == y).collect();
             let most = others.into_iter().fold(f64::NEG_INFINITY, |m, p| max(m, self.plan_at(agent, p, belief)));
-            self.cells[agent].plans.push((Some(last), y));
+            self.cells[agent].plans.push((Some(k), y));
             if self.plan_at(agent, self.cells[agent].plans.len() - 1, belief) <= most + near {
                 self.cells[agent].plans.pop();
                 self.cells[agent].known.get_mut(&belief).unwrap().returns.pop();
@@ -922,7 +930,7 @@ impl Minds {
     /// cut where two of them meet, and the question is put again. None if there is no room any more after such a cut.
     fn telling(&mut self, agent: usize, cell: usize, corner: &Corner) -> Option<u32> {
         let (near, chart) = (self.rounding[agent], self.cells[agent].cells[cell].chart);
-        let mut cut = false;
+        let (mut cut, mut again) = (false, false);
         loop {
             self.read(agent, chart, corner);
             let (spot, cells) = (corner.spot.borrow(), &self.cells[agent]);
@@ -941,8 +949,15 @@ impl Minds {
             }
             let (tile, parts) = (spot.tile, spot.parts.clone());
             match meeting(&returns, near).filter(|_| !x.known && x.volume >= self.small()) {
-                Some(meeting) => self.cut_tile(agent, chart, tile, &meeting),
-                None => return Some(self.cut_tile(agent, chart, tile, &parts)),
+                Some(meeting) => _ = self.cut_tile(agent, chart, tile, &meeting),
+                None => {
+                    let belief = self.cut_tile(agent, chart, tile, &parts);
+                    if again || !self.cells[agent].known[&belief].solved {
+                        return Some(belief);
+                    }
+                    // It was solved on another chart.
+                    again = true;
+                }
             };
             cut = true;
         }

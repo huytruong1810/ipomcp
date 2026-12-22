@@ -22,11 +22,13 @@ use crate::num::{argmax, argmin, max};
 
 mod alone;
 mod joint;
+mod last;
 mod past;
 mod plans;
 
 pub use alone::{reached, Claim};
 use joint::Flow;
+use last::Last;
 use past::Past;
 use plans::{News, Plans};
 
@@ -235,7 +237,9 @@ pub struct Tree {
     /// changed, nothing has for this search, and it goes on with the same work.
     again: Option<(usize, Vec<Work>)>,
     places: FxHashMap<u32, Place>,
-    /// Cells that were cut, and the histories where their mass still waits as a whole.
+    /// With `Config::last`: the open items behind the entries with one step to go.
+    last: Last,
+    /// Cells that were cut, or are settled, and the histories where their mass still has to go to other entries.
     divided: Vec<(u32, Vec<u32>)>,
     /// The histories to bring up to date, by their depth: the deepest first.
     heap: BinaryHeap<(usize, u32)>,
@@ -337,6 +341,7 @@ impl Minds {
             policies: 0,
             again: None,
             places: FxHashMap::default(),
+            last: Last::default(),
             divided: Vec::new(),
             heap: BinaryHeap::new(),
             heard: self.changes.len(),
@@ -605,11 +610,19 @@ impl Minds {
         let (old, factor) = way.map_or((None, 1.0), |k| (Some(t.nodes[n as usize].acts[a].kids[k].1), t.nodes[n as usize].acts[a].kids[k].2));
         arriving.iter_mut().flat_map(|x| x.1.iter_mut()).for_each(|x| x.1 /= factor);
         let mut whole = None;
+        let last = self.config.last && t.nodes[n as usize].r == 2;
+        if last {
+            arriving = self.by_actions(t, arriving)?;
+        }
         if self.config.merge {
             // All mass there is gathered again; what arrives was counted with its products.
-            self.counts.reads[t.level] += old.map_or(0, |kid| t.nodes[kid as usize].entries.iter().map(|e| e.mass.len() as u64).sum());
             let mut atoms: Vec<Atom> = arriving.iter().flat_map(|(item, mass)| mass.iter().map(|&(s, w)| (s, *item, w))).collect();
-            atoms.extend(old.iter().flat_map(|&kid| t.nodes[kid as usize].entries.iter()).flat_map(|e| e.mass.iter().map(|&(s, w)| (s, e.item, w))));
+            if last {
+                atoms.extend(old.map_or(Ok(Vec::new()), |kid| self.all_there(t, kid))?);
+            } else {
+                self.counts.reads[t.level] += old.map_or(0, |kid| t.nodes[kid as usize].entries.iter().map(|e| e.mass.len() as u64).sum());
+                atoms.extend(old.iter().flat_map(|&kid| t.nodes[kid as usize].entries.iter()).flat_map(|e| e.mass.iter().map(|&(s, w)| (s, e.item, w))));
+            }
             let total: f64 = atoms.iter().map(|x| x.2).sum();
             let flat = by_item(atoms).0;
             let key: Key = (t.nodes[n as usize].r - 1, flat.iter().map(|&(s, m, w)| (m, s, quantized(w))).collect());
@@ -651,15 +664,21 @@ impl Minds {
             }
         };
         self.counts.nodes[t.level] += (t.nodes[kid as usize].entries.is_empty() || old.is_some_and(|x| x != kid)) as u64;
-        for (item, mass) in arriving {
-            self.arrive(t, kid, item, mass)?;
-        }
+        self.bring(t, kid, arriving)?;
         if let Some(whole) = whole {
             Self::forget(t, kid);
             t.index.entry(whole.0.clone()).or_insert(kid);
             t.nodes[kid as usize].whole = Some(whole);
         }
         Ok(())
+    }
+
+    /// New mass, by item, at a history.
+    fn bring(&mut self, t: &mut Tree, n: u32, arriving: Vec<(u32, Vec<(u32, f64)>)>) -> Result<(), Error> {
+        if self.is_last(t, n) {
+            return self.arrive_last(t, n, arriving, Default::default());
+        }
+        arriving.into_iter().try_for_each(|(item, mass)| self.arrive(t, n, item, mass))
     }
 
     /// A copy of history `n` for the way `from`.
@@ -677,6 +696,7 @@ impl Minds {
         }
         self.counts.reads[t.level] += node.entries.iter().map(|e| 1 + e.mass.len()).sum::<usize>() as u64 + node.worst.len() as u64;
         self.counts.reads[t.level] += node.acts.iter().map(|act| act.kids.len() + act.returns.values().map(|x| x.parts.len()).sum::<usize>()).sum::<usize>() as u64;
+        self.counts.reads[t.level] += t.last.split(n, copy) as u64;
         t.nodes.push(node);
         t.nodes[from.0 as usize].acts[from.1].kids[from.2].1 = copy;
         self.leave(t, n, from);
@@ -692,6 +712,7 @@ impl Minds {
             return;
         }
         Self::forget(t, n);
+        t.last.leave(n);
         // Nothing of it is kept but its place in the list: a search leaves more histories than it holds.
         let gone = Node::new(t.nodes[n as usize].r, 0, false, Vec::new(), 0);
         let node = std::mem::replace(&mut t.nodes[n as usize], gone);
@@ -802,7 +823,7 @@ impl Minds {
     pub fn settle(&mut self, t: &mut Tree) -> Result<(), Error> {
         self.hear_changes(t);
         // The mass of items that waits at steps of the past goes on as soon as they are settled.
-        while self.replace(t)? || self.go_on(t)? {
+        while self.regroup(t)? || self.replace(t)? || self.go_on(t)? {
             self.hear_changes(t);
         }
         self.bring_up(t);
@@ -822,7 +843,7 @@ impl Minds {
             return;
         }
         t.heard = self.changes.len();
-        self.counts.reads[t.level] += news.len().min(t.places.len()) as u64;
+        self.counts.reads[t.level] += (news.len().min(t.places.len()) + t.last.hear(news, &self.items)) as u64;
         let mut items: Vec<u32> = if news.len() < t.places.len() { news.iter().copied().filter(|x| t.places.contains_key(x)).collect() } else { t.places.keys().copied().collect() };
         items.sort_unstable();
         items.dedup();
@@ -850,30 +871,42 @@ impl Minds {
                 t.divided.push((x, place.histories));
             } else if !done {
                 t.places.insert(x, place);
+            } else if self.config.last {
+                // It joins the others that are settled on the same actions.
+                place.histories.retain(|&n| self.is_last(t, n));
+                t.divided.push((x, place.histories));
             }
         }
     }
 
-    /// The mass of a cell that was cut becomes the mass of its parts, wherever it waits in the look-ahead. False if there is none.
+    /// The mass of a cell that was cut becomes the mass of its parts, wherever it waits in the look-ahead, and that of one that is settled where one
+    /// step is left the mass of all that do the same. False if there is none.
     fn replace(&mut self, t: &mut Tree) -> Result<bool, Error> {
         let Some(&(x, _)) = t.divided.last() else { return Ok(false) };
         self.meet_parts(x)?;
         // From here on nothing can fail.
-        let all = (1 << self.side[t.agent].n) - 1;
         for n in t.divided.pop().unwrap().1 {
-            let node = &mut t.nodes[n as usize];
-            let Some(e) = node.at.remove(&x).map(|e| e as usize) else { continue };
-            let read = node.count(e, all, all, t.verdict.possible, Sum::take);
-            node.open[e] = false;
-            // It is nowhere any more.
-            let entry = &mut node.entries[e];
-            entry.passed = u32::MAX;
-            entry.lo.iter_mut().chain(entry.up.iter_mut()).for_each(|v| *v = 0.0);
-            let mass = std::mem::take(&mut entry.mass);
-            self.counts.reads[t.level] += read as u64;
-            self.arrive(t, n, x, mass)?;
+            if let Some(mass) = self.empty(t, n, x) {
+                self.bring(t, n, vec![(x, mass)])?;
+            }
         }
         Ok(true)
+    }
+
+    /// Takes the mass of an item that has not gone on away from a history.
+    fn empty(&mut self, t: &mut Tree, n: u32, x: u32) -> Option<Vec<(u32, f64)>> {
+        let (all, node) = ((1 << self.side[t.agent].n) - 1, &mut t.nodes[n as usize]);
+        let e = node.at.remove(&x)? as usize;
+        let read = node.count(e, all, all, t.verdict.possible, Sum::take);
+        if !std::mem::replace(&mut node.open[e], false) {
+            node.settled.iter_mut().for_each(|s| *s -= 1);
+        }
+        // It is nowhere any more.
+        let entry = &mut node.entries[e];
+        entry.passed = u32::MAX;
+        entry.lo.iter_mut().chain(entry.up.iter_mut()).for_each(|v| *v = 0.0);
+        self.counts.reads[t.level] += read as u64;
+        Some(std::mem::take(&mut entry.mass))
     }
 
     /// Nothing is left to be done by the sums that are kept. Those over the past may be wrong by rounding and are added up anew, and the
@@ -1466,7 +1499,8 @@ impl Minds {
                 }
             }
         }
-        t.past.check()?;
+        t.past.check(|x| self.too_small(x))?;
+        self.check_last(t)?;
         self.check_rows(t)?;
         for (&(x, b), plans) in t.plans.iter().filter(|_| !Self::waits(t)) {
             self.check_plans(t, plans, x, b)?;

@@ -88,7 +88,7 @@ impl News {
 }
 
 /// A history in the plan of an own action: the action there, and the sum of the weights of the ways to it.
-type Place = Option<(usize, f64)>;
+pub type Place = Option<(usize, f64)>;
 
 /// The plans of `x` and of its rival, or of `x` alone.
 #[derive(Clone, Default)]
@@ -103,6 +103,27 @@ pub struct Plans {
     /// (history, action): the width of the settled mass that waits there.
     waits: IndexSet<(u32, usize), FxBuildHasher>,
     settled: Widest,
+    /// With `Config::last`: the histories with one step to go, and the width of what is open there.
+    last: IndexSet<u32, FxBuildHasher>,
+    open_last: Widest,
+}
+
+impl Plans {
+    /// The places of a history.
+    pub fn of(&self, n: u32) -> [Place; 2] {
+        self.at.get(&n).copied().unwrap_or_default()
+    }
+
+    /// The histories with one step to go where more than `narrow` is open, the widest first.
+    pub fn widest_last(&self, narrow: f64) -> impl Iterator<Item = (u32, f64)> {
+        let first = self.open_last.first().filter(|x| x.1 > narrow);
+        let rest = std::iter::once_with(move || {
+            let mut all: Vec<(usize, f64)> = self.open_last.at_least(narrow).map(|k| (k, self.open_last.widths[self.open_last.widths.len() / 2 + k])).collect();
+            all.sort_by(|x, y| y.1.total_cmp(&x.1).then(x.0.cmp(&y.0)));
+            all.into_iter().skip(1)
+        });
+        first.into_iter().chain(rest.flatten().filter(move |_| first.is_some())).map(|(k, width)| (self.last[k], width))
+    }
 }
 
 impl Minds {
@@ -184,6 +205,11 @@ impl Minds {
         histories.dedup();
         for n in histories {
             let node = &t.nodes[n as usize];
+            if t.last.holds(n) || plans.last.contains(&n) {
+                let width = if t.last.holds(n) { self.open_last(t, plans, n) } else { 0.0 };
+                read += 8 + plans.open_last.set(plans.last.insert_full(n).0, width);
+                continue;
+            }
             read += 2 * own;
             for a in 0..own {
                 let weight: f64 = plans.at.get(&n).into_iter().flatten().flatten().filter(|place| place.0 == a).map(|place| place.1).sum();
@@ -279,6 +305,11 @@ impl Minds {
             self.renew_plans(t, &mut plans, x, b);
             let settled = plans.settled.first().filter(|w| w.1 > narrow).map(|(k, width)| (Work::Own(plans.waits[k].0, plans.waits[k].1), width));
             let open = plans.open.first().filter(|w| w.1 > narrow);
+            let last = self.widest_last(t, &plans, narrow).filter(|last| last.1 > settled.map_or(0.0, |x| x.1) && last.1 > open.map_or(0.0, |x| x.1));
+            if let Some((items, _)) = last {
+                t.plans.insert((x, b), plans);
+                return items.into_iter().map(|x| Work::Item(x, 0)).collect();
+            }
             let on = |k: usize| Work::Item(plans.items[k], self.width_in(t, &plans, plans.items[k], x, b).1);
             let work = match (settled, open) {
                 (None, None) => Vec::new(),
@@ -318,6 +349,9 @@ impl Minds {
         if let Some(place) = differ(&widths(&kept.waits, &kept.settled), &widths(&new.waits, &new.settled), near) {
             return Err(format!("the plans of {x} and {b:?} have another width of the settled mass at {place:?} than new ones"));
         }
+        if let Some(n) = differ(&widths(&kept.last, &kept.open_last), &widths(&new.last, &new.open_last), near) {
+            return Err(format!("the plans of {x} and {b:?} have another width of what is open at history {n}, with one step to go, than new ones"));
+        }
         Ok(())
     }
 
@@ -331,6 +365,9 @@ impl Minds {
             }
             if let Some(e) = (0..node.open.len()).find(|&e| node.open[e] && !self.too_small(node.entries[e].item)) {
                 return Some(Work::Item(node.entries[e].item, self.items[node.entries[e].item as usize].possible.trailing_zeros() as usize));
+            }
+            if let Some(x) = t.last.first(n) {
+                return Some(Work::Item(x, 0));
             }
         }
         None

@@ -148,14 +148,14 @@ impl Floor {
         shared.solved.push(Solved { point, belief: self.beliefs[p.belief as usize].support.clone(), less, plans: vec![Vec::new(); side.n] });
     }
 
-    /// For a cell: the problem at a belief is solved for every first action; false if it has been before.
-    pub fn solve(&mut self, side: &mut Side, counts: &mut Counts, config: &Config, narrow: f64, belief: u32) -> bool {
+    /// For a cell: the problem at a belief is solved for every first action, unless it has been before. The number of the solved model.
+    pub fn solve(&mut self, side: &mut Side, counts: &mut Counts, config: &Config, narrow: f64, belief: u32) -> usize {
         let point = self.point(side, counts, belief, side.horizon());
-        let new = self.shared.as_ref().expect("the solved models").solved.iter().all(|x| x.point != point);
-        if new {
+        let known = self.shared.as_ref().expect("the solved models").solved.iter().position(|x| x.point == point);
+        known.unwrap_or_else(|| {
             self.keep(side, counts, config, narrow, point);
-        }
-        new
+            self.solved() - 1
+        })
     }
 
     /// For a cell: solved model `k` lowers the upper values `up` at another belief, where `table` are those of the table over states.
