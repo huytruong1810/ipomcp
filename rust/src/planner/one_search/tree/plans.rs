@@ -4,10 +4,13 @@
 //! A step changes little, so the plans of a pair are kept with what is open in them, and `Tree::news` tells them what has changed since they
 //! were looked at last.
 
+use std::cmp::Reverse;
+use std::collections::BTreeMap;
+
 use indexmap::IndexSet;
 use rustc_hash::{FxBuildHasher, FxHashMap};
 
-use super::super::{Minds, Order};
+use super::super::{bits, Minds, Order};
 use super::{worst_action, Tree, Work};
 
 /// The first of the widest parts of a list of which a few change at a time.
@@ -65,7 +68,7 @@ impl Widest {
 /// What the plans have to hear of.
 #[derive(Clone, Default)]
 pub struct News {
-    /// Histories whose ways on have changed: the action with the largest upper value, or what lies behind an action.
+    /// Histories whose ways on have changed, the action with the largest upper value or what lies behind an action, or that have lost a way.
     pub turned: Vec<u32>,
     /// Histories where settled mass has come or gone.
     pub gained: Vec<u32>,
@@ -128,41 +131,64 @@ impl Minds {
         out
     }
 
+    /// The place of a history in each of the two plans, from the places of those above it.
+    fn places(&self, t: &Tree, plans: &Plans, n: u32) -> [Place; 2] {
+        let (node, mut places) = (&t.nodes[n as usize], [None; 2]);
+        for &(above, a, k) in node.above.iter().filter(|_| !node.entries.is_empty()) {
+            for (place, there) in places.iter_mut().zip(plans.at.get(&above).into_iter().flatten()) {
+                if let Some((_, weight)) = there.filter(|there| there.0 == a) {
+                    let factor = t.nodes[above as usize].acts[a].kids[k].2;
+                    *place = Some((node.act_up, place.map_or(0.0, |x: (usize, f64)| x.1) + weight * self.gamma * factor));
+                }
+            }
+        }
+        places
+    }
+
     /// Brings the plans of `x` and `b` up to date. What waits in the past must have been weighed for them.
     fn renew_plans(&mut self, t: &Tree, plans: &mut Plans, x: usize, b: Option<usize>) {
         let own = self.side[t.agent].n;
         let heard = std::mem::replace(&mut plans.heard, t.news.len());
         let mut items = t.news.stirred[heard[2]..].to_vec();
         let mut histories: Vec<u32> = t.news.gained[heard[1]..].iter().copied().filter(|n| plans.at.contains_key(n)).collect();
-        let turned = &t.news.turned[heard[0]..];
-        let mut read = items.len() + (t.news.gained.len() - heard[1]) + turned.len();
-        if plans.at.is_empty() || turned.iter().any(|n| plans.at.contains_key(n)) {
-            let mut at: FxHashMap<u32, [Place; 2]> = FxHashMap::default();
-            for (rival, a) in [Some(x), b].into_iter().enumerate() {
-                for (n, a, weight) in a.into_iter().flat_map(|a| Self::plan(t, a, true, self.gamma)) {
-                    at.entry(n).or_default()[rival] = Some((a, weight));
-                    read += 3 * t.nodes[n as usize].acts[a].kids.len();
+        let mut read = items.len() + (t.news.gained.len() - heard[1]) + (t.news.turned.len() - heard[0]);
+        // From the root down, since a place depends on those above it alone. With each history whether its ways on have changed.
+        let mut next: BTreeMap<(Reverse<usize>, u32), bool> = BTreeMap::new();
+        if plans.at.is_empty() {
+            next.insert((Reverse(t.nodes[0].r), 0), true);
+        }
+        next.extend(t.news.turned[heard[0]..].iter().filter(|n| plans.at.contains_key(n)).map(|&n| ((Reverse(t.nodes[n as usize].r), n), true)));
+        while let Some(((Reverse(r), n), turned)) = next.pop_first() {
+            let node = &t.nodes[n as usize];
+            let places = if n == 0 { [Some((x, 1.0)), b.map(|b| (b, 1.0))] } else { self.places(t, plans, n) };
+            let old = plans.at.get(&n).copied().unwrap_or_default();
+            read += 4 + 2 * node.above.len();
+            if places == old && !turned {
+                continue;
+            }
+            for a in bits(old.iter().chain(&places).flatten().fold(0, |m, place| m | 1 << place.0)) {
+                // Those of a history that is gone have lost a way themselves.
+                for kid in node.acts.get(a).into_iter().flat_map(|act| act.kids.iter()) {
+                    next.entry((Reverse(r - 1), kid.1)).or_insert(false);
+                    read += 1;
                 }
             }
-            let old = std::mem::replace(&mut plans.at, at);
-            let mut moved: Vec<u32> = old.keys().chain(plans.at.keys()).copied().filter(|n| old.get(n) != plans.at.get(n)).collect();
-            moved.sort_unstable();
-            moved.dedup();
-            read += old.len() + plans.at.len();
-            for &n in &moved {
-                let node = &t.nodes[n as usize];
+            if places != old {
+                if places == [None; 2] { plans.at.remove(&n) } else { plans.at.insert(n, places) };
                 items.extend(node.entries.iter().zip(&node.open).filter(|e| *e.1).map(|e| e.0.item));
+                histories.push(n);
                 read += node.entries.len();
             }
-            histories.extend(moved);
         }
         histories.sort_unstable();
         histories.dedup();
         for n in histories {
             let node = &t.nodes[n as usize];
+            read += 2 * own;
             for a in 0..own {
                 let weight: f64 = plans.at.get(&n).into_iter().flatten().flatten().filter(|place| place.0 == a).map(|place| place.1).sum();
-                let width = if node.r > 1 && node.settled[a] > 0 { weight * (node.sums[own + a] - node.sums[a]) } else { 0.0 };
+                // A history that is gone counts nothing any more.
+                let width = if node.r > 1 && node.settled.get(a).is_some_and(|&count| count > 0) { weight * (node.sums[own + a] - node.sums[a]) } else { 0.0 };
                 if width > 0.0 || plans.waits.contains(&(n, a)) {
                     read += 4 + plans.settled.set(plans.waits.insert_full((n, a)).0, width);
                 }
