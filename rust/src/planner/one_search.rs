@@ -18,6 +18,7 @@ use crate::physics::Physics;
 
 mod command;
 mod floor;
+mod proof;
 mod replay;
 #[cfg(test)]
 mod tests;

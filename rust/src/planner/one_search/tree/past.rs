@@ -345,7 +345,7 @@ impl Minds {
     }
 
     /// Computes the margins of two actions, one over the other and back, unless they are up to date. False if they were.
-    fn compare(&mut self, t: &mut Tree, x: usize, b: usize) -> bool {
+    pub(super) fn compare(&mut self, t: &mut Tree, x: usize, b: usize) -> bool {
         let n = self.side[t.agent].n;
         if t.past.compared[x * n + b] >= t.past.touched[x].max(t.past.touched[b]) {
             return false;

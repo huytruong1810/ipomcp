@@ -624,6 +624,73 @@ fn the_default_is_the_same_search_as_before() {
     assert!(found == known.concat(), "{found:?}");
 }
 
+/// `--proof`: whatever the setting, a file comes out whose claim is right and whose parts fit together. Whether it proves the claim is for the second
+/// program to say.
+#[test]
+fn a_proof_of_every_decision() {
+    let run = || {
+        let mut files = 0;
+        for (domain, level, horizon, steps) in
+            [("tiger-joint-v1", 2, 3, 2), ("tiger-joint-v3", 3, 2, 2), ("uav-v2", 2, 2, 1), ("rc-cap4-v1", 2, 4, 2), ("pe-r2-v1", 2, 2, 1), ("small", 1, 3, 2), ("small", 2, 3, 2), ("small", 3, 2, 2)]
+        {
+            for (seed, config) in (0..).zip(settings().into_iter().filter(|config| !config.joint)) {
+                belief::reset();
+                let physics = physics_of(domain, seed);
+                let Some(case) = played(&physics, level, horizon, steps, seed) else { continue };
+                let Ok(q) = Exact::new(physics.clone(), horizon, GAMMA, REFERENCE_BRANCHES, usize::MAX).q_values(&case.model, horizon) else { continue };
+                let (mut minds, prior) = (Minds::new(&physics, horizon, GAMMA, config), build(&physics, level));
+                let Ok(mut t) = minds.root_since(&prior, &case.history) else { continue };
+                if !matches!(minds.run(&mut t, u64::MAX, |_, _| ()), Ok(true)) {
+                    continue;
+                }
+                let action = t.verdict.certain.trailing_zeros() as usize;
+                let text = minds.proof(&mut t, &prior, action, &*physics, domain).unwrap();
+                check_proof(&serde_json::from_str(&text).unwrap(), &physics, level, action, &case.history);
+                let best = q.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                assert!(q[action] >= best - 2.0 * TIE_TOLERANCE * f64::max(1.0, best.abs()));
+                files += 1;
+            }
+        }
+        assert!(files > 40, "{files} files");
+    };
+    std::thread::Builder::new().stack_size(256 << 20).spawn(run).unwrap().join().unwrap();
+}
+
+fn check_proof(file: &serde_json::Value, physics: &Rc<dyn Physics>, level: usize, action: usize, history: &[(usize, u32)]) {
+    let (models, nodes) = (file["models"].as_array().unwrap(), file["nodes"].as_array().unwrap());
+    let number = |x: &serde_json::Value| x.as_u64().unwrap() as usize;
+    let set = |m: &serde_json::Value, key: &str| m[key].as_array().map(|x| x.iter().map(number).collect::<Vec<_>>());
+    assert!(models[0].is_null() && file["format"] == 2);
+    for m in &models[1..] {
+        let (agent, all) = (number(&m["agent"]), physics.n_actions(number(&m["agent"])));
+        assert_eq!((level - number(&m["level"])) % 2, agent);
+        let (may, sure) = (set(m, "may").unwrap_or((0..all).collect()), set(m, "sure").unwrap_or_default());
+        assert!(!may.is_empty() && may.windows(2).all(|x| x[0] < x[1]) && may.iter().all(|&a| a < all) && sure.iter().all(|a| may.contains(a)));
+        assert_eq!(m["trees"].is_array(), m["may"].is_array() || m["sure"].is_array());
+        assert!(set(m, "trees").unwrap_or_default().iter().all(|&n| n < nodes.len()));
+        for step in m["next"].as_array().into_iter().flatten() {
+            let next = &models[number(&step[2])];
+            assert!((&next["agent"], &next["level"]) == (&m["agent"], &m["level"]) && number(&step[1]) < physics.all_observations(agent).len());
+            // Agent i takes the actions of its history, whatever is best; everybody else acts by a proven set.
+            assert!(number(&m["level"]) == level || (may == sure && sure.contains(&number(&step[0]))));
+        }
+        if m["prior"].is_u64() {
+            let below = &models[number(&m["prior"])];
+            assert!(if number(&m["level"]) == 1 { below.is_null() } else { below["prior"].is_u64() && number(&below["level"]) + 1 == number(&m["level"]) });
+        }
+    }
+    for (_, x) in nodes.iter().filter_map(|n| n["open"].as_object()).flatten() {
+        assert!(x["next"].as_array().unwrap().iter().all(|k| number(&k[1]) < nodes.len()));
+        assert!(set(x, "wait").unwrap_or_default().iter().all(|&m| models[m]["sure"].is_array()));
+    }
+    let seen = physics.all_observations(0);
+    let end = history.iter().fold(number(&file["start"]), |m, &(a, o)| {
+        let step = models[m]["next"].as_array().unwrap().iter().find(|x| number(&x[0]) == a && seen[number(&x[1])] == o);
+        number(&step.unwrap()[2])
+    });
+    assert!((number(&file["claim"][0]), number(&file["claim"][1])) == (end, action) && set(&models[end], "sure").unwrap() == [action]);
+}
+
 #[test]
 fn more_problems() {
     let Some(text) = std::env::var("ONE_SEARCH_CHECK").ok().filter(|x| !x.is_empty()) else { return };

@@ -309,6 +309,16 @@ impl Floor {
         [self.beliefs.len(), atoms, updates, self.points.len(), opened]
     }
 
+    /// The lower policy's action at a point and, for every action that is opened there, the points that follow each observation.
+    pub fn plan(&self, point: u32) -> (usize, Vec<(usize, Vec<(u32, u32)>)>) {
+        let p = &self.points[point as usize];
+        let after = |a: usize| {
+            let opening = self.beliefs[p.belief as usize].opened[a].as_ref().expect("an opened action");
+            opening.by_observation.iter().map(|&(o, belief)| (o, self.at[&(belief, p.r - 1)])).collect()
+        };
+        (p.low.at, (0..p.below.len()).filter(|&a| p.below[a].is_some()).map(|a| (a, after(a))).collect())
+    }
+
     /// Brings the intervals at `point` up to date with all that was opened below it. True if something was.
     pub fn refresh(&mut self, gamma: f64, counts: &mut Counts, point: u32) -> bool {
         let stale = std::mem::take(&mut self.points[point as usize].stale);

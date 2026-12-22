@@ -18,10 +18,12 @@ use crate::belief::Error;
 use crate::exact::TIE_TOLERANCE;
 use crate::num::{argmax, argmin, max};
 
+mod alone;
 mod joint;
 mod past;
 mod plans;
 
+pub use alone::{reached, Claim};
 use joint::Flow;
 use past::Past;
 use plans::{News, Plans};
