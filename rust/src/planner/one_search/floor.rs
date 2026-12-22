@@ -7,7 +7,8 @@ use std::rc::Rc;
 use rustc_hash::FxHashMap;
 
 use super::side::Side;
-use super::{bits, quantized, Config, Counts, Order, Verdict, SAME};
+use super::{bits, quantized, undecided, Config, Counts, Order, Verdict, SAME};
+use crate::belief::Error;
 use crate::num::argmax;
 
 /// What one own action does at a belief, whatever the number of steps to go.
@@ -58,11 +59,13 @@ pub struct Floor {
     at: FxHashMap<(u32, usize), u32>,
     /// The points without anything above them whose intervals changed since `news` was read: the roots of models.
     changed: Vec<u32>,
+    /// `Config::reuse`.
+    reuse: bool,
 }
 
 impl Floor {
-    pub fn new() -> Floor {
-        Floor { beliefs: Vec::new(), index: FxHashMap::default(), points: Vec::new(), at: FxHashMap::default(), changed: Vec::new() }
+    pub fn new(reuse: bool) -> Floor {
+        Floor { beliefs: Vec::new(), index: FxHashMap::default(), points: Vec::new(), at: FxHashMap::default(), changed: Vec::new(), reuse }
     }
 
     fn fresh(&mut self, support: Vec<(u32, f64)>, n: usize) -> u32 {
@@ -124,7 +127,9 @@ impl Floor {
     /// (observation, following belief) after action `a`: with the shared graph for every observation, else only for the one that is asked.
     pub fn after(&mut self, side: &mut Side, counts: &mut Counts, share: bool, belief: u32, a: usize, observation: u32) -> Vec<(u32, u32)> {
         if share {
-            return self.open(side, true, belief, a, &mut counts.updates[1]).by_observation.to_vec();
+            let after = self.open(side, true, belief, a, &mut counts.updates[1]).by_observation.to_vec();
+            self.spread(side, counts, belief, a);
+            return after;
         }
         let mut mass: Vec<(u32, f64)> = Vec::new();
         for &(s, p) in self.support(belief).iter() {
@@ -167,7 +172,41 @@ impl Floor {
         let wide = lo.iter().zip(&up).map(|(l, u)| u - l).collect();
         self.points.push(Point { belief, r, lo: lo.into(), up: up.into(), wide, below: vec![None; n].into_boxed_slice(), above: Vec::new() });
         self.at.insert((belief, r), id);
+        if self.reuse && r > 1 {
+            for a in 0..n {
+                if self.beliefs[belief as usize].opened[a].is_some() {
+                    self.link(side, counts, id, a);
+                }
+            }
+        }
         id
+    }
+
+    /// Joins an action whose update is known to the points below it.
+    fn link(&mut self, side: &mut Side, counts: &mut Counts, point: u32, a: usize) {
+        let (belief, r) = (self.points[point as usize].belief, self.points[point as usize].r);
+        let opening = self.beliefs[belief as usize].opened[a].clone().expect("a known update");
+        let below: Vec<(u32, f64)> = opening.following.iter().map(|&(b, w)| (self.point(side, counts, b, r - 1), w)).collect();
+        for &(q, _) in &below {
+            self.points[q as usize].above.push((point, a as u8));
+        }
+        self.points[point as usize].below[a] = Some(below.into());
+        self.renew(side.gamma, counts, point, a);
+    }
+
+    /// With `reuse`: action `a` is opened wherever this belief occurs, for every number of steps to go.
+    fn spread(&mut self, side: &mut Side, counts: &mut Counts, belief: u32, a: usize) {
+        if !self.reuse {
+            return;
+        }
+        for r in 2..=side.horizon() {
+            if let Some(&point) = self.at.get(&(belief, r))
+                && self.points[point as usize].below[a].is_none()
+            {
+                self.link(side, counts, point, a);
+                self.carry(side.gamma, counts, point);
+            }
+        }
     }
 
     pub fn verdict(&self, point: u32, rounding: f64) -> Verdict {
@@ -233,11 +272,26 @@ impl Floor {
     }
 
     /// One round of the model whose root is `point`: the verdict after it, and the actions opened for it.
-    pub fn round(&mut self, side: &mut Side, counts: &mut Counts, config: &Config, narrow: f64, rounding: f64, point: u32) -> (Verdict, u64) {
+    #[allow(clippy::too_many_arguments)]
+    pub fn round(&mut self, side: &mut Side, counts: &mut Counts, config: &Config, narrow: f64, rounding: f64, point: u32, threat: Option<usize>) -> Result<(Verdict, u64), Error> {
         let v = self.verdict(point, rounding);
+        counts.looks[1] += (side.n * side.n) as u64;
         if v.possible == v.certain {
-            return (v, 0);
+            return Ok((v, 0));
         }
+        // Parts up to the width `narrow` are left alone while there is a wider one; if there is none, everything counts.
+        for narrow in [narrow, 0.0] {
+            let opened = self.widest(side, counts, config, narrow, rounding, point, v, threat);
+            if opened > 0 {
+                return Ok((self.verdict(point, rounding), opened));
+            }
+        }
+        Err(undecided())
+    }
+
+    /// Opens the widest action below the root's action that is next in the order, below several of them with `Order::Both`. How many.
+    #[allow(clippy::too_many_arguments)]
+    fn widest(&mut self, side: &mut Side, counts: &mut Counts, config: &Config, narrow: f64, rounding: f64, point: u32, v: Verdict, threat: Option<usize>) -> u64 {
         let p = &self.points[point as usize];
         // Every action that may be best and is not closed, the largest upper value first.
         let mut picks: Vec<usize> = bits(v.possible).filter(|&a| p.up[a] - p.lo[a] > narrow).collect();
@@ -249,6 +303,7 @@ impl Floor {
             // The leader and its strongest rival first, the wider of the two before the other.
             let leader = bits(v.possible).reduce(|x, a| if p.lo[a] > p.lo[x] { a } else { x }).unwrap();
             let rival = bits(v.possible).filter(|&a| a != leader).reduce(|x, a| if p.up[a] > p.up[x] { a } else { x }).unwrap();
+            let rival = threat.filter(|&k| order == Order::Threat && k != leader && v.possible >> k & 1 == 1).unwrap_or(rival);
             let width = |a: usize| if a == leader || a == rival { p.up[a] - p.lo[a] } else { f64::NEG_INFINITY };
             picks.sort_by(|&a, &b| width(b).partial_cmp(&width(a)).unwrap());
             if order == Order::Both {
@@ -264,15 +319,11 @@ impl Floor {
                 opened += 1;
                 let v = self.verdict(point, rounding);
                 if v.possible == v.certain {
-                    return (v, opened);
+                    break;
                 }
             }
         }
-        if opened > 0 {
-            return (self.verdict(point, rounding), opened);
-        }
-        // Nothing is left to open: what is still possible is best up to rounding.
-        (Verdict { possible: v.possible, certain: v.possible }, 0)
+        opened
     }
 
     /// Opens one action in the plan that begins with action `a`: the widest single one, or with `branch` the one that is met by following
@@ -284,6 +335,7 @@ impl Floor {
                 let (lo, up, wide) = self.points[q as usize].summary();
                 if config.branch { up - lo } else { wide }
             };
+            counts.looks[1] += (below.len() * side.n) as u64;
             let k = argmax(below.iter().map(|&(q, w)| w * width(q))).expect("a following belief");
             let (q, w) = below[k];
             weight *= side.gamma * w;
@@ -296,15 +348,12 @@ impl Floor {
         if r == 1 || weight * (self.points[point as usize].up[a] - self.points[point as usize].lo[a]) <= narrow {
             return false;
         }
-        let opening = self.open(side, config.share, belief, a, &mut counts.rows[1]);
+        self.open(side, config.share, belief, a, &mut counts.rows[1]);
         counts.opened[1] += 1;
-        let below: Vec<(u32, f64)> = opening.following.iter().map(|&(b, w)| (self.point(side, counts, b, r - 1), w)).collect();
-        for &(q, _) in &below {
-            self.points[q as usize].above.push((point, a as u8));
-        }
-        self.points[point as usize].below[a] = Some(below.into());
-        self.renew(side.gamma, counts, point, a);
+        // Opening it here may have made this point itself anew below; it is not joined yet, since a belief never follows itself with r steps.
+        self.link(side, counts, point, a);
         self.carry(side.gamma, counts, point);
+        self.spread(side, counts, belief, a);
         true
     }
 }

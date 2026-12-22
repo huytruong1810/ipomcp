@@ -11,23 +11,34 @@ use crate::planner::variants;
 use crate::rng::PyRandom;
 use crate::run::GAMMA;
 
-/// Agent i's belief after `steps` steps: its own actions uniform, its observations drawn from its own belief, no episode that has ended.
-fn played(physics: &Rc<dyn Physics>, level: usize, horizon: usize, steps: usize, seed: u64) -> Option<Rc<Model>> {
+/// A decision of agent i after some steps.
+struct Case {
+    model: Rc<Model>,
+    history: Vec<(usize, u32)>,
+    /// The probability of what i saw, given its actions.
+    probability: f64,
+}
+
+/// `steps` steps of agent i: its own actions uniform, its observations drawn from its own belief, no episode that has ended.
+fn played(physics: &Rc<dyn Physics>, level: usize, horizon: usize, steps: usize, seed: u64) -> Option<Case> {
     let mut rng = PyRandom::from_text(&format!("one-search/{}/{level}/{horizon}/{steps}/{seed}", physics.name()));
     let mut exact = Exact::new(physics.clone(), horizon, GAMMA, REFERENCE_BRANCHES, usize::MAX);
     'again: for _ in 0..50 {
-        let mut model = build(physics, level);
+        let mut case = Case { model: build(physics, level), history: Vec::new(), probability: 1.0 };
         for _ in 0..steps {
             let action = rng.choice(physics.n_actions(0));
             // A nested model may hold an observation impossible that i's belief allows; such a history is no problem.
-            let Ok(branches) = exact.branches(&model, action) else { continue 'again };
+            let Ok(branches) = exact.branches(&case.model, action) else { continue 'again };
             if branches.successors.is_empty() {
                 continue 'again;
             }
             let weights: Vec<f64> = branches.successors.iter().map(|s| s.1).collect();
-            model = branches.successors[rng.choices(&weights, 1)[0]].2.clone();
+            let (observation, p, next) = branches.successors[rng.choices(&weights, 1)[0]].clone();
+            case.history.push((action, observation));
+            case.probability *= p;
+            case.model = next;
         }
-        return Some(model);
+        return Some(case);
     }
     None
 }
@@ -66,6 +77,11 @@ impl Judge {
                     let support = minds.floor[item.agent].support(*belief);
                     self.model(item.agent, 1, support.iter().map(|&(s, p)| (s, random.clone(), p)))
                 }
+                Kind::Tree(_) if item.after.is_some() => {
+                    let (before, action, observation) = item.after.unwrap();
+                    let before = self.items[before as usize].0.clone();
+                    belief::advance(&mut self.exact, &before, action, observation, Some(false)).map_err(|e| e.to_string())?
+                }
                 Kind::Tree(_) => {
                     let atoms = minds.trees.values().flatten().find(|found| found.0 == x).expect("the atoms of an item").1.clone();
                     self.model(item.agent, item.level, atoms.iter().map(|&(s, m, w)| (s, self.items[m as usize].0.clone(), w)))
@@ -82,22 +98,27 @@ impl Judge {
         Ok(())
     }
 
-    /// Everything that the search claims now, `q` being the exact values of the root's actions.
-    fn check(&mut self, minds: &Minds, t: &Tree, q: &[f64]) -> Result<(), String> {
+    /// Everything that the search claims now, `q` being the exact values of the root's actions and `scale` the probability of the past.
+    fn check(&mut self, minds: &Minds, t: &Tree, q: &[f64], scale: f64) -> Result<(), String> {
         self.learn_items(minds)?;
         let n = q.len();
+        let (least, most) = minds.reach(t);
+        if least > scale * (1.0 + 1e-9) || most < scale * (1.0 - 1e-9) {
+            return Err(format!("the past has probability {scale}, not between {least} and {most}"));
+        }
         let best = q[argmax(q.iter().copied()).unwrap()];
         let set = (0..n).filter(|&a| q[a] >= best - TIE_TOLERANCE * max(1.0, best.abs())).fold(0u32, |m, a| m | 1 << a);
         let eps = EPS * max(1.0, best.abs());
         for x in 0..n {
             for b in (0..n).filter(|&b| b != x) {
                 for (name, margins) in [("margin", &t.margin), ("latest margin", &t.latest)] {
-                    if margins[x * n + b] > q[x] - q[b] + eps {
-                        return Err(format!("{name} of {x} over {b} is {} and the exact difference {}", margins[x * n + b], q[x] - q[b]));
+                    if margins[x * n + b] > (q[x] - q[b] + eps) * scale {
+                        return Err(format!("{name} of {x} over {b} is {} and the exact difference {} times {scale}", margins[x * n + b], q[x] - q[b]));
                     }
                 }
             }
-            if t.nodes[0].lo[x] > q[x] + eps || t.nodes[0].up[x] < q[x] - eps {
+            // While mass waits in the past the root's intervals hold the rest alone.
+            if !Minds::waits(t) && (t.nodes[0].lo[x] > (q[x] + eps) * scale || t.nodes[0].up[x] < (q[x] - eps) * scale) {
                 return Err(format!("the interval [{}, {}] of action {x} does not hold {}", t.nodes[0].lo[x], t.nodes[0].up[x], q[x]));
             }
         }
@@ -138,7 +159,7 @@ impl Judge {
     fn check_tree(&mut self, t: &Tree) -> Result<(), String> {
         for (n, node) in t.nodes.iter().enumerate() {
             let atoms: Vec<(u32, Rc<Model>, f64)> =
-                node.entries.iter().flat_map(|e| e.mass.iter().map(|&(s, w)| (s, self.items[e.item as usize].0.clone(), w))).collect();
+                node.entries.iter().filter(|e| e.since == tree::NOW).flat_map(|e| e.mass.iter().map(|&(s, w)| (s, self.items[e.item as usize].0.clone(), w))).collect();
             if atoms.is_empty() {
                 continue;
             }
@@ -156,16 +177,18 @@ impl Judge {
     }
 }
 
-/// One decision with every check. The rounds checked, or what is wrong.
-fn examine(physics: &Rc<dyn Physics>, horizon: usize, model: &Rc<Model>, config: &Config) -> Result<u64, String> {
+/// One decision with every check, from i's belief or from the start of the game. The rounds checked, or what is wrong.
+fn examine(physics: &Rc<dyn Physics>, horizon: usize, case: &Case, config: &Config, from_start: bool) -> Result<u64, String> {
     let mut judge = Judge::new(physics, horizon);
-    let q = judge.exact.q_values(model, horizon).map_err(|e| e.to_string())?;
+    let q = judge.exact.q_values(&case.model, horizon).map_err(|e| e.to_string())?;
     let mut minds = Minds::new(physics, horizon, GAMMA, config.clone());
-    let mut tree = minds.root_of(model).map_err(|e| e.to_string())?;
+    let tree = if from_start { minds.root_since(&build(physics, case.model.frame.level), &case.history) } else { minds.root_of(&case.model) };
+    let mut tree = tree.map_err(|e| e.to_string())?;
+    let scale = if from_start { case.probability } else { 1.0 };
     let mut wrong = None;
     let finished = minds.run(&mut tree, u64::MAX, |minds, tree| {
         if wrong.is_none() {
-            wrong = judge.check(minds, tree, &q).err();
+            wrong = judge.check(minds, tree, &q, scale).err();
         }
     });
     if let Some(wrong) = wrong {
@@ -195,7 +218,12 @@ fn settings() -> Vec<Config> {
                 half: k == 1,
                 own_first: j == 2,
                 branch: (k + 2 * j) % 4 == 3,
+                single: (2 * k + j) % 4 == 1,
                 share: k != 2 || j == 0,
+                reuse: j == 1,
+                proven: (k + j) % 3 == 1,
+                joint: (2 * k + j) % 3 == 1,
+                open_past: (k + j) % 2 == 0,
             });
         }
     }
@@ -208,13 +236,15 @@ fn examine_all(domain: &str, level: usize, horizon: usize, steps: usize, seeds: 
     for seed in seeds {
         belief::reset();
         let physics = variants::physics(domain).unwrap();
-        let Some(model) = played(&physics, level, horizon, steps, seed) else { continue };
+        let Some(case) = played(&physics, level, horizon, steps, seed) else { continue };
         problems += 1;
-        // The default on every problem, one of the others in turn.
-        for config in [&settings[0], &settings[1 + (seed as usize + steps + level) % (settings.len() - 1)]] {
-            match examine(&physics, horizon, &model, config) {
+        // The default on every problem, one of the others in turn, and one of them from the start of the game with the past open.
+        let other = &settings[1 + (seed as usize + steps + level) % (settings.len() - 1)];
+        let open = Config { open_past: true, ..settings[(seed as usize + 2 * steps + level) % settings.len()].clone() };
+        for (config, from_start) in [(&settings[0], false), (other, seed % 2 == 0), (&open, true)] {
+            match examine(&physics, horizon, &case, config, from_start) {
                 Ok(checked) => rounds += checked,
-                Err(text) => wrong.push(format!("{domain} level {level} H {horizon} steps {steps} seed {seed} {config:?}: {text}")),
+                Err(text) => wrong.push(format!("{domain} level {level} H {horizon} steps {steps} seed {seed} from start {from_start} {config:?}: {text}")),
             }
         }
     }
@@ -303,6 +333,47 @@ fn a_verdict_keeps_ties_and_drops_the_rest() {
     assert_eq!(of(&[100.0, 100.0 - 2e-7], &[100.0, 100.0 - 2e-7]), Verdict { possible: 0b01, certain: 0b01 });
 }
 
+/// The masses of a search with an open past carry the probability of what agent i has seen, which may be tiny. Neither the verdicts nor the
+/// order of the work depend on it.
+#[test]
+fn the_scale_of_the_past_changes_nothing() {
+    let mut shown = 0;
+    for (domain, level, horizon, steps) in [("tiger-joint-v1", 2, 3, 3), ("tiger-joint-v3", 2, 2, 5), ("tiger-joint-v2", 3, 2, 2), ("uav-v2", 2, 2, 2), ("rc-cap4-v1", 2, 4, 3)] {
+        for seed in 0..5 {
+            belief::reset();
+            let physics = variants::physics(domain).unwrap();
+            let Some(case) = played(&physics, level, horizon, steps, seed) else { continue };
+            let run = |factor: f64, set: bool| {
+                let mut minds = Minds::new(&physics, horizon, GAMMA, Config { open_past: true, set, ..Config::default() });
+                let atoms = minds.atoms_of(&build(&physics, level)).unwrap();
+                let scaled = |mass: Vec<(u32, f64)>| mass.into_iter().map(|(s, w)| (s, w * factor)).collect();
+                let mass = by_item(atoms).1.into_iter().map(|(item, mass)| (steps, item, scaled(mass))).collect();
+                let mut tree = minds.plant_later(0, level, case.history.clone(), mass).unwrap();
+                let mut lines = Vec::new();
+                minds.run(&mut tree, u64::MAX, |minds, tree| lines.push((minds.counts.clone(), minds.standing(tree).0, tree.verdict))).unwrap();
+                lines
+            };
+            // A power of two moves no digit: every round is the same.
+            for set in [false, true] {
+                let whole = run(1.0, set);
+                shown += (whole.len() > 5) as u32;
+                for power in [-20, -30, -43] {
+                    assert!(run(2f64.powi(power), set) == whole, "{domain} level {level} seed {seed}: another search at the scale 2^{power}");
+                }
+            }
+            // Other factors change last digits, by which equal widths are ordered; the set of best actions stays.
+            let q = Exact::new(physics.clone(), horizon, GAMMA, REFERENCE_BRANCHES, usize::MAX).q_values(&case.model, horizon).unwrap();
+            let best = q[argmax(q.iter().copied()).unwrap()];
+            let exact = (0..q.len()).filter(|&a| q[a] >= best - TIE_TOLERANCE * max(1.0, best.abs())).fold(0u32, |m, a| m | 1 << a);
+            for factor in [1.0, 1e-6, 1e-9, 1e-13] {
+                let verdict = run(factor, true).pop().unwrap().2;
+                assert_eq!(verdict, Verdict { possible: exact, certain: exact }, "{domain} level {level} seed {seed} at the scale {factor}: {q:?}");
+            }
+        }
+    }
+    assert!(shown > 10, "too few searches with several rounds");
+}
+
 /// A budget stops after the first round that reaches it, where the trace of the whole run has the same line.
 #[test]
 fn a_budget_gives_the_line_of_the_trace() {
@@ -316,7 +387,7 @@ fn a_budget_gives_the_line_of_the_trace() {
         lines
     };
     let mut shown = 0;
-    for model in (0..20).filter_map(|seed| played(&physics, 2, 3, 1, seed)) {
+    for model in (0..20).filter_map(|seed| played(&physics, 2, 3, 1, seed)).map(|case| case.model) {
         let whole = run(&model, u64::MAX);
         if whole.len() < 10 {
             continue;

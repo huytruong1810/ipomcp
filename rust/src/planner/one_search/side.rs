@@ -52,9 +52,6 @@ pub struct Side {
     pairs: Vec<Vec<Option<Rc<Pair>>>>,
     /// Against level 0's law: `[lower; n], [upper; n]` of the own first action, by steps to go and state.
     known: Vec<Vec<Option<Rc<[f64]>>>>,
-    /// Entries made in the two tables above, and the products spent on them (kernel rows times own next actions).
-    pub entries: u64,
-    pub products: u64,
 }
 
 fn slot<T>(table: &mut Vec<Option<T>>, k: usize) -> &mut Option<T> {
@@ -86,9 +83,25 @@ impl Side {
             averages: Vec::new(),
             pairs: vec![Vec::new(); horizon + 1],
             known: vec![Vec::new(); horizon + 1],
-            entries: 0,
-            products: 0,
         }
+    }
+
+    pub fn horizon(&self) -> usize {
+        self.pairs.len() - 1
+    }
+
+    /// The products behind all tables made so far: kernel rows, times the own next actions for the upper ones.
+    pub fn table_products(&self) -> u64 {
+        let kernels = |state: u32, known: bool| {
+            let laws = if known { vec![LEVEL0] } else { (0..self.others).collect() };
+            (0..self.n).flat_map(move |a| laws.clone().into_iter().map(move |b| self.frontier.kernels[&(state, a, b)].clone()))
+        };
+        let upper = |state: u32, known: bool| kernels(state, known).map(|k| (self.n * k.groups().map(|g| g.1.len()).sum::<usize>()) as u64).sum::<u64>();
+        let lower = |state: u32, known: bool| kernels(state, known).map(|k| k.alive.len() as u64).sum::<u64>();
+        let split = self.pairs.iter().skip(1).flat_map(|by_state| by_state.iter().enumerate().filter(|x| x.1.is_some()).map(|x| x.0 as u32));
+        self.frontier.qbar.keys().map(|k| upper(k.1, k.2)).sum::<u64>()
+            + self.frontier.alpha.keys().map(|k| lower(k.1, k.2)).sum::<u64>()
+            + split.map(|s| upper(s, false) + lower(s, false)).sum::<u64>()
     }
 
     pub fn event(&mut self, state: u32, a: usize, b: usize) -> Rc<Event> {
@@ -147,19 +160,22 @@ impl Side {
                 for (_, rows) in kernel.groups() {
                     let next: Vec<(f64, Rc<[f64]>)> = rows.iter().map(|&(s, w)| (w, self.frontier.qbar(&*physics, gamma, r - 1, s, false))).collect();
                     let by_action: Vec<f64> = (0..n).map(|k| fsum(next.iter().map(|(w, q)| w * q[k]))).collect();
-                    self.products += (n * rows.len()) as u64;
                     groups.push(by_action[argmax(by_action.iter().copied()).unwrap()]);
                 }
                 up.push(kernel.reward + gamma * fsum(groups));
                 let worst: Vec<f64> = kernel.alive.iter().map(|&(s, t)| t * self.frontier.alpha_lo(&*physics, gamma, r - 1, s, false)[a]).collect();
-                self.products += worst.len() as u64;
                 lo.push(kernel.reward + gamma * fsum(worst));
             }
         }
-        self.entries += 1;
         let p = Rc::new(Pair { up: up.into_boxed_slice(), lo: lo.into_boxed_slice() });
         self.pairs[r][state as usize] = Some(p.clone());
         p
+    }
+
+    /// By own first action: an upper bound on the return from `state` with r steps to go, whatever the other agent does.
+    pub fn above(&mut self, r: usize, state: u32) -> Rc<[f64]> {
+        let physics = self.physics.clone();
+        self.frontier.qbar(&*physics, self.gamma, r, state, false)
     }
 
     pub fn known(&mut self, r: usize, state: u32) -> Rc<[f64]> {
@@ -170,8 +186,6 @@ impl Side {
         let lo = self.frontier.alpha_lo(&*physics, self.gamma, r, state, true);
         let up = self.frontier.qbar(&*physics, self.gamma, r, state, true);
         let k: Rc<[f64]> = lo.iter().chain(up.iter()).copied().collect();
-        self.entries += 1;
-        self.products += (0..self.n).map(|a| self.average(state, a).rows.len() as u64 * (self.n as u64 + 1)).sum::<u64>();
         self.known[r][state as usize] = Some(k.clone());
         k
     }
