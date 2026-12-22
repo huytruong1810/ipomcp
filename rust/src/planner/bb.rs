@@ -11,6 +11,8 @@
 //! - `hsvi`: every model of j is solved by enumeration when it is first needed; then the standard online search on what is one agent's
 //!   problem: the largest upper value, the observation with the largest weighted gap, one new history for each round, until the root's gap
 //!   is at most epsilon.
+//! - `bb-early`, `hsvi-early`: the same with the best end that they can have. A search ends as soon as what is asked is known: at i's root when the
+//!   largest lower value is at least the upper value of every other action, at a model of j when its set of best actions is known.
 //! - `s1` to `s5`, `planner`: the ladder, each step on top of the one before (`Rules::named`). The last is our planner with exact beliefs.
 //! - `exact`: the exact solver of `exact.rs` with its products counted.
 
@@ -66,6 +68,8 @@ pub struct Rules {
     two_steps: bool,
     /// i's search ends when all of its best actions are known, else when its two values are equal, which proves one of them.
     whole_set: bool,
+    /// A search ends as soon as what is asked is known, however wide the value still is: one best action of i, the set of best actions of a model.
+    early: bool,
     /// Actions are dropped by their bounds, else the bounds decide the order only and everything is opened.
     drop: bool,
     /// Two habits of our planner that change no bound: a new history gets the observation probabilities of all its actions, not of those only
@@ -85,6 +89,7 @@ impl Rules {
             late_beliefs: false,
             two_steps: false,
             whole_set: false,
+            early: false,
             drop: true,
             habits: false,
         };
@@ -94,12 +99,15 @@ impl Rules {
         let s3 = Rules { late_beliefs: true, ..s2 };
         let s4 = Rules { two_steps: true, ..s3 };
         let s5 = Rules { whole_set: true, ..s4 };
+        let hsvi = Rules { exact_models: true, ..s3 };
         Some(match method {
             "bb" => bb,
             "bb-repeat" => Rules { sequences: false, ..bb },
             "bb-shifted" => Rules { tables: Tables::Shifted, ..bb },
             "bb-printed" => Rules { tables: Tables::Printed, ..bb },
             "bb-tree" => Rules { drop: false, ..bb },
+            "bb-early" => Rules { sequences: false, early: true, ..bb },
+            "bb-early-sequences" => Rules { early: true, ..bb },
             "s1" => s1,
             "s1r" => s1r,
             "s2" => s2,
@@ -107,8 +115,9 @@ impl Rules {
             "s4" => s4,
             "s5" => s5,
             "planner" => Rules { habits: true, ..s5 },
-            "hsvi" => Rules { exact_models: true, ..s3 },
-            "hsvi-sequences" => Rules { exact_models: true, sequences: true, ..s3 },
+            "hsvi" => hsvi,
+            "hsvi-sequences" => Rules { sequences: true, ..hsvi },
+            "hsvi-early" => Rules { early: true, ..hsvi },
             "exact" => Rules { enumerate: true, exact_models: true, ..bb },
             _ => return None,
         })
@@ -898,18 +907,32 @@ impl Engine {
         Ok(t)
     }
 
-    /// Whether the search may end: the root's two values are equal, and for the whole set also every action that may be best is closed (the rule
-    /// of our planner, `Bank::resolved`).
+    /// Whether the search may end. As published: the root's two values are equal; for the whole set also every action that may be best is closed (the
+    /// rule of our planner, `Bank::resolved`). `early`: what is asked is known, whatever the width of the best action's own value.
     fn ended(&self, t: &Tree) -> Result<bool, Error> {
         let (root, plan) = (&t.nodes[0], &self.plans[t.nodes[0].model.frame.agent]);
-        if !self.rules.drop || !t.whole_set || (self.rules.habits && t.rounds == 0 && !root.solved) {
+        if !self.rules.drop || !(t.whole_set || self.rules.early) || (self.rules.habits && t.rounds == 0 && !root.solved) {
             return Ok(root.solved);
         }
-        if root.solved && (0..plan.n).all(|a| root.dropped[a] || root.q[a].1 - root.q[a].0 <= plan.epsilon) {
+        if root.solved && (!t.whole_set || (0..plan.n).all(|a| root.dropped[a] || root.q[a].1 - root.q[a].0 <= plan.epsilon)) {
             return Ok(true);
         }
         let (certain, plausible) = plausible_sets(&root.q, TIE_TOLERANCE, plan.rounding)?;
-        Ok(certain == plausible)
+        if certain == plausible {
+            return Ok(true);
+        }
+        if !self.rules.early {
+            return Ok(false);
+        }
+        if t.whole_set {
+            // One action is left: it is the set. Actions that may tie have to be closed.
+            return Ok(plausible.iter().filter(|&&p| p).count() == 1);
+        }
+        // The leader against all others, its own upper value left out.
+        let leader = leader(&root.q);
+        let mut q = root.q.clone();
+        q[leader].1 = q[leader].0;
+        Ok(plausible_sets(&q, TIE_TOLERANCE, plan.rounding)?.0[leader])
     }
 
     /// One round from the root. A round that opens nothing and makes no new history would be repeated for ever.
@@ -1019,10 +1042,10 @@ impl Engine {
         (end, t.nodes[0].q.clone(), t.rounds)
     }
 
-    /// One line of the trace: the leader (largest lower value), what choosing it can cost at most, and the counters.
+    /// One line of the trace: the leader, what choosing it can cost at most, and the counters.
     fn line(&self, t: &Tree) -> J {
         let root = &t.nodes[0];
-        let leader = argmax(root.q.iter().map(|x| x.0)).unwrap();
+        let leader = leader(&root.q);
         let rival = root.q.iter().enumerate().filter(|x| x.0 != leader).map(|x| x.1.1).fold(f64::NEG_INFINITY, max);
         let levels = &self.work[1..];
         json!({"round": t.rounds, "leader": self.physics.action_name(0, leader), "regret": max(0.0, rival - root.q[leader].0), "value": [root.lo, root.hi],
@@ -1032,6 +1055,12 @@ impl Engine {
                "models_searched": levels.iter().map(|w| w.searched).collect::<Vec<_>>(), "beliefs": levels.iter().map(|w| w.beliefs).collect::<Vec<_>>(),
                "histories": levels.iter().map(|w| w.histories).collect::<Vec<_>>(), "openings": levels.iter().map(|w| w.openings).collect::<Vec<_>>()})
     }
+}
+
+/// The action that a decision takes: the largest lower value; of equal ones the one that may be worth most.
+fn leader(q: &[(f64, f64)]) -> usize {
+    let best = pmax(q.iter().map(|x| x.0));
+    argmax(q.iter().map(|x| if x.0 == best { x.1 } else { f64::NEG_INFINITY })).unwrap()
 }
 
 fn joint(me: usize, own: usize, other: usize) -> [usize; 2] {

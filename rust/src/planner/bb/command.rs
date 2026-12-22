@@ -8,10 +8,10 @@ use rustc_hash::FxHashSet;
 use serde_json::{json, Map, Value as J};
 
 use super::super::{made, plausible_sets, variants};
-use super::{work_json, Engine, Rules};
+use super::{leader, work_json, Engine, Rules};
 use crate::belief::{self, Error};
 use crate::exact::{build, TIE_TOLERANCE};
-use crate::num::{argmax, max};
+use crate::num::max;
 use crate::run::{Args, Problem};
 
 pub fn main(argv: &[String]) -> Result<(), String> {
@@ -88,9 +88,11 @@ pub(super) fn decision(problem: &Problem, method: &str, rules: Rules, limit: u64
     let mut ending = "unfinished";
     if !q.is_empty() {
         let (certain, plausible) = plausible_sets(&q, TIE_TOLERANCE, engine.plans[0].rounding).map_err(|e| e.to_string())?;
-        let leader = argmax(q.iter().map(|x| x.0)).unwrap();
+        let leader = leader(&q);
         if finished {
-            ending = if certain == plausible { "set" } else { "value" };
+            // What the end proves: all best actions, the value and one best action, or one best action only.
+            let closed = (0..q.len()).all(|a| q[a].1 - q[leader].0 <= engine.plans[0].epsilon);
+            ending = if certain == plausible || plausible.iter().filter(|&&p| p).count() == 1 { "set" } else if closed { "value" } else { "decision" };
         }
         row.insert("leader".into(), J::from(name(leader)));
         row.insert("may_be_best".into(), J::Array((0..q.len()).filter(|&a| plausible[a]).map(|a| J::from(name(a))).collect()));

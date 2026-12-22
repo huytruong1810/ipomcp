@@ -11,7 +11,7 @@ use crate::pyval::V;
 use crate::rng::PyRandom;
 
 const LADDER: [&str; 8] = ["bb", "s1", "s1r", "s2", "s3", "s4", "s5", "planner"];
-const OTHERS: [&str; 5] = ["bb-repeat", "bb-shifted", "hsvi", "hsvi-sequences", "exact"];
+const OTHERS: [&str; 8] = ["bb-repeat", "bb-shifted", "bb-early", "bb-early-sequences", "hsvi", "hsvi-sequences", "hsvi-early", "exact"];
 
 // ---------------------------------------------------------------- small random domains
 
@@ -149,8 +149,13 @@ fn engine(case: &Case, method: &str) -> (Engine, Rc<Model>) {
 }
 
 /// i's search; `look` sees the tree after the first bounds and after every round.
-fn search(e: &mut Engine, m: &Rc<Model>, mut look: impl FnMut(&Tree)) -> Tree {
-    let mut t = e.plant(m, e.rules.whole_set).unwrap();
+fn search(e: &mut Engine, m: &Rc<Model>, look: impl FnMut(&Tree)) -> Tree {
+    let whole_set = e.rules.whole_set;
+    follow(e, m, whole_set, look)
+}
+
+fn follow(e: &mut Engine, m: &Rc<Model>, whole_set: bool, mut look: impl FnMut(&Tree)) -> Tree {
+    let mut t = e.plant(m, whole_set).unwrap();
     look(&t);
     while !e.ended(&t).unwrap() {
         let before = t.nodes.len();
@@ -162,6 +167,19 @@ fn search(e: &mut Engine, m: &Rc<Model>, mut look: impl FnMut(&Tree)) -> Tree {
     }
     e.finish(&t);
     t
+}
+
+/// What the bounds of a root prove, written a second time and without the allowance for rounding: one best action, the set of best actions.
+fn proves(q: &[(f64, f64)], whole_set: bool) -> bool {
+    let over = |b: usize| (0..q.len()).filter(|&a| a != b).all(|a| q[b].0 >= q[a].1);
+    if !whole_set {
+        return (0..q.len()).any(over);
+    }
+    let least = q.iter().map(|x| x.0).fold(f64::NEG_INFINITY, max);
+    let most = q.iter().map(|x| x.1).fold(f64::NEG_INFINITY, max);
+    let below = |a: usize| q[a].1 < least - 2e-9 * max(1.0, max(least.abs(), most.abs()));
+    let kept: Vec<usize> = (0..q.len()).filter(|&a| !below(a)).collect();
+    kept.len() == 1 || kept.iter().all(|&a| q[a].0 >= most)
 }
 
 /// The actions within the tie tolerance of the best.
@@ -226,7 +244,11 @@ fn check(case: &Case, methods: &[&str], deep: bool) -> bool {
             rows.insert(method, e.spent);
             continue;
         }
+        let early = e.rules.early;
+        let mut proven = false;
         let t = search(&mut e, &start, |t| {
+            assert!(!(early && proven), "{what}: round {} came after the proof", t.rounds);
+            proven = proves(&t.nodes[0].q, t.whole_set);
             for a in 0..q.len() {
                 assert!(inside(q[a], t.nodes[0].q[a]), "{what}: round {}: value {} of action {a} outside {:?}", t.rounds, q[a], t.nodes[0].q[a]);
                 assert!(!(t.nodes[0].dropped[a] && best[a]), "{what}: round {}: a best action was dropped: {q:?}", t.rounds);
@@ -236,9 +258,12 @@ fn check(case: &Case, methods: &[&str], deep: bool) -> bool {
         assert_eq!(e.spent, e.work.iter().flat_map(|w| w.rows).sum::<u64>());
         let root = &t.nodes[0];
         let (certain, plausible) = plausible_sets(&root.q, TIE_TOLERANCE, e.plans[0].rounding).unwrap();
-        let leader = argmax(root.q.iter().map(|x| x.0)).unwrap();
+        let leader = leader(&root.q);
         assert!(best[leader], "{what}: the leader {leader} is not a best action of {q:?}");
-        if e.rules.whole_set {
+        if early {
+            let slack = 2e-9 * max(1.0, root.q[leader].0.abs());
+            assert!((0..q.len()).all(|a| a == leader || root.q[a].1 <= root.q[leader].0 + slack), "{what}: an end without a proof: {:?}", root.q);
+        } else if e.rules.whole_set {
             assert!(certain == plausible || root.solved, "{what}: an end without a proof");
             assert_eq!(plausible, best, "{what}: the set of best actions of {q:?} from {:?}", root.q);
         } else {
@@ -254,6 +279,12 @@ fn check(case: &Case, methods: &[&str], deep: bool) -> bool {
             }
         }
         check_laws(&mut e, &t, &mut exact, &what, deep);
+    }
+    // The early ends cut a search short and change nothing else.
+    for (early, late) in [("bb-early", "bb-repeat"), ("bb-early-sequences", "bb"), ("hsvi-early", "hsvi")] {
+        if let (Some(x), Some(y)) = (rows.get(early), rows.get(late)) {
+            assert!(x <= y, "{}: {early} needs {x} products, {late} {y}", case.name);
+        }
     }
     if deep && methods.contains(&"bb") && whole_tree(&mut exact, &m, case.horizon).0 < 100_000 {
         check_without_dropping(case, &mut exact, &m, &q, rows["bb"]);
@@ -300,7 +331,11 @@ fn check_laws(e: &mut Engine, t: &Tree, exact: &mut Exact, what: &str, deep: boo
             let start = e.plant(other, true).unwrap();
             let level = other.frame.level;
             if e.ended(&start).unwrap() && !start.nodes[0].opened.contains(&true) { again[level].0 += 1 } else { again[level].1 += 1 }
-            let tree = e.search(other, true).unwrap();
+            let (early, mut proven) = (e.rules.early, false);
+            let tree = follow(e, other, true, |t| {
+                assert!(!(early && proven), "{what}: round {} at a model of j came after the proof", t.rounds);
+                proven = proves(&t.nodes[0].q, true);
+            });
             tree.nodes.iter().for_each(|h| check_history(h, exact, what));
         }
     }
@@ -530,6 +565,56 @@ fn order_of_the_steps_in_the_published_example() {
     assert!(b0.solved && (b0.lo, b0.hi) == (236.0, 236.0));
 }
 
+/// The ends at given bounds: what they prove for one best action of i and for the set of best actions of a model.
+#[test]
+fn ends_at_given_bounds() {
+    let physics = variants::physics("tiger-joint-v1").unwrap();
+    // Bounds of three actions; does the published end, does the early end, for one action and for the set?
+    for (q, one, set) in [
+        ([(1.0, 9.0), (0.0, 0.5), (0.0, 1.0)], true, false),
+        ([(1.0, 9.0), (0.0, 0.5), (0.0, 0.9)], true, true),
+        ([(1.0, 9.0), (0.0, 1.1), (0.0, 0.9)], false, false),
+        ([(1.0, 9.0), (0.0, 0.9), (0.0, 1.1)], false, false),
+        ([(5.0, 5.0), (5.0, 5.0), (0.0, 1.0)], true, true),
+        ([(5.0, 5.0), (4.0, 5.0), (0.0, 1.0)], true, false),
+        ([(5.0, 5.0), (5.0, 6.0), (0.0, 1.0)], true, false),
+        ([(5.0, 5.0), (4.0, 5.0 - 5e-10), (0.0, 1.0)], true, false),
+        ([(5.0, 5.0), (4.0, 5.0 - 5e-8), (0.0, 1.0)], true, true),
+        ([(5.0, 5.0), (5.0 - 5e-10, 5.0 - 5e-10), (0.0, 1.0)], true, true),
+        ([(2.0, 3.0), (2.0, 3.0), (2.0, 3.0)], false, false),
+    ] {
+        for method in ["bb-early", "bb-repeat"] {
+            let e = Engine::new(physics.clone(), 2, 3, Rules::named(method).unwrap(), u64::MAX);
+            for whole_set in [false, true] {
+                let mut root = History {
+                    model: build(&physics, 2),
+                    r: 3,
+                    lo: f64::NEG_INFINITY,
+                    hi: f64::INFINITY,
+                    q: q.to_vec(),
+                    dropped: vec![false; 3],
+                    solved: false,
+                    branches: vec![],
+                    opened: vec![false; 3],
+                    complete: vec![false; 3],
+                };
+                e.drop(&e.plans[0], &mut root).unwrap();
+                e.close(&e.plans[0], &mut root).unwrap();
+                let closed = root.solved;
+                let end = e.ended(&Tree { nodes: vec![root], whole_set, rounds: 1 }).unwrap();
+                let expected = match (method, whole_set) {
+                    ("bb-early", false) => one,
+                    ("bb-early", true) => set,
+                    // As published: the value is closed; for the set all that may be best is closed too.
+                    (_, false) => closed,
+                    _ => closed && set,
+                };
+                assert_eq!(end, expected, "{method}, whole set {whole_set}: {q:?}");
+            }
+        }
+    }
+}
+
 /// The tables bound every value of every history with rewards of both signs, for each action of one's own; the printed ones do so only after the
 /// smallest reward has been taken off every step.
 #[test]
@@ -745,7 +830,7 @@ fn traces_follow_the_search() {
     for (name, level, horizon, steps) in [("tiger-joint-v2", 2, 3, 1), ("tiger-joint-v4", 3, 2, 0), ("uav-v1", 2, 2, 1), ("rc-cap7-v3", 2, 7, 1)] {
         let physics = variants::physics(name).unwrap();
         for case in cases(name, &physics, level, horizon, steps, 2) {
-            for method in LADDER.iter().chain(&OTHERS[..4]) {
+            for method in LADDER.iter().chain(&OTHERS[..OTHERS.len() - 1]) {
                 let mut exact = Exact::new(physics.clone(), horizon, GAMMA, REFERENCE_BRANCHES, 1_000_000);
                 let (mut plain, m) = engine(&case, method);
                 let q = exact.q_values(&m, horizon).unwrap();
