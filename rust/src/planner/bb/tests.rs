@@ -1174,6 +1174,11 @@ fn listed_beliefs_are_refused() {
         std::fs::read_dir(&to).unwrap().map(|f| f.unwrap().path()).collect::<Vec<_>>()
     };
     let files = make(&free, "a");
+    // The same file without the exact values.
+    main(&words(format!("--make --no-values --domain tiger-joint-v1 --level 2 --horizon 2 --steps 1 --seed 1 --tries 9 --want 1 --known {free} --folder {}", folder.display()))).unwrap();
+    let whole: Map<String, J> = serde_json::from_str(&std::fs::read_to_string(&files[0]).unwrap()).unwrap();
+    let plain: Map<String, J> = serde_json::from_str(&std::fs::read_to_string(folder.join(files[0].file_name().unwrap())).unwrap()).unwrap();
+    assert!(whole.contains_key("q") && plain.iter().eq(whole.iter().filter(|x| x.0 != "q")), "{plain:?}");
     let file = files[0].display().to_string();
     let text = std::fs::read_to_string(&file).unwrap();
     let problem: Map<String, J> = serde_json::from_str(&text).unwrap();

@@ -114,6 +114,7 @@ pub fn history(bank: &mut Exact, mut other: Rc<Model>, steps: usize, seed: i64) 
 
 /// `ipomcp search --make --domain NAME --level L --horizon H --steps N --seed FIRST --tries T --want W --known LIST --folder DIR`: tries the seeds
 /// in order and writes the first W different beliefs that are not in the list. A belief is looked up before i's problem at it is solved.
+/// `--no-values`: i's problem is not solved and the file has no field `q`; a decision on it cannot be scored. For histories beyond the exact solver.
 pub fn main(args: &Args) -> Result<(), String> {
     let known = Known::read(args)?;
     let name = args.get("domain").ok_or("--domain is required")?;
@@ -151,11 +152,13 @@ pub fn main(args: &Args) -> Result<(), String> {
             listed += 1;
             continue;
         }
-        let q = bank.q_values(&agent, horizon).map_err(failed)?;
         let history: Vec<J> = taken.iter().map(|&(a, o)| json!([physics.action_name(0, a), physics.obs_value(o).to_json()])).collect();
-        let values: Map<String, J> = q.iter().enumerate().map(|(a, &x)| (physics.action_name(0, a).to_string(), J::from(x))).collect();
-        let row = json!({"domain": name, "level": level, "horizon": horizon, "seed": seed, "steps": steps, "history": history, "q": values,
-                         "support": b.mass.len(), "digest": digest});
+        let mut row = json!({"domain": name, "level": level, "horizon": horizon, "seed": seed, "steps": steps, "history": history});
+        if !args.has("no-values") {
+            let q = bank.q_values(&agent, horizon).map_err(failed)?;
+            row["q"] = q.iter().enumerate().map(|(a, &x)| (physics.action_name(0, a).to_string(), J::from(x))).collect::<Map<String, J>>().into();
+        }
+        (row["support"], row["digest"]) = (J::from(b.mass.len()), J::from(digest));
         let path = folder.join(format!("m_{name}_l{level}_h{horizon}_s{steps}_{seed}.json"));
         std::fs::write(&path, format!("{row}\n")).map_err(|e| format!("{}: {e}", path.display()))?;
         written += 1;
