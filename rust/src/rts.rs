@@ -28,7 +28,8 @@ pub struct Rts {
     seed: i64,
     /// The exact level-1 solver; its filter is the published filter's exact inner filter.
     exact: Exact,
-    updates: FxHashMap<Key, Rc<belief::Belief>>,
+    /// The updated belief joined with its owner's frame, one model for each update: many particles ask for the same few again and again.
+    updates: FxHashMap<Key, Rc<Model>>,
     policies: FxHashMap<u32, Rc<[(usize, f64)]>>,
     rewards: FxHashMap<u32, Rc<[f64]>>,
     /// `SolverBank.ordered_mass`: the canonical order of a belief's atoms, computed once per object. The indices hold for the object they were
@@ -183,19 +184,20 @@ impl Rts {
         }))
     }
 
-    /// `filter.update(model, action, observation, terminal=...).belief`: no decision reads the evidence, so none is summed for a sampled update.
-    pub fn update(&mut self, model: &Rc<Model>, action: usize, observation: u32, terminal: Option<bool>) -> Result<Rc<belief::Belief>, Error> {
+    /// The model with the belief of `filter.update(model, action, observation, terminal=...)`: no decision reads the evidence, so none is summed for a sampled update.
+    pub fn update(&mut self, model: &Rc<Model>, action: usize, observation: u32, terminal: Option<bool>) -> Result<Rc<Model>, Error> {
         let key = (model.cid, action as u32, observation, terminal_code(terminal));
-        if let Some(p) = self.updates.get(&key) {
-            return Ok(p.clone());
+        if let Some(updated) = self.updates.get(&key) {
+            return Ok(updated.clone());
         }
         let posterior = if model.frame.level == 1 {
             belief::update(&mut self.exact, model, action, observation, terminal)?.belief
         } else {
             self.published_update(model, action, observation, terminal)?
         };
-        self.updates.insert(key, posterior.clone());
-        Ok(posterior)
+        let updated = belief::model(&model.frame, Some(posterior));
+        self.updates.insert(key, updated.clone());
+        Ok(updated)
     }
 
     fn published_update(&mut self, model: &Rc<Model>, action: usize, observation: u32, terminal: Option<bool>) -> Result<Rc<belief::Belief>, Error> {
@@ -268,7 +270,9 @@ impl Rts {
                     Err(Error::Unsupported(_)) => continue,
                     Err(e) => return Err(e),
                 };
-                rows.push((following, belief::model(&opponent.frame, Some(nested)), weight * p_private));
+                #[cfg(test)]
+                crate::tests::nested((opponent.cid, other_action, private), &nested);
+                rows.push((following, nested, weight * p_private));
             }
         }
         if rows.is_empty() {
@@ -396,8 +400,7 @@ impl Rts {
         let law = self.observation_law(model, action, &chosen)?;
         let mut total = 0.0;
         for observation in chosen {
-            let updated = self.update(model, action, observation, Some(false))?;
-            let successor = belief::model(&model.frame, Some(updated));
+            let successor = self.update(model, action, observation, Some(false))?;
             let q = self.q_values(&successor, remaining - 1, rng)?;
             let mut best = q[0];
             for &v in &q[1..] {
@@ -518,7 +521,7 @@ pub fn decide(problem: &Problem, args: &Args) -> Result<Map<String, J>, String> 
     let started = cpu_seconds();
     for &(action, observation) in &problem.history {
         match rts.update(&model, action, observation, Some(false)) {
-            Ok(updated) => model = belief::model(&model.frame, Some(updated)),
+            Ok(updated) => model = updated,
             Err(e) => return phase_failure(&mut row, e, "updates", started),
         }
     }
@@ -545,7 +548,8 @@ pub fn decide(problem: &Problem, args: &Args) -> Result<Map<String, J>, String> 
 
 #[cfg(test)]
 mod tests {
-    use crate::tests::{made, replayed, MADE};
+    use super::*;
+    use crate::tests::{made, nested_models, replayed, start_counting, MADE};
 
     #[test]
     fn a_cold_start_empties_every_store() {
@@ -555,6 +559,49 @@ mod tests {
             assert!([rts.updates.len(), rts.policies.len(), rts.rewards.len(), rts.orders.len()].iter().all(|&n| n > 0), "{case:?}");
             rts.forget();
             assert_eq!([rts.updates.len(), rts.policies.len(), rts.rewards.len(), rts.orders.len()], [0; 4], "{case:?}");
+        }
+    }
+
+    /// Many particles ask for one nested update: each gets the one model that the store holds, and none is joined again.
+    #[test]
+    fn an_update_makes_its_model_once() {
+        for (case, particles) in [(("tiger-joint", 4, 2, 970001, 2), 64), (("uav", 3, 2, 970201, 2), 512)] {
+            let (mut rts, model) = replayed(&made(case), 1, particles).unwrap();
+            start_counting();
+            rts.values(&model).unwrap();
+            let (rows, updates, objects) = nested_models();
+            println!("{case:?}: {rows} rows, {updates} nested updates, {objects} models");
+            assert!(rows > 5 * updates && objects == updates, "{case:?}: {rows} rows, {updates} nested updates, {objects} models");
+        }
+    }
+
+    /// One belief held by an agent of level 2 and by one of level 3: the updated belief is the same, and each gets it in a frame of its own.
+    #[test]
+    fn an_update_keeps_the_frame_of_the_model_that_asked() {
+        for case in [("tiger-joint", 4, 2, 970001, 2), ("uav", 3, 2, 970201, 2)] {
+            let (mut rts, model) = replayed(&made(case), 4, 64).unwrap();
+            let physics = model.frame.physics.clone();
+            let mut j = model.belief.as_ref().unwrap().mass[0].1.clone();
+            while j.frame.level > 2 {
+                j = j.belief.as_ref().unwrap().mass[0].1.clone();
+            }
+            assert_eq!(j.frame.level, 2);
+            let holders = [2, 3].map(|level| belief::model(&belief::frame(j.frame.agent, level, &physics), j.belief.clone()));
+            let observations = physics.all_observations(j.frame.agent);
+            let asked: Vec<(usize, u32)> = (0..physics.n_actions(j.frame.agent)).flat_map(|a| observations.iter().map(move |&o| (a, o))).collect();
+            let mut compared = 0;
+            for round in 0..2 {
+                for &(action, o) in &asked {
+                    let [Ok(low), Ok(high)] = holders.each_ref().map(|holder| rts.update(holder, action, o, Some(false))) else { continue };
+                    for (updated, holder) in [(&low, &holders[0]), (&high, &holders[1])] {
+                        assert!(Rc::ptr_eq(&updated.frame, &holder.frame), "{case:?}, round {round}: a model in the frame of another");
+                        assert_eq!(updated.cid, belief::model(&holder.frame, updated.belief.clone()).cid);
+                    }
+                    assert_eq!(low.belief.as_ref().unwrap().cid, high.belief.as_ref().unwrap().cid, "{case:?}");
+                    compared += 1;
+                }
+            }
+            assert!(compared > 4, "{case:?}: {compared}");
         }
     }
 }

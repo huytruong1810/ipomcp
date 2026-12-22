@@ -3,7 +3,7 @@
 
 use std::any::Any;
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use serde_json::{Map, Value as J};
@@ -34,6 +34,10 @@ struct Seen {
     /// By outcome of a transition (its address) and agent: how often it was asked whether the observation has more than one possible value, and
     /// how often the law was looked up for that.
     asked: HashMap<(usize, usize), [usize; 2]>,
+    /// The rows of the particle updates that hold an updated model of the other agent; and for each such update (the model before it, the
+    /// action, the observation) the addresses of the models that the rows hold.
+    rows: usize,
+    nested: HashMap<(u32, usize, u32), HashSet<usize>>,
 }
 
 thread_local! {
@@ -85,6 +89,19 @@ pub fn asked(outcome: &Trans, agent: usize, looked_up: bool) {
         times[0] += 1;
         times[1] += looked_up as usize;
     });
+}
+
+/// A row of a particle update holds this model, the one after the nested update KEY.
+pub fn nested(key: (u32, usize, u32), model: &Rc<Model>) {
+    SEEN.with_borrow_mut(|seen| {
+        seen.rows += 1;
+        seen.nested.entry(key).or_default().insert(Rc::as_ptr(model) as usize);
+    });
+}
+
+/// The rows, the nested updates behind them, and the model objects that the rows held.
+pub fn nested_models() -> (usize, usize, usize) {
+    SEEN.with_borrow(|seen| (seen.rows, seen.nested.len(), seen.nested.values().map(HashSet::len).sum()))
 }
 
 /// Asked by `forget_laws`: whether this thread keeps the model's tables, as the program did before.
@@ -157,8 +174,7 @@ pub fn replayed(problem: &Map<String, J>, samples: usize, particles: usize) -> O
     let mut rts = Rts::new(problem.physics.clone(), problem.horizon, samples, particles, 5, 200_000);
     let mut model = rts::build(&rts, &problem.physics, problem.level).unwrap();
     for &(action, observation) in &problem.history {
-        let updated = rts.update(&model, action, observation, Some(false)).ok()?;
-        model = belief::model(&model.frame, Some(updated));
+        model = rts.update(&model, action, observation, Some(false)).ok()?;
     }
     Some((rts, model))
 }
@@ -282,7 +298,7 @@ fn tiger_level_3(samples: usize, particles: usize, horizon: usize) -> (Rts, Rc<M
     let mut later = Vec::new();
     for &o in physics.all_observations(1).iter() {
         if let Ok(updated) = rts.update(&j, listen, o, Some(false)) {
-            later.push(belief::model(&j.frame, Some(updated)));
+            later.push(updated);
         }
     }
     assert!(later.len() >= 2);
