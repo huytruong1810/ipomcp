@@ -425,7 +425,9 @@ impl Minds {
         };
         if let Some(belief) = self.telling(agent, id, &corner) {
             let (side, counts) = (&mut self.side[agent], &mut self.counts);
-            if !self.floor[agent].solve(side, counts, &self.config, self.narrow[agent], belief) {
+            if self.floor[agent].solve(side, counts, &self.config, self.narrow[agent], belief) {
+                self.hear(agent, belief);
+            } else {
                 // Nothing more is to be learned.
                 self.cells[agent].cells[id].small = true;
                 self.items[x as usize].version += 1;
@@ -434,6 +436,16 @@ impl Minds {
         }
         self.judge_all(agent);
         Ok(())
+    }
+
+    /// The problem at this belief was solved for a cell. If it is that of a single model as well, the model is settled.
+    fn hear(&mut self, agent: usize, belief: u32) {
+        let Some(&x) = self.points[agent].get(&belief) else { return };
+        let Kind::Point { point, .. } = self.items[x as usize].kind else { return };
+        if !self.items[x as usize].done {
+            let v = self.floor[agent].verdict(self.gamma, &mut self.counts, point, self.rounding[agent]);
+            self.learn(x, v);
+        }
     }
 
     /// Every open cell is judged again with what is known now.
