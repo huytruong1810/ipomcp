@@ -171,9 +171,9 @@ impl Minds {
                 k
             }
         };
-        let Item { done, version, .. } = self.items[item as usize];
+        let Item { done, version, possible, .. } = self.items[item as usize];
         if !done {
-            let place = t.places.entry(item).or_insert_with(|| Place { version, r: usize::MAX, ..Place::default() });
+            let place = t.places.entry(item).or_insert_with(|| Place { version, possible, r: usize::MAX, ..Place::default() });
             if std::mem::take(&mut place.r) > 0 {
                 t.apart.push(item);
             }

@@ -82,7 +82,7 @@ impl Minds {
         (t.again, t.news, t.plans) = Default::default();
         self.settle(t)?;
         for e in 0..t.nodes[0].entries.len() {
-            self.refresh(t, 0, e, all, all);
+            self.refresh(t, 0, e, all, all, 0);
         }
         self.anew(t);
         let may = loop {

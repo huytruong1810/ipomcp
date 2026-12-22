@@ -4,7 +4,7 @@
 /// that are in it and not on what came and went: one that stays the same need not be touched.
 ///
 /// The list stays short, because each number in it is what rounding takes from the one before and so lies 53 binary places lower: two numbers for
-/// parts whose sizes differ by less than a factor of 10^12, three up to 10^24. A change reads the whole list, and all that is read is counted.
+/// parts whose sizes differ by less than a factor of 10^12, three up to 10^24. A change reads the whole list, and that is counted.
 #[derive(Clone, Debug, Default)]
 pub struct Sum {
     /// The largest first, up to the first 0.
@@ -39,10 +39,10 @@ fn joined(old: &[f64], v: f64, rest: &mut [f64], mut put: impl FnMut(f64)) {
 }
 
 impl Sum {
-    /// How many numbers were read, the new one among them.
+    /// How many numbers of the list were read.
     pub fn add(&mut self, v: f64) -> usize {
         let old = self.parts();
-        let read = 1 + old.len();
+        let read = old.len();
         if old.len() < self.few.len() {
             let (mut few, mut kept) = ([0.0; 4], 0);
             joined(old, v, &mut [0.0; 4][..old.len()], |x| {
@@ -51,7 +51,7 @@ impl Sum {
             });
             (self.few, self.many) = (few, Box::default());
         } else {
-            let mut list = Vec::with_capacity(read);
+            let mut list = Vec::with_capacity(read + 1);
             joined(old, v, &mut vec![0.0; old.len()], |x| list.push(x));
             let few = list.len() <= self.few.len();
             self.few = std::array::from_fn(|k| if few { list.get(k).copied().unwrap_or(0.0) } else { 0.0 });
@@ -62,6 +62,16 @@ impl Sum {
 
     pub fn take(&mut self, v: f64) -> usize {
         self.add(-v)
+    }
+
+    /// The part `old` is `new` from now on: at one reading of the list.
+    pub fn change(&mut self, old: f64, new: f64) -> usize {
+        let (more, lost) = both(new, -old);
+        let read = self.add(more);
+        if lost != 0.0 {
+            self.add(lost);
+        }
+        read
     }
 
     /// The numbers that are kept.
@@ -117,12 +127,17 @@ mod tests {
             let (mut sum, mut parts) = (Sum::default(), Vec::new());
             assert_eq!(sum.value(), 0.0);
             for _ in 0..rng.choice(60) + 2 {
-                if parts.is_empty() || rng.choice(3) > 0 {
-                    parts.push(number(&mut rng));
-                    sum.add(parts[parts.len() - 1]);
-                } else {
-                    let k = rng.choice(parts.len());
-                    sum.take(parts.swap_remove(k));
+                let k = rng.choice(parts.len().max(1));
+                match rng.choice(5) {
+                    0 if !parts.is_empty() => _ = sum.take(parts.swap_remove(k)),
+                    1 if !parts.is_empty() => {
+                        let old = std::mem::replace(&mut parts[k], number(&mut rng));
+                        sum.change(old, parts[k]);
+                    }
+                    _ => {
+                        parts.push(number(&mut rng));
+                        sum.add(parts[parts.len() - 1]);
+                    }
                 }
                 assert_eq!(sum.value().to_bits(), fsum(parts.iter().copied()).to_bits());
                 most[round % 4] = most[round % 4].max(sum.parts().len());

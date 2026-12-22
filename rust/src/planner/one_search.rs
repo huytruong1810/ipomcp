@@ -570,7 +570,7 @@ impl Minds {
         if self.config.shared
             && let Item { done: true, kind: Kind::Point { point, .. }, .. } = self.items[x as usize]
         {
-            self.floor[agent].keep(&mut self.side[agent], &mut self.counts, &self.config, self.narrow[agent], point);
+            self.floor[agent].keep(&mut self.side[agent], &mut self.counts, self.narrow[agent], point);
         }
         Ok(())
     }
@@ -584,7 +584,7 @@ impl Minds {
         if item.done || !self.floor[agent].refresh(self.gamma, &mut self.counts, point) {
             return false;
         }
-        let v = self.floor[agent].verdict(self.gamma, &mut self.counts, point, self.rounding[agent]);
+        let v = self.floor[agent].judge(point, self.rounding[agent]);
         self.learn(x, v);
         self.items[x as usize].version != version
     }
