@@ -52,8 +52,9 @@ pub const NOW: usize = 0;
 #[derive(Clone)]
 struct Return {
     value: f64,
-    /// `Act::changed` when it was computed.
+    /// `Act::changed` when it was computed, and when the value became what it is.
     at: u32,
+    since: u32,
     /// The part behind each own observation: (its place in `Act::kids`, the policy of the history there when the part was computed, part).
     parts: Box<[(u32, u32, f64)]>,
 }
@@ -75,6 +76,8 @@ pub struct Act {
     /// By (state, the other's action now); and the name of the policy that was the last to change behind this action.
     returns: FxHashMap<(u32, u8), Return>,
     changed: u32,
+    /// `changed` when what waits here was charged with the policy; None before the first time.
+    charged: Option<u32>,
     /// Lower and upper value of the mass that went on.
     pub went: (f64, f64),
     /// The widest open part at one place in the plan that begins here; at the root without the items that wait there.
@@ -92,6 +95,10 @@ pub struct Node {
     pub entries: Vec<Entry>,
     /// The entry of an item.
     at: FxHashMap<u32, u32>,
+    /// By state the entries with mass there, in ascending order; made when the policy behind an action has to be charged for the first time. And
+    /// the entries that have come or have got more mass since what waits here was charged.
+    held: Option<FxHashMap<u32, Vec<u32>>>,
+    fresh: Vec<u32>,
     /// By entry, as `Minds::refresh` left them: whether its item is open; the ends of its part in the value of each own action, `[2 * n * e + a]`
     /// the lower ones and `[2 * n * e + n + a]` the upper ones; and at the root, for an open item, the lower ends of its part in the difference
     /// of the own actions x and b, `[n * n * e + n * x + b]`.
@@ -130,6 +137,8 @@ impl Node {
             whole: None,
             entries: Vec::new(),
             at: FxHashMap::default(),
+            held: None,
+            fresh: Vec::new(),
             open: Vec::new(),
             ends: Vec::new(),
             gaps: Vec::new(),
@@ -147,6 +156,16 @@ impl Node {
             renew: 0,
             moved: 0,
             worst: FxHashMap::default(),
+        }
+    }
+
+    /// Entry `e` has mass at these states.
+    fn hold(held: &mut FxHashMap<u32, Vec<u32>>, e: u32, mass: &[(u32, f64)]) {
+        for &(s, _) in mass {
+            let entries = held.entry(s).or_default();
+            if let Err(k) = entries.binary_search(&e) {
+                entries.insert(k, e);
+            }
         }
     }
 
@@ -395,7 +414,19 @@ impl Minds {
             }
         }
         self.counts.lookups[t.level] += (mass.len() * own * others * if node.r == 1 { 1 } else { 2 }) as u64;
-        match node.at.get(&item).copied().filter(|&e| node.entries[e as usize].passed == 0) {
+        let there = node.at.get(&item).copied().filter(|&e| node.entries[e as usize].passed == 0);
+        let opened = (0..own).filter(|&a| node.acts[a].opened).fold(0, |m, a| m | 1 << a);
+        if opened != 0 {
+            // Under an opened action the lower end belongs to the policy below it, not to the table.
+            let e = there.unwrap_or(node.entries.len() as u32);
+            node.fresh.push(e);
+            node.renew |= opened;
+            if let Some(held) = &mut node.held {
+                self.counts.reads[t.level] += mass.len() as u64;
+                Node::hold(held, e, &mass);
+            }
+        }
+        match there {
             Some(e) => {
                 let entry = &mut node.entries[e as usize];
                 self.counts.reads[t.level] += entry.mass.len() as u64;
@@ -417,9 +448,6 @@ impl Minds {
                 }
             }
         }
-        // Under an opened action the lower end belongs to the policy below it, not to the table.
-        let opened = (0..own).filter(|&a| t.nodes[n as usize].acts[a].opened).fold(0, |m, a| m | 1 << a);
-        t.nodes[n as usize].renew |= opened;
         Self::mark(t, n, (1 << own) - 1);
         Ok(())
     }
@@ -643,7 +671,7 @@ impl Minds {
     fn split(&mut self, t: &mut Tree, n: u32, from: Way) -> u32 {
         let copy = t.nodes.len() as u32;
         let mut node = t.nodes[n as usize].clone();
-        (node.above, node.whole, node.dirty) = (vec![from], None, 0);
+        (node.above, node.whole, node.dirty, node.held) = (vec![from], None, 0, None);
         for (a, act) in node.acts.iter().enumerate() {
             act.kids.iter().enumerate().for_each(|(k, x)| t.nodes[x.1 as usize].above.push((copy, a, k)));
         }
@@ -701,6 +729,7 @@ impl Minds {
             return known.value;
         }
         let event = self.side[t.agent].event(s, a, b);
+        let before = known.map(|known| (known.value.to_bits(), known.since));
         let mut parts = match known {
             Some(known) => known.parts.clone(),
             None => {
@@ -739,7 +768,8 @@ impl Minds {
         }
         let value = event.reward + self.gamma * parts.iter().map(|p| p.2).sum::<f64>();
         // A history that only waiting mass can reach may just have been made.
-        t.nodes[n as usize].acts[a].returns.insert(key, Return { value, at: changed, parts });
+        let since = before.filter(|before| before.0 == value.to_bits()).map_or(changed, |before| before.1);
+        t.nodes[n as usize].acts[a].returns.insert(key, Return { value, at: changed, since, parts });
         value
     }
 
@@ -858,6 +888,7 @@ impl Minds {
             for a in bits(renew) {
                 self.renew(t, n, a);
             }
+            t.nodes[n as usize].fresh.clear();
             for a in bits(dirty) {
                 self.evaluate(t, n, a);
             }
@@ -905,25 +936,68 @@ impl Minds {
         }
     }
 
-    /// What waits under the opened action `a` is charged with the policy that is used now.
+    /// What waits under the opened action `a` is charged with the policy that is used now. The policy's return depends on the state and on the
+    /// other's action alone, and most returns stay what they were when the policy changes somewhere below: only the masses at a state with
+    /// another return are multiplied again, and those that have come since.
     fn renew(&mut self, t: &mut Tree, n: u32, a: usize) {
         let others = self.side[t.agent].others;
-        self.counts.reads[t.level] += t.nodes[n as usize].entries.len() as u64;
-        for e in 0..t.nodes[n as usize].entries.len() {
+        let node = &mut t.nodes[n as usize];
+        let changed = node.acts[a].changed;
+        let charged = node.acts[a].charged.replace(changed);
+        let mut read = node.entries.len() + node.fresh.len();
+        // By entry the other's actions with another return.
+        let mut which = vec![0u32; node.entries.len()];
+        node.fresh.iter().for_each(|&e| which[e as usize] = u32::MAX);
+        if charged != Some(changed) {
+            let held = node.held.take().unwrap_or_else(|| {
+                let mut held = FxHashMap::default();
+                node.entries.iter().enumerate().for_each(|(e, entry)| Node::hold(&mut held, e as u32, &entry.mass));
+                read += node.entries.iter().map(|entry| entry.mass.len()).sum::<usize>();
+                held
+            });
+            // What the agent does behind an observation that only waiting mass can cause is fixed for the first state that asks, so the returns are
+            // asked for in the order of the entries: (entry, the other's action, state).
+            let mut asks: Vec<(u32, usize, u32)> = Vec::new();
+            for (&s, entries) in &held {
+                let mut asked = 0;
+                for &e in entries {
+                    let entry = &node.entries[e as usize];
+                    let possible = if entry.passed >> a & 1 == 1 { 0 } else { self.items[entry.item as usize].possible };
+                    read += 1;
+                    asks.extend(bits(possible & !asked).map(|b| (e, b, s)));
+                    asked |= possible;
+                    if asked == (1 << others) - 1 {
+                        break;
+                    }
+                }
+            }
+            asks.sort_unstable();
+            for (_, b, s) in asks {
+                self.returns(t, n, a, s, b);
+                read += 1;
+                if charged.is_none_or(|at| t.nodes[n as usize].acts[a].returns[&(s, b as u8)].since > at) {
+                    read += held[&s].len();
+                    held[&s].iter().for_each(|&e| which[e as usize] |= 1 << b);
+                }
+            }
+            t.nodes[n as usize].held = Some(held);
+        }
+        self.counts.reads[t.level] += read as u64;
+        for (e, actions) in which.into_iter().enumerate() {
             let entry = &mut t.nodes[n as usize].entries[e];
             if entry.passed >> a & 1 == 1 {
                 continue;
             }
             let possible = self.items[entry.item as usize].possible;
             let mass = std::mem::take(&mut entry.mass);
-            for b in bits(possible) {
+            for b in bits(possible & actions) {
                 let mut sum = 0.0;
                 for &(s, w) in &mass {
                     sum += w * self.returns(t, n, a, s, b);
                 }
                 t.nodes[n as usize].entries[e].lo[a * others + b] = sum;
+                self.counts.lookups[t.level] += mass.len() as u64;
             }
-            self.counts.lookups[t.level] += mass.len() as u64 * possible.count_ones() as u64;
             t.nodes[n as usize].entries[e].mass = mass;
             self.refresh(t, n, e, 1 << a, 0);
         }
@@ -1336,6 +1410,15 @@ impl Minds {
             let settled = |a: usize| node.entries.iter().zip(&node.open).filter(|e| !*e.1 && e.0.passed >> a & 1 == 0).count() as u32;
             if (0..own).any(|a| node.settled[a] != settled(a)) || node.unsettled != node.open.iter().filter(|&&o| o).count() as u32 {
                 return Err(format!("history {n}: {:?} settled and {} open entries are counted", node.settled, node.unsettled));
+            }
+            for (a, entry) in (0..own).filter(|&a| node.acts[a].opened).flat_map(|a| node.entries.iter().map(move |entry| (a, entry))).filter(|x| x.1.passed >> x.0 & 1 == 0) {
+                let charge = |s: u32, b: usize| node.acts[a].returns.get(&(s, b as u8)).filter(|known| known.at == node.acts[a].changed).map_or(f64::NAN, |known| known.value);
+                for b in bits(self.items[entry.item as usize].possible) {
+                    let (kept, new) = (entry.lo[a * entry.lo.len() / own + b], entry.mass.iter().fold(0.0, |sum, &(s, w)| sum + w * charge(s, b)));
+                    if kept.to_bits() != new.to_bits() {
+                        return Err(format!("history {n}: item {} is charged with {kept} under action {a} when it plays {b}, and with {new} after a new start", entry.item));
+                    }
+                }
             }
         }
         t.past.check()?;
