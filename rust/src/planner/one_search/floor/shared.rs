@@ -65,7 +65,8 @@ impl Floor {
         let known = shared.solved.len();
         let v = shared.open.get(&point).filter(|x| x.1 < known).cloned().map(|(table, asked)| {
             let ask: Vec<u32> = if asked == 0 { shared.order.clone() } else { (asked as u32..known as u32).collect() };
-            let mut v = self.verdict(point, rounding);
+            let mut v = self.verdict(counts, point, rounding);
+            counts.reads[1] += ask.len() as u64;
             for k in ask {
                 v = self.compare(&mut shared, side, counts, point, rounding, &table, k);
                 if v.possible == v.certain {
@@ -89,7 +90,7 @@ impl Floor {
     #[allow(clippy::too_many_arguments)]
     fn compare(&mut self, shared: &mut Shared, side: &mut Side, counts: &mut Counts, point: u32, rounding: f64, table: &[f64], k: u32) -> Verdict {
         let belief = self.support(self.points[point as usize].belief);
-        let mut v = self.verdict(point, rounding);
+        let mut v = self.verdict(counts, point, rounding);
         let solved = &shared.solved[k as usize];
         let mut ratio = f64::INFINITY;
         for &(s, p) in solved.belief.iter() {
@@ -104,7 +105,7 @@ impl Floor {
                 self.points[point as usize].learn(y, f64::NEG_INFINITY, table[y] + ratio * solved.less[y]);
                 counts.asked[1] += 1;
             }
-            v = self.verdict(point, rounding);
+            v = self.verdict(counts, point, rounding);
         }
         for y in bits(v.possible) {
             if v.possible == v.certain {
@@ -116,7 +117,7 @@ impl Floor {
             }
             counts.asked[1] += belief.len() as u64;
             self.points[point as usize].learn(y, value, f64::INFINITY);
-            v = self.verdict(point, rounding);
+            v = self.verdict(counts, point, rounding);
         }
         v
     }
@@ -188,5 +189,30 @@ impl Floor {
         let value = average.reward + side.gamma * later;
         shared.returns.insert((point, a as u8, s), value);
         value
+    }
+
+    /// Every return that is kept is that of one plan: it is worked out again here from the actions that were fixed. How many there are.
+    #[cfg(test)]
+    pub fn check_plans(&self, side: &mut Side) -> Result<usize, String> {
+        let Some(shared) = &self.shared else { return Ok(0) };
+        for (&(point, a, s), &value) in &shared.returns {
+            let p = &self.points[point as usize];
+            let opening = self.beliefs[p.belief as usize].opened[a as usize].as_ref().unwrap();
+            let average = side.average(s, a as usize);
+            let mut later = 0.0;
+            for &(o, to, w) in average.rows.iter() {
+                let next = opening.by_observation.binary_search_by_key(&o, |x| x.0).ok().map(|k| self.at[&(opening.by_observation[k].1, p.r - 1)]);
+                let action = next.map_or_else(|| shared.excluded.get(&(point, a, o)), |next| shared.action.get(&next)).ok_or("a plan goes on where no action was fixed")?;
+                later += w * match next {
+                    Some(next) if shared.follows[&(next, *action)] => shared.returns[&(next, *action, to)],
+                    _ => side.known(p.r - 1, to)[*action as usize],
+                };
+            }
+            let plan = average.reward + side.gamma * later;
+            if (plan - value).abs() > 1e-9 * plan.abs().max(1.0) {
+                return Err(format!("the plan of point {point} and action {a} returns {plan} from state {s}, not {value}"));
+            }
+        }
+        Ok(shared.returns.len())
     }
 }

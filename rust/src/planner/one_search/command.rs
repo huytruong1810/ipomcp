@@ -26,11 +26,9 @@ use std::rc::Rc;
 
 use serde_json::{json, Map, Value as J};
 
-use super::tree::NOW;
 use super::{bits, replayed, Cap, Config, Counts, Minds, Order, Tree, LEVELS};
 use crate::belief::{self, Error, Model};
 use crate::exact::{self, Exact};
-use crate::num::max;
 use crate::physics::Physics;
 use crate::run::{cpu_seconds, loss, row_head, Args, Problem, GAMMA};
 
@@ -131,6 +129,8 @@ fn counts(c: &Counts, level: usize) -> Map<String, J> {
     let mut out = Map::new();
     out.insert("work".into(), J::from(c.work()));
     out.insert("products".into(), J::from(c.products()));
+    // What the searches read to choose, to sum up, to compare and to renew their plans, as far as it is no part of a product: no work.
+    out.insert("bookkeeping".into(), J::from(c.reads.iter().sum::<u64>()));
     for (kind, by_level) in kinds {
         out.insert(kind.into(), J::from(by_level[1..=level].to_vec()));
     }
@@ -140,27 +140,27 @@ fn counts(c: &Counts, level: usize) -> Map<String, J> {
 impl Minds {
     /// The models of the other agent that are not settled at the end: their number, and by step of agent i's lower policy the probability
     /// that the other agent then has one of them. "free" are those that may still take every action.
-    fn left_open(&self, t: &Tree) -> J {
+    fn left_open(&self, t: &Tree, leader: usize) -> J {
         let all = (1 << self.side[1 - t.agent].n) - 1;
         let models = self.items.iter().filter(|x| x.level + 1 == t.level && x.agent != t.agent && !x.done);
         let (open, free) = models.fold((0, 0), |(open, free), x| (open + 1, free + (x.possible == all) as u64));
         let mut by_step = vec![[0.0; 2]; self.horizon];
-        let (leader, whole) = (self.standing(t).0, t.reached.1);
-        for (n, _, weight) in Self::plan(t, leader, false, 1.0) {
-            let node = &t.nodes[n as usize];
-            for entry in &node.entries {
-                let item = &self.items[entry.item as usize];
-                if !item.done {
-                    // Of mass that waits in the past at most what the agent's observations since can leave of it.
-                    let mass = if entry.since == NOW { entry.mass.iter().map(|x| x.1).sum() } else { bits(item.possible).map(|k| entry.up[k]).fold(0.0, max) };
-                    let mass: f64 = weight * mass / whole;
-                    // What is open at one step stays open at all later ones.
-                    for later in &mut by_step[self.horizon - node.r..] {
-                        later[0] += mass;
-                        later[1] += if item.possible == all { mass } else { 0.0 };
-                    }
+        let whole = self.reach(t).1;
+        let mut found = |r: usize, item: u32, mass: f64| {
+            let item = &self.items[item as usize];
+            if !item.done {
+                // What is open at one step stays open at all later ones.
+                for later in &mut by_step[self.horizon - r..] {
+                    later[0] += mass / whole;
+                    later[1] += if item.possible == all { mass / whole } else { 0.0 };
                 }
             }
+        };
+        // Of mass that waits in the past at most what the agent's observations since can leave of it.
+        t.past.waiting().for_each(|late| found(self.horizon, late.item, late.ends[1]));
+        for (n, _, weight) in Self::plan(t, leader, false, 1.0) {
+            let node = &t.nodes[n as usize];
+            node.entries.iter().for_each(|entry| found(node.r, entry.item, weight * entry.mass.iter().map(|x| x.1).sum::<f64>()));
         }
         let column = |k: usize| by_step.iter().map(|x| x[k]).collect::<Vec<f64>>();
         json!({"models": open, "free_models": free, "probability_by_step": column(0), "free_probability_by_step": column(1)})
@@ -333,8 +333,7 @@ fn decision(minds: &mut Minds, problem: &Problem, model: &Model, args: &Args, bu
         Err(e) => return Err(e.to_string()),
     };
     let past = (minds.counts.products(), minds.counts.work());
-    let state = |minds: &Minds, tree: &Tree| {
-        let (leader, regret) = minds.standing(tree);
+    let state = |minds: &Minds, (leader, regret): (usize, f64)| {
         let mut line = Map::new();
         line.insert("returned_action".into(), J::from(action(leader)));
         line.insert("regret".into(), J::from(regret));
@@ -347,10 +346,12 @@ fn decision(minds: &mut Minds, problem: &Problem, model: &Model, args: &Args, bu
     let (mut trace, mut marked, mut reached) = (Vec::new(), Vec::new(), 0);
     let finished = minds.run(&mut tree, budget, |minds, tree| {
         if tracing {
-            trace.push(J::Object(state(minds, tree)));
+            let standing = minds.standing(tree);
+            trace.push(J::Object(state(minds, standing)));
         }
         while marks.get(reached).is_some_and(|&mark| minds.counts.work() >= mark) {
-            let mut line = state(minds, tree);
+            let standing = minds.standing(tree);
+            let mut line = state(minds, standing);
             line.insert("mark".into(), J::from(marks[reached]));
             marked.push(J::Object(line));
             reached += 1;
@@ -364,13 +365,14 @@ fn decision(minds: &mut Minds, problem: &Problem, model: &Model, args: &Args, bu
         Err(Error::Budget(what)) => format!("unfinished: {what}"),
         Err(e) => return Err(e.to_string()),
     };
-    let mut row = state(minds, &tree);
+    let standing = minds.last_standing(&mut tree);
+    let (leader, mut row) = (standing.0, state(minds, standing));
     let proven = !end.starts_with("unfinished");
     row.insert("proven".into(), J::Bool(proven));
     row.insert("end".into(), J::from(end));
     row.insert("best_actions".into(), names(tree.verdict.certain));
     row.insert("possible_actions".into(), names(tree.verdict.possible));
-    row.insert("loss".into(), loss(&*problem.physics, &[(minds.standing(&tree).0, 1.0)], &problem.q));
+    row.insert("loss".into(), loss(&*problem.physics, &[(leader, 1.0)], &problem.q));
     let made = minds.table_products();
     row.insert("table_products".into(), J::from([0, 1].map(|k| made[k] - tables[k]).to_vec()));
     if minds.config.shared {
@@ -380,7 +382,7 @@ fn decision(minds: &mut Minds, problem: &Problem, model: &Model, args: &Args, bu
     }
     // A search that was given up may have stopped in the middle of a step: then only what was proven before it is told, the leader, its regret
     // and the two sets above.
-    row.insert("open_at_the_end".into(), if proven { minds.left_open(&tree) } else { J::Null });
+    row.insert("open_at_the_end".into(), if proven { minds.left_open(&tree, leader) } else { J::Null });
     if from_start {
         row.insert("past_products".into(), J::from(past.0));
         row.insert("past_work".into(), J::from(past.1));

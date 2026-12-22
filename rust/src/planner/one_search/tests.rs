@@ -5,6 +5,7 @@
 
 use super::command::{known_digests, refuse_known};
 use super::*;
+use crate::num::argmax;
 use crate::belief::{self, Ctx};
 use crate::domains::{Joint, Native};
 use crate::exact::{build, Exact, REFERENCE_BRANCHES};
@@ -197,10 +198,10 @@ impl Judge {
     }
 
     /// Everything that the search claims now, `q` being the exact values of the root's actions and `scale` the probability of the past.
-    fn check(&mut self, minds: &Minds, t: &Tree, q: &[f64], scale: f64) -> Result<(), String> {
+    fn check(&mut self, minds: &mut Minds, t: &Tree, q: &[f64], scale: f64) -> Result<(), String> {
         self.learn_items(minds)?;
         let n = q.len();
-        let (least, most) = minds.reach(t);
+        let (least, most) = minds.late_afresh(t, None).0;
         if least > scale * (1.0 + 1e-9) || most < scale * (1.0 - 1e-9) {
             return Err(format!("the past has probability {scale}, not between {least} and {most}"));
         }
@@ -209,14 +210,16 @@ impl Judge {
         let eps = EPS * max(1.0, best.abs());
         for x in 0..n {
             for b in (0..n).filter(|&b| b != x) {
-                for (name, margins) in [("margin", &t.margin), ("latest margin", &t.latest)] {
+                // With sums made wrong on purpose only what was worked out afresh has to hold.
+                let kept: &[(&str, &Vec<f64>)] = if minds.skew == 0.0 { &[("margin", &t.margin), ("latest margin", &t.latest)] } else { &[] };
+                for (name, margins) in kept.iter().chain(&[("proven margin", &t.proven)]) {
                     if margins[x * n + b] > (q[x] - q[b] + eps) * scale {
                         return Err(format!("{name} of {x} over {b} is {} and the exact difference {} times {scale}", margins[x * n + b], q[x] - q[b]));
                     }
                 }
             }
             // While mass waits in the past the root's intervals hold the rest alone.
-            if !Minds::waits(t) && (t.nodes[0].lo[x] > (q[x] + eps) * scale || t.nodes[0].up[x] < (q[x] - eps) * scale) {
+            if minds.skew == 0.0 && !Minds::waits(t) && (t.nodes[0].lo[x] > (q[x] + eps) * scale || t.nodes[0].up[x] < (q[x] - eps) * scale) {
                 return Err(format!("the interval [{}, {}] of action {x} does not hold {}", t.nodes[0].lo[x], t.nodes[0].up[x], q[x]));
             }
         }
@@ -244,11 +247,13 @@ impl Judge {
     /// The intervals of every history of the decision's own search and of every search inside a model, and those of every level-1 model.
     fn check_histories(&mut self, minds: &Minds, t: &Tree) -> Result<(), String> {
         self.learn_items(minds)?;
-        self.check_tree(t)?;
+        if minds.skew == 0.0 {
+            self.check_tree(t)?;
+        }
         for (k, x) in minds.items.iter().enumerate() {
             match &x.kind {
-                Kind::Random | Kind::Tree(None) => {}
-                Kind::Tree(Some(inner)) => self.check_tree(inner)?,
+                Kind::Tree(Some(inner)) if minds.skew == 0.0 => self.check_tree(inner)?,
+                Kind::Random | Kind::Tree(_) => {}
                 Kind::Point { point, .. } => {
                     let q = self.exact.q_values(&self.items[k].0, minds.horizon).map_err(|e| e.to_string())?;
                     let (lo, up) = minds.floor[x.agent].interval(*point);
@@ -268,7 +273,7 @@ impl Judge {
     fn check_tree(&mut self, t: &Tree) -> Result<(), String> {
         for (n, node) in t.nodes.iter().enumerate() {
             let atoms: Vec<(u32, Rc<Model>, f64)> =
-                node.entries.iter().filter(|e| e.since == tree::NOW).flat_map(|e| e.mass.iter().map(|&(s, w)| (s, self.items[e.item as usize].0.clone(), w))).collect();
+                node.entries.iter().flat_map(|e| e.mass.iter().map(|&(s, w)| (s, self.items[e.item as usize].0.clone(), w))).collect();
             if atoms.is_empty() {
                 continue;
             }
@@ -292,7 +297,7 @@ fn check_policy(minds: &mut Minds, t: &Tree) -> Result<u64, String> {
     let (mut known, mut compared, others) = (FxHashMap::default(), 0, minds.side[t.agent].others);
     for (n, node) in t.nodes.iter().enumerate() {
         for a in (0..node.acts.len()).filter(|&a| node.acts[a].opened) {
-            for entry in node.entries.iter().filter(|e| e.since == tree::NOW && e.passed >> a & 1 == 0) {
+            for entry in node.entries.iter().filter(|e| e.passed >> a & 1 == 0) {
                 for b in bits(minds.items[entry.item as usize].possible) {
                     let value: f64 = entry.mass.iter().map(|&(s, w)| w * followed(minds, t, &mut known, n as u32, a, s, b)).sum();
                     let kept = entry.lo[a * others + b];
@@ -336,16 +341,27 @@ fn followed(minds: &mut Minds, t: &Tree, known: &mut FxHashMap<(u32, u32), f64>,
 
 /// One decision with every check, from i's belief or from the start of the game. The rounds checked, or what is wrong.
 fn examine(physics: &Rc<dyn Physics>, horizon: usize, case: &Case, config: &Config, from_start: bool) -> Result<u64, String> {
+    examine_with(physics, horizon, case, config, from_start, 0.0).map(|x| x.0)
+}
+
+/// The same with the sums that are kept made wrong by `skew`: also in how many rounds they claimed more than what is true.
+fn examine_with(physics: &Rc<dyn Physics>, horizon: usize, case: &Case, config: &Config, from_start: bool, skew: f64) -> Result<(u64, u64), String> {
     let mut judge = Judge::new(physics, horizon);
     let q = judge.exact.q_values(&case.model, horizon).map_err(|e| e.to_string())?;
     let mut minds = Minds::new(physics, horizon, GAMMA, config.clone());
+    minds.skew = skew;
     let tree = if from_start { minds.root_since(&build(physics, case.model.frame.level), &case.history) } else { minds.root_of(&case.model) };
     let mut tree = tree.map_err(|e| e.to_string())?;
     let scale = if from_start { case.probability } else { 1.0 };
-    let mut wrong = None;
+    let (mut wrong, mut false_claims) = (None, 0);
     let finished = minds.run(&mut tree, u64::MAX, |minds, tree| {
-        if wrong.is_none() {
-            wrong = judge.check(minds, tree, &q, scale).and_then(|_| check_policy(minds, tree)).err();
+        if wrong.is_some() {
+            // A search that goes on with a wrong number may never end.
+            minds.cap.products = 0;
+        } else {
+            wrong = judge.check(minds, tree, &q, scale).and_then(|_| check_policy(minds, tree)).and_then(|_| if skew == 0.0 { minds.check_kept(tree) } else { Ok(()) }).err();
+            let n = q.len();
+            false_claims += (0..n * n).any(|k| k / n != k % n && tree.margin[k] > (q[k / n] - q[k % n]) * scale + 1e-7) as u64;
         }
     });
     if let Some(wrong) = wrong {
@@ -358,13 +374,19 @@ fn examine(physics: &Rc<dyn Physics>, horizon: usize, case: &Case, config: &Conf
         return Err("the whole set was asked for".into());
     }
     judge.check_histories(&minds, &tree)?;
+    for agent in 0..2 {
+        minds.floor[agent].check_plans(&mut minds.side[agent])?;
+    }
     for x in 0..minds.items.len() {
         let Kind::Tree(place) = &mut minds.items[x].kind else { continue };
         let inner = place.take().expect("a search inside a model");
         check_policy(&mut minds, &inner)?;
+        if skew == 0.0 {
+            minds.check_kept(&inner)?;
+        }
         minds.items[x].kind = Kind::Tree(Some(inner));
     }
-    Ok(judge.checks)
+    Ok((judge.checks, false_claims))
 }
 
 /// The settings that the checks go through in turn: every order at every place, every switch, and mixtures.
@@ -473,6 +495,68 @@ fn small_problems_of_every_domain() {
         "pe-r23-v2 2 3 2 0-3",
         "wumpus3-v1 2 1 1 0-1",
     ]);
+}
+
+/// Sums that are kept from round to round only lead the search. Made wrong on purpose they change the work, but no verdict, no action that is
+/// dropped, no set of a model and no certified regret.
+#[test]
+fn wrong_sums_prove_nothing() {
+    let run = || {
+        let (settings, mut rounds, mut false_claims, mut problems, mut wrong) = (settings(), 0, 0, 0, Vec::new());
+        for (domain, level, horizon, steps, seeds) in
+            [("small", 2, 2, 2, 0..12), ("small", 2, 3, 1, 12..20), ("small", 3, 2, 2, 20..30), ("tiger-joint-v2", 2, 2, 2, 0..4), ("uav-v3", 2, 2, 1, 0..2), ("rc-cap4-v1", 2, 3, 2, 0..3), ("tiger-joint-v1", 3, 2, 1, 0..2)]
+        {
+            for seed in seeds {
+                belief::reset();
+                let physics = physics_of(domain, seed);
+                let Some(case) = played(&physics, level, horizon, steps, seed) else { continue };
+                if Exact::new(physics.clone(), horizon, GAMMA, REFERENCE_BRANCHES, usize::MAX).q_values(&case.model, horizon).is_err() {
+                    continue;
+                }
+                problems += 1;
+                for (k, skew) in [1e-6, -1e-6, 1e-4, 1e-2, -1e-2, 0.2].into_iter().enumerate() {
+                    let other = &settings[1 + (seed as usize + k) % (settings.len() - 1)];
+                    for (config, from_start) in [(&settings[0], false), (&Config { set: true, ..Config::default() }, false), (&Config { open_past: true, ..other.clone() }, true)] {
+                        match examine_with(&physics, horizon, &case, config, from_start, skew) {
+                            Ok(found) => (rounds, false_claims) = (rounds + found.0, false_claims + found.1),
+                            Err(text) => wrong.push(format!("{domain} level {level} H {horizon} steps {steps} seed {seed} sums moved by {skew} from start {from_start} {config:?}: {text}")),
+                        }
+                    }
+                }
+            }
+        }
+        println!("{problems} problems, {rounds} rounds, {false_claims} of them with a margin above the truth, {} wrong", wrong.len());
+        assert!(problems > 25 && false_claims > 500, "too few wrong sums");
+        assert!(wrong.is_empty(), "{} decisions are wrong, the first: {}", wrong.len(), wrong[0]);
+    };
+    std::thread::Builder::new().stack_size(256 << 20).spawn(run).unwrap().join().unwrap();
+}
+
+/// The default from i's exact belief: its counts as they are without the order of the work in an open past (`Minds::past_first`). (Work, rounds,
+/// histories, models worked on) by problem.
+#[test]
+fn the_default_is_the_same_search_as_before() {
+    let mut found = Vec::new();
+    for (domain, level, horizon, steps) in
+        [("tiger-joint-v1", 2, 3, 2), ("tiger-joint-v4", 2, 3, 3), ("tiger-joint-v2", 3, 2, 2), ("uav-v2", 2, 2, 2), ("uav-v3", 2, 3, 1), ("rc-cap4-v1", 2, 5, 2), ("pe-r23-v2", 2, 3, 2), ("wumpus3-v1", 2, 2, 1)]
+    {
+        for seed in 0..3 {
+            belief::reset();
+            let physics = variants::physics(domain).unwrap();
+            let Some(case) = played(&physics, level, horizon, steps, seed) else { continue };
+            let mut minds = Minds::new(&physics, horizon, GAMMA, Config::default());
+            let mut tree = minds.root_of(&case.model).unwrap();
+            minds.run(&mut tree, u64::MAX, |_, _| ()).unwrap();
+            let sum = |x: &[u64; LEVELS]| x.iter().sum::<u64>();
+            found.push((minds.counts.work(), sum(&minds.counts.rounds), sum(&minds.counts.nodes), sum(&minds.counts.worked)));
+        }
+    }
+    let known = [
+        [(774, 8, 18, 2), (774, 8, 18, 2), (774, 8, 18, 2), (39334, 3, 377, 0), (1200, 0, 26, 0), (1200, 0, 26, 0), (12020, 12, 72, 7), (1068, 0, 12, 0)],
+        [(12020, 12, 72, 7), (7922, 40, 58, 5), (6778, 29, 50, 4), (1320, 0, 13, 0), (85026, 855, 599, 28), (119214, 1234, 852, 41), (31407, 325, 221, 13), (1124, 32, 23, 6)],
+        [(771, 18, 15, 3), (1124, 32, 23, 6), (2576, 1, 34, 0), (2576, 1, 34, 0), (2576, 1, 34, 0), (235928, 11, 20, 2), (78336, 0, 17, 0), (51636, 0, 9, 0)],
+    ];
+    assert!(found == known.concat(), "{found:?}");
 }
 
 #[test]
@@ -770,7 +854,8 @@ fn a_budget_gives_the_line_of_the_trace() {
             continue;
         }
         shown += 1;
-        assert!(whole.windows(2).all(|w| w[0].1.1 >= w[1].1.1), "the certified regret only falls");
+        // Worked out from the state at the stop, so it may rise for a while; at the end it is 0.
+        assert!(whole.iter().all(|line| line.1.1 >= 0.0) && whole.last().unwrap().1.1 == 0.0);
         let middle = whole[whole.len() / 2].0.work();
         for budget in [0, 1, middle, middle + 1, u64::MAX] {
             let stop = whole.iter().position(|line| line.0.work() >= budget).unwrap_or(whole.len() - 1);

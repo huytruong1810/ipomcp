@@ -12,7 +12,7 @@ use rustc_hash::FxHashMap;
 use super::rounding_allowance;
 use crate::belief::{Error, Model};
 use crate::exact::TIE_TOLERANCE;
-use crate::num::{argmax, max, min};
+use crate::num::{max, min};
 use crate::physics::Physics;
 
 mod command;
@@ -164,7 +164,8 @@ pub struct Counts {
     /// other models ask them.
     pub plans: [u64; LEVELS],
     pub asked: [u64; LEVELS],
-    /// Numbers read to bring intervals and margins up to date and to find the next step.
+    /// The bookkeeping, no work: numbers read from what a search keeps (masses, bounds, sums, lists, plans) to choose, to add up, to compare and to
+    /// bring its plans up to date, as far as they are no part of a product.
     pub reads: [u64; LEVELS],
     /// Actions opened at a history, histories with mass, rounds.
     pub opened: [u64; LEVELS],
@@ -258,10 +259,12 @@ pub struct Minds {
     pub cap: Cap,
     /// Steps since the start, for the looks at the memory and at the tables, which cost something themselves.
     steps: u64,
-    /// Counts the changes of any item.
-    epoch: u64,
-    /// The room in which the open parts of a round are gathered.
-    open: tree::Open,
+    /// The items in the order in which they changed, once for each change.
+    changes: Vec<u32>,
+    /// For the checks: by how much every sum that is kept is made wrong whenever a part of it changes, in parts of the largest return. Lower
+    /// ends are moved up and upper ends down.
+    #[cfg(test)]
+    pub skew: f64,
     /// By agent: what rounding can explain in a margin, and the width up to which a part is left alone while there is a wider one.
     rounding: [f64; 2],
     narrow: [f64; 2],
@@ -296,8 +299,9 @@ impl Minds {
             counts: Counts::default(),
             cap: Cap::NONE,
             steps: 0,
-            epoch: 0,
-            open: tree::Open::default(),
+            changes: Vec::new(),
+            #[cfg(test)]
+            skew: 0.0,
             rounding,
             narrow: [TIE_TOLERANCE * 1e-3; 2],
             largest: largest.map(|x| max(1.0, x)),
@@ -376,9 +380,9 @@ impl Minds {
         let mass = by_item(atoms).1.into_iter().map(|(item, mass)| (history.len(), item, mass)).collect();
         let mut t = self.plant_later(model.frame.agent, model.frame.level, history.to_vec(), mass)?;
         while !self.config.open_past
-            && let Some(first) = t.nodes[0].entries.iter().filter(|e| e.since > 0 && e.passed == 0).max_by_key(|e| e.since)
+            && let Some(first) = t.past.first()
         {
-            self.close(first.item)?;
+            self.close(first)?;
             self.settle(&mut t)?;
         }
         Ok(t)
@@ -395,7 +399,7 @@ impl Minds {
             return item;
         }
         let point = self.floor[agent].point(&mut self.side[agent], &mut self.counts, belief, self.horizon);
-        let v = self.floor[agent].verdict(point, self.rounding[agent]);
+        let v = self.floor[agent].verdict(&mut self.counts, point, self.rounding[agent]);
         let item = self.add(agent, 1, v, Kind::Point { belief, point });
         self.points[agent].insert(belief, item);
         self.roots[agent].insert(point, item);
@@ -449,14 +453,14 @@ impl Minds {
         }
         let item = &mut self.items[x as usize];
         assert!(!item.done, "A settled item needs no work");
-        let (agent, level) = (item.agent, item.level);
+        let (agent, level, possible) = (item.agent, item.level, item.possible);
         let rounds = self.counts.rounds[level];
         let v = match &mut item.kind {
             Kind::Random => unreachable!("a level-0 model is settled"),
             Kind::Point { point, .. } => {
                 let point = *point;
                 let (side, counts) = (&mut self.side[agent], &mut self.counts);
-                let (v, opened) = self.floor[agent].round(side, counts, &self.config, self.narrow[agent], self.rounding[agent], point, threat)?;
+                let (v, opened) = self.floor[agent].round(side, counts, &self.config, self.narrow[agent], self.rounding[agent], point, possible, threat)?;
                 self.counts.rounds[1] += (opened > 0) as u64;
                 v
             }
@@ -487,7 +491,7 @@ impl Minds {
         for point in self.floor[agent].news() {
             let x = self.roots[agent][&point];
             if !self.items[x as usize].done {
-                let v = self.floor[agent].verdict(point, self.rounding[agent]);
+                let v = self.floor[agent].verdict(&mut self.counts, point, self.rounding[agent]);
                 self.learn(x, v);
             }
         }
@@ -500,7 +504,7 @@ impl Minds {
         if v.possible != item.possible || certain != item.certain || done {
             (item.possible, item.certain, item.done) = (v.possible, certain, done);
             item.version += 1;
-            self.epoch += 1;
+            self.changes.push(x);
             if done {
                 self.counts.settled[item.level] += 1;
                 self.counts.by_others[item.level] += !item.worked as u64;
@@ -568,8 +572,16 @@ fn by_item(mut atoms: Vec<Atom>) -> (Vec<Atom>, Vec<(u32, Vec<(u32, f64)>)>) {
 
 impl Minds {
     /// Work until agent i's decision is proven or `budget` products are spent. `look` sees the state before the first round and after
-    /// every round.
-    pub fn run(&mut self, t: &mut Tree, budget: u64, mut look: impl FnMut(&mut Minds, &Tree)) -> Result<bool, Error> {
+    /// every round. An error leaves the search as it was before the step that failed.
+    pub fn run(&mut self, t: &mut Tree, budget: u64, look: impl FnMut(&mut Minds, &Tree)) -> Result<bool, Error> {
+        let result = self.rounds(t, budget, look);
+        if result.is_err() {
+            self.catch_up(t);
+        }
+        result
+    }
+
+    fn rounds(&mut self, t: &mut Tree, budget: u64, mut look: impl FnMut(&mut Minds, &Tree)) -> Result<bool, Error> {
         let one = !self.config.set;
         self.settle(t)?;
         self.freshen(t, one);
@@ -580,23 +592,5 @@ impl Minds {
             look(self, t);
         }
         Ok(finished)
-    }
-
-    /// The leader, and how much it can lose at most against the best action.
-    pub fn standing(&self, t: &Tree) -> (usize, f64) {
-        let n = self.side[t.agent].n;
-        let least = t.reached.0;
-        let regret = |x: usize| {
-            if t.verdict.certain >> x & 1 == 1 { 0.0 } else { (0..n).filter(|&b| b != x).fold(0.0, |m, b| max(m, -t.margin[x * n + b])) / least }
-        };
-        if least <= 0.0 {
-            // Nothing is known about how likely the past is: no number can be given.
-            let k = argmax(bits(t.verdict.possible).map(|x| (0..n).filter(|&b| b != x).fold(f64::INFINITY, |m, b| min(m, t.margin[x * n + b])))).unwrap();
-            let leader = bits(t.verdict.possible).nth(k).unwrap();
-            return (leader, if t.verdict.certain >> leader & 1 == 1 { 0.0 } else { f64::INFINITY });
-        }
-        let leaders: Vec<usize> = bits(t.verdict.possible).collect();
-        let k = argmax(leaders.iter().map(|&x| -regret(x))).expect("a possible action");
-        (leaders[k], regret(leaders[k]))
     }
 }

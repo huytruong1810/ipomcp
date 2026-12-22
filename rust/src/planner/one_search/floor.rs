@@ -2,6 +2,7 @@
 //! belief, for every model and every number of steps to go, so no belief is updated twice by the same action, and what one model's search
 //! learns below a belief holds for every model that reaches it.
 
+use std::cell::Cell;
 use std::rc::Rc;
 
 use rustc_hash::FxHashMap;
@@ -44,11 +45,15 @@ struct Point {
     below: Box<[Option<Rc<[(u32, f64)]>>]>,
     /// (point, its action) above.
     above: Vec<(u32, u8)>,
+    /// The action with the largest upper value; and the interval of the value with the widest single open action in the plan that begins with it.
+    best: usize,
+    summary: (f64, f64, f64),
 }
 
 impl Point {
-    fn best(&self) -> usize {
-        argmax(self.up.iter().copied()).unwrap()
+    fn sum_up(&mut self) {
+        self.best = argmax(self.up.iter().copied()).unwrap();
+        self.summary = (self.lo[argmax(self.lo.iter().copied()).unwrap()], self.up[self.best], self.wide[self.best]);
     }
     /// Two more bounds on the value of action `a`. Both intervals hold the value: keep what is known, but never let rounding cross the ends.
     fn learn(&mut self, a: usize, lo: f64, up: f64) {
@@ -59,10 +64,7 @@ impl Point {
             (lo, up) = (middle, middle);
         }
         (self.lo[a], self.up[a]) = (lo, up);
-    }
-    /// The interval of the value, and the widest single open action in the plan of the largest upper value.
-    fn summary(&self) -> (f64, f64, f64) {
-        (self.lo[argmax(self.lo.iter().copied()).unwrap()], self.up[self.best()], self.wide[self.best()])
+        self.sum_up();
     }
 }
 
@@ -191,7 +193,9 @@ impl Floor {
             // A model: from now on it can ask the solved ones.
             shared.begin(id, &up);
         }
-        self.points.push(Point { belief, r, lo: lo.into(), up: up.into(), wide, below: vec![None; n].into_boxed_slice(), above: Vec::new() });
+        let below = vec![None; n].into_boxed_slice();
+        self.points.push(Point { belief, r, lo: lo.into(), up: up.into(), wide, below, above: Vec::new(), best: 0, summary: (0.0, 0.0, 0.0) });
+        self.points[id as usize].sum_up();
         self.at.insert((belief, r), id);
         if self.reuse && r > 1 {
             for a in 0..n {
@@ -230,10 +234,15 @@ impl Floor {
         }
     }
 
-    pub fn verdict(&self, point: u32, rounding: f64) -> Verdict {
-        let p = &self.points[point as usize];
-        let (lo, up, _) = p.summary();
-        super::verdict(p.lo.len(), |x, b| p.lo[x] - p.up[b], lo, up, rounding)
+    pub fn verdict(&self, counts: &mut Counts, point: u32, rounding: f64) -> Verdict {
+        let (p, read) = (&self.points[point as usize], Cell::new(0));
+        let margin = |x: usize, b: usize| {
+            read.set(read.get() + 2);
+            p.lo[x] - p.up[b]
+        };
+        let v = super::verdict(p.lo.len(), margin, p.summary.0, p.summary.1, rounding);
+        counts.reads[1] += read.get();
+        v
     }
 
     /// The lower and the upper value of every action.
@@ -262,15 +271,15 @@ impl Floor {
         let reward = self.beliefs[p.belief as usize].opened[a].as_ref().unwrap().reward;
         let (mut lo, mut up, mut wide) = (reward, reward, 0.0);
         for &(q, w) in below.iter() {
-            let q = self.points[q as usize].summary();
+            let q = self.points[q as usize].summary;
             lo += gamma * w * q.0;
             up += gamma * w * q.1;
             wide = if gamma * w * q.2 > wide { gamma * w * q.2 } else { wide };
         }
-        counts.reads[1] += 2 * below.len() as u64;
         let p = &mut self.points[point as usize];
-        p.learn(a, lo, up);
+        counts.reads[1] += (3 * below.len() + 2 * p.lo.len()) as u64;
         p.wide[a] = wide;
+        p.learn(a, lo, up);
     }
 
     /// Carries a change of the interval of `point` to everything above it.
@@ -285,34 +294,31 @@ impl Floor {
                 }
                 next.extend(above);
             }
+            counts.reads[1] += next.len() as u64;
             next.sort_unstable();
             next.dedup();
             level.clear();
             for (p, a) in next {
-                let before = self.points[p as usize].summary();
+                let before = self.points[p as usize].summary;
                 self.renew(gamma, counts, p, a as usize);
                 // A root is read action by action, any other point by its summary.
                 let point = &self.points[p as usize];
-                if (point.above.is_empty() || point.summary() != before) && level.last() != Some(&p) {
+                if (point.above.is_empty() || point.summary != before) && level.last() != Some(&p) {
                     level.push(p);
                 }
             }
         }
     }
 
-    /// One round of the model whose root is `point`: the verdict after it, and the actions opened for it.
+    /// One round of the model whose root is `point` and whose best actions are among `possible`: the verdict after it, and the actions opened
+    /// for it.
     #[allow(clippy::too_many_arguments)]
-    pub fn round(&mut self, side: &mut Side, counts: &mut Counts, config: &Config, narrow: f64, rounding: f64, point: u32, threat: Option<usize>) -> Result<(Verdict, u64), Error> {
-        let v = self.verdict(point, rounding);
-        counts.reads[1] += (side.n * side.n) as u64;
-        if v.possible == v.certain {
-            return Ok((v, 0));
-        }
+    pub fn round(&mut self, side: &mut Side, counts: &mut Counts, config: &Config, narrow: f64, rounding: f64, point: u32, possible: u32, threat: Option<usize>) -> Result<(Verdict, u64), Error> {
         // Parts up to the width `narrow` are left alone while there is a wider one; if there is none, everything counts.
         for narrow in [narrow, 0.0] {
-            let opened = self.widest(side, counts, config, narrow, rounding, point, v, threat);
+            let opened = self.widest(side, counts, config, narrow, rounding, point, possible, threat);
             if opened > 0 {
-                return Ok((self.verdict(point, rounding), opened));
+                return Ok((self.verdict(counts, point, rounding), opened));
             }
         }
         Err(undecided())
@@ -320,19 +326,20 @@ impl Floor {
 
     /// Opens the widest action below the root's action that is next in the order, below several of them with `Order::Both`. How many.
     #[allow(clippy::too_many_arguments)]
-    fn widest(&mut self, side: &mut Side, counts: &mut Counts, config: &Config, narrow: f64, rounding: f64, point: u32, v: Verdict, threat: Option<usize>) -> u64 {
+    fn widest(&mut self, side: &mut Side, counts: &mut Counts, config: &Config, narrow: f64, rounding: f64, point: u32, possible: u32, threat: Option<usize>) -> u64 {
         let p = &self.points[point as usize];
         // Every action that may be best and is not closed, the largest upper value first.
-        let mut picks: Vec<usize> = bits(v.possible).filter(|&a| p.up[a] - p.lo[a] > narrow).collect();
+        counts.reads[1] += 2 * side.n as u64;
+        let mut picks: Vec<usize> = bits(possible).filter(|&a| p.up[a] - p.lo[a] > narrow).collect();
         picks.sort_by(|&a, &b| p.up[b].partial_cmp(&p.up[a]).unwrap());
         let order = config.order(1, false);
         // How many of the picks get a step each.
         let mut steps = 1;
         if order != Order::Upper {
             // The leader and its strongest rival first, the wider of the two before the other.
-            let leader = bits(v.possible).reduce(|x, a| if p.lo[a] > p.lo[x] { a } else { x }).unwrap();
-            let rival = bits(v.possible).filter(|&a| a != leader).reduce(|x, a| if p.up[a] > p.up[x] { a } else { x }).unwrap();
-            let rival = threat.filter(|&k| order == Order::Threat && k != leader && v.possible >> k & 1 == 1).unwrap_or(rival);
+            let leader = bits(possible).reduce(|x, a| if p.lo[a] > p.lo[x] { a } else { x }).unwrap();
+            let rival = bits(possible).filter(|&a| a != leader).reduce(|x, a| if p.up[a] > p.up[x] { a } else { x }).unwrap();
+            let rival = threat.filter(|&k| order == Order::Threat && k != leader && possible >> k & 1 == 1).unwrap_or(rival);
             let width = |a: usize| if a == leader || a == rival { p.up[a] - p.lo[a] } else { f64::NEG_INFINITY };
             picks.sort_by(|&a, &b| width(b).partial_cmp(&width(a)).unwrap());
             if order == Order::Both {
@@ -346,9 +353,11 @@ impl Floor {
             }
             if self.step(side, counts, config, narrow, point, a) {
                 opened += 1;
-                let v = self.verdict(point, rounding);
-                if v.possible == v.certain {
-                    break;
+                if steps > 1 {
+                    let v = self.verdict(counts, point, rounding);
+                    if v.possible == v.certain {
+                        break;
+                    }
                 }
             }
         }
@@ -361,17 +370,17 @@ impl Floor {
         let (mut point, mut a, mut weight) = (point, a, 1.0);
         while let Some(below) = &self.points[point as usize].below[a] {
             let width = |q: u32| {
-                let (lo, up, wide) = self.points[q as usize].summary();
+                let (lo, up, wide) = self.points[q as usize].summary;
                 if config.branch { up - lo } else { wide }
             };
-            counts.reads[1] += (below.len() * side.n) as u64;
+            counts.reads[1] += 2 * below.len() as u64;
             let k = argmax(below.iter().map(|&(q, w)| w * width(q))).expect("a following belief");
             let (q, w) = below[k];
             weight *= side.gamma * w;
             if weight * width(q) <= narrow {
                 return false;
             }
-            (point, a) = (q, self.points[q as usize].best());
+            (point, a) = (q, self.points[q as usize].best);
         }
         let (belief, r) = (self.points[point as usize].belief, self.points[point as usize].r);
         if r == 1 || weight * (self.points[point as usize].up[a] - self.points[point as usize].lo[a]) <= narrow {
