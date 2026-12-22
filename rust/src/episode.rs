@@ -347,16 +347,18 @@ fn run_episode(domain: &str, level: usize, horizon: usize, steps: usize, flags: 
             let seen = [sample_law(&p.observe(following, joint, 0), &mut sensor[0]), sample_law(&p.observe(following, joint, 1), &mut sensor[1])];
             row.insert("observation_i".into(), J::from(p.obs_value(seen[0]).py_str()));
             pending.push((joint[1], seen[1]));
-            let started = cpu_seconds();
-            match arm.update(joint[0], seen[0]) {
-                Ok(()) => {
-                    row.insert("update_cpu_i".into(), J::from(cpu_seconds() - started));
+            if step < steps {
+                let started = cpu_seconds();
+                match arm.update(joint[0], seen[0]) {
+                    Ok(()) => {
+                        row.insert("update_cpu_i".into(), J::from(cpu_seconds() - started));
+                    }
+                    Err(Failure::Ended(status)) => {
+                        row.insert(status.to_lowercase(), J::from("update"));
+                        ended = Some(status);
+                    }
+                    Err(Failure::Raised(text)) => return Err(text),
                 }
-                Err(Failure::Ended(status)) => {
-                    row.insert(status.to_lowercase(), J::from("update"));
-                    ended = Some(status);
-                }
-                Err(Failure::Raised(text)) => return Err(text),
             }
         }
         if let Some(s) = arm.searches() {
