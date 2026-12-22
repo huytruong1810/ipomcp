@@ -67,7 +67,8 @@ pub struct Rules {
     modeled_step: bool,
     /// A round follows the one observation with the largest weighted gap, else all of them.
     one_branch: bool,
-    /// The nested belief of a child is formed when the search enters it, else for all children as soon as their action is opened.
+    /// The nested belief of a child is formed when the search enters it, and a model inside it is updated for the observations that occur there; else
+    /// all children are formed as soon as their action is opened, and a model is updated for all of its observations in one pass over its atoms.
     late_beliefs: bool,
     /// The last two steps are solved at once.
     two_steps: bool,
@@ -492,6 +493,10 @@ impl Engine {
         if let Some(x) = self.store.successors.get(&(m.cid, a, o)) {
             return Ok(x.clone());
         }
+        let impossible = || Error::Unsupported(format!("{} holds an observation impossible", m.frame.repr()));
+        if kind == MODEL && !self.rules.late_beliefs && !self.rules.enumerate {
+            return self.open(m, a, MODEL)?.iter().find(|x| x.0 == o).map(|x| x.2.clone()).ok_or_else(impossible);
+        }
         let (physics, me) = (self.physics.clone(), m.frame.agent);
         let (mut groups, mut rows) = (Groups::new(), 0);
         for (state, other, mass) in m.belief.clone().unwrap().mass.iter() {
@@ -518,7 +523,7 @@ impl Engine {
         }
         self.count(m.frame.level, kind, rows)?;
         if groups.is_empty() {
-            return Err(Error::Unsupported(format!("{} holds an observation impossible", m.frame.repr())));
+            return Err(impossible());
         }
         let next = self.one(belief::model(&m.frame, Some(belief::from_groups(groups)?)));
         self.store.successors.insert((m.cid, a, o), next.clone());
@@ -526,8 +531,9 @@ impl Engine {
         Ok(next)
     }
 
-    /// Every (observation, probability, model) after `a` at `m`, all of them in one pass over the atoms (Algorithm 4).
-    fn open(&mut self, m: &Rc<Model>, a: usize) -> Result<Rc<[(u32, f64, Rc<Model>)]>, Error> {
+    /// Every (observation, probability, model) after `a` at `m`, all of them in one pass over the atoms (Algorithm 4), as the beliefs of histories or
+    /// inside them (`kind`).
+    fn open(&mut self, m: &Rc<Model>, a: usize, kind: usize) -> Result<Rc<[(u32, f64, Rc<Model>)]>, Error> {
         if let Some(x) = self.store.opened.get(&(m.cid, a)) {
             return Ok(x.clone());
         }
@@ -573,13 +579,13 @@ impl Engine {
                 }
             }
         }
-        self.count(m.frame.level, HISTORY, rows)?;
+        self.count(m.frame.level, kind, rows)?;
         parts.sort_unstable_by_key(|o, _| self.orders[me][o]);
         let mut out = Vec::with_capacity(parts.len());
         for (o, (terms, groups)) in parts {
             let next = self.one(belief::model(&m.frame, Some(belief::from_groups(groups)?)));
             let next = if as_exact { next } else { self.store.successors.entry((m.cid, a, o)).or_insert(next).clone() };
-            self.formed(&next, HISTORY);
+            self.formed(&next, kind);
             out.push((o, fsum(terms), next));
         }
         let out: Rc<[(u32, f64, Rc<Model>)]> = out.into();
@@ -591,13 +597,13 @@ impl Engine {
         let work = &mut self.work[m.frame.level];
         if kind == MODEL {
             work.updates += 1;
-            return;
+        } else {
+            work.beliefs += 1;
+            self.meet(m);
         }
-        work.beliefs += 1;
-        self.meet(m);
     }
 
-    /// Notes the models that occur in the belief of a history.
+    /// Notes the models that occur in the belief of a history, whether it was formed for this history or for another purpose.
     fn meet(&mut self, m: &Rc<Model>) {
         for (_, other, _) in m.belief.as_ref().unwrap().mass.iter() {
             if other.frame.level > 0 {
@@ -614,15 +620,13 @@ impl Engine {
             return Ok(q.clone());
         }
         let level = m.frame.level;
-        if r == self.horizon {
-            self.meet(m);
-        }
+        self.meet(m);
         self.work[level].histories += 1;
         let mut q = Vec::new();
         for a in 0..self.plans[m.frame.agent].n {
             let mut terms = Vec::new();
             if r > 1 {
-                for (_, p, next) in self.open(m, a)?.iter() {
+                for (_, p, next) in self.open(m, a, HISTORY)?.iter() {
                     terms.push(p * max_first(&self.values(next, r - 1)?));
                 }
             }
@@ -782,6 +786,7 @@ impl Engine {
             }
             t.places.insert((m.cid, r), t.nodes.len());
         }
+        self.meet(&m);
         let start = self.start(&m, r)?;
         self.work[m.frame.level].histories += 1;
         let mut h = History {
@@ -834,6 +839,7 @@ impl Engine {
         let mut terms = Vec::new();
         for &(o, p) in self.outlook(m, a)?.iter() {
             let next = self.successor(m, a, o, HISTORY)?;
+            self.meet(&next);
             let mut rewards = Vec::new();
             for b in 0..self.plans[m.frame.agent].n {
                 rewards.push(self.reward(&next, b)?);
@@ -913,7 +919,7 @@ impl Engine {
         } else if !self.rules.late_beliefs && !t.nodes[k].opened[a] {
             // Algorithm 4: a child with its nested belief for every observation.
             let start = self.start(&m, r)?;
-            for (o, p, next) in self.open(&m, a)?.iter() {
+            for (o, p, next) in self.open(&m, a, HISTORY)?.iter() {
                 let (lo, hi) = if self.rules.modeled_step { start.branch(a, *o) } else { (f64::NEG_INFINITY, f64::INFINITY) };
                 let child = self.begin(t, next.clone(), r - 1, (lo / p, hi / p))?;
                 t.nodes[k].branches[a].push(Branch { observation: *o, p: *p, lo, hi, child: Some(child) });
@@ -990,7 +996,6 @@ impl Engine {
     /// The search of `m` with its first bounds.
     fn plant(&mut self, m: &Rc<Model>, whole_set: bool) -> Result<Tree, Error> {
         let m = self.whole(m)?;
-        self.meet(&m);
         let mut t = if self.rules.merge { std::mem::take(&mut self.graphs[m.frame.level]) } else { Tree::default() };
         (t.whole_set, t.rounds) = (whole_set, 0);
         t.root = self.begin(&mut t, m, self.horizon, (f64::NEG_INFINITY, f64::INFINITY))?;

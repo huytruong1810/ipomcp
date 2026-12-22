@@ -744,9 +744,7 @@ fn products_counted_twice() {
                 let (mut e, m) = engine(&case, method);
                 e.decide(&m, None).0.unwrap();
                 let m = e.whole(&m).unwrap();
-                let counted = count_again(&e, &m);
-                let both_ways = e.store.opened.keys().any(|&(cid, a)| e.work.iter().any(|w| w.updates > 0) && e.store.successors.keys().any(|k| (k.0, k.1) == (cid, a)));
-                assert!(if both_ways && *method != "exact" { counted <= e.spent } else { counted == e.spent }, "{} {method}: {counted} is not {}", case.name, e.spent);
+                assert_eq!(count_again(&e, &m), e.spent, "{} {method}: products", case.name);
                 if !e.rules.habits && *method != "exact" {
                     assert_eq!(lookups_again(&e, &m), e.looks, "{} {method}: look-ups", case.name);
                 }
