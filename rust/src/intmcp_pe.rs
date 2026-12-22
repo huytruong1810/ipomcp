@@ -9,7 +9,7 @@ use std::collections::VecDeque;
 use serde_json::{Map, Value as J};
 
 use crate::domains::{grid_move, PursuitEvasion, PE_BLOCKED, PE_HEIGHT, PE_WIDTH};
-use crate::intmcp::{Agent, Model, Rollout};
+use crate::intmcp::{Agent, Model, Rollout, NULL_OBS};
 use crate::pyval::V;
 use crate::rng::PyRandom;
 use crate::run::{action_map, cpu_seconds, finish_intmcp, greedy_policy, row_head, Args, Problem, GAMMA};
@@ -207,7 +207,7 @@ impl PursuitAgent {
         module.choice(CHASER_START_LOCS);
         let pe = PeModel::new(runner, chaser);
         let policies = match rollouts {
-            "published" => [Rollout::Pesp { hist: 0, loc: FIRST_END_LOC, prev: -1, updates: 0 }, Rollout::Random],
+            "published" => [Rollout::Pesp { last: NULL_OBS, loc: FIRST_END_LOC, prev: -1, updates: 0 }, Rollout::Random],
             "random" => [Rollout::Random, Rollout::Random],
             other => return Err(format!("unknown rollouts {other}")),
         };

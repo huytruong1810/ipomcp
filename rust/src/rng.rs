@@ -87,6 +87,8 @@ impl PyRandom {
     pub fn random(&mut self) -> f64 {
         let x = self.uniform();
         self.trace(|| format!("random {}", crate::num::float_hex(x)));
+        #[cfg(test)]
+        crate::tests::drawn("a number alone");
         x
     }
 
@@ -114,6 +116,27 @@ impl PyRandom {
         self.choices_cumulative(&cumulative, k)
     }
 
+    /// The index that `choices(population, weights=weights, k=1)` picks, without a list: the running sum is formed twice, in the same order.
+    pub fn choose(&mut self, weights: impl ExactSizeIterator<Item = f64> + Clone) -> usize {
+        let last = weights.len() - 1;
+        let total = weights.clone().fold(0.0, |sum, w| sum + w);
+        let x = self.uniform() * total;
+        let mut sum = 0.0;
+        let picked = weights.take(last).take_while(|w| { sum += w; sum <= x }).count();
+        self.trace(|| format!("choices {} {} {picked}", last + 1, crate::num::float_hex(total)));
+        picked
+    }
+
+    /// The index that `choices(population, cum_weights=cumulative, k=1)` picks, without a list.
+    pub fn choose_cumulative(&mut self, cumulative: &[f64]) -> usize {
+        let last = cumulative.len() - 1;
+        let total = cumulative[last] + 0.0;
+        let x = self.uniform() * total;
+        let picked = cumulative[..last].partition_point(|&c| c <= x);
+        self.trace(|| format!("choices {} {} {picked}", last + 1, crate::num::float_hex(total)));
+        picked
+    }
+
     /// The k indices that `choices(population, cum_weights=cumulative, k=k)` picks; `cumulative` never decreases.
     pub fn choices_cumulative(&mut self, cumulative: &[f64], k: usize) -> Vec<usize> {
         let last = cumulative.len() - 1;
@@ -121,6 +144,8 @@ impl PyRandom {
         // bisect_right(cumulative, x, 0, n - 1)
         let picked: Vec<usize> = (0..k).map(|_| { let x = self.uniform() * total; inner.partition_point(|&c| c <= x) }).collect();
         self.trace(|| format!("choices {} {} {}", last + 1, crate::num::float_hex(total), join(&picked)));
+        #[cfg(test)]
+        crate::tests::drawn(if k == 1 { "a list for one draw" } else { "a list" });
         picked
     }
 
@@ -155,4 +180,49 @@ fn stream_name(seed: &str) -> String {
     });
     let short: String = seed.chars().take(12).map(|c| if c == ' ' { '_' } else { c }).collect();
     short + &"'".repeat(earlier)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A generator whose next two words are these: the tempering of `next_u32` undone.
+    fn with_words(words: [u32; 2]) -> PyRandom {
+        let mut rng = PyRandom::from_int(5);
+        rng.uniform();
+        for (k, y) in words.into_iter().enumerate() {
+            let y = y ^ y >> 18;
+            let y = y ^ y << 15 & 0xefc6_0000;
+            let x = (0..4).fold(y, |x, _| y ^ x << 7 & 0x9d2c_5680);
+            rng.mt[rng.index + k] = (0..2).fold(x, |w, _| x ^ w >> 11);
+        }
+        rng
+    }
+
+    #[test]
+    fn one_draw_without_a_list_is_the_draw_of_choices() {
+        let ends = [[0, 0], [0, 64], [32, 0], [u32::MAX, u32::MAX], [u32::MAX, u32::MAX - 64], [1 << 31, 0]];
+        assert_eq!(ends.map(|w| with_words(w).uniform()), [0.0, f64::EPSILON / 2.0, f64::EPSILON * 33554432.0, 1.0 - f64::EPSILON / 2.0, 1.0 - f64::EPSILON, 0.5]);
+        let mut made = PyRandom::from_int(11);
+        let mut picked = [0; 3];
+        for round in 0..30_000 {
+            let n = 1 + made.choice(if round % 2 == 0 { 4 } else { 40 });
+            let kind = made.choice(3);
+            let mut weights: Vec<f64> = (0..n).map(|_| match kind { 0 => made.uniform(), 1 => 1.0 / n as f64, _ => made.uniform() * 1e-17f64.powi(made.choice(3) as i32) }).collect();
+            for w in weights.iter_mut() {
+                if made.choice(3) == 0 {
+                    *w = 0.0;
+                }
+            }
+            let cumulative: Vec<f64> = weights.iter().scan(0.0, |sum, w| { *sum += w; Some(*sum) }).collect();
+            for mut one in [with_words(ends[round % ends.len()]), PyRandom::from_int(round as i64)] {
+                let (mut list, mut sums) = (one.clone(), one.clone());
+                let k = one.choose(weights.iter().copied());
+                assert_eq!([k, k], [list.choices(&weights, 1)[0], sums.choose_cumulative(&cumulative)], "{weights:?}");
+                assert!(one.mt == list.mt && one.index == list.index && one.mt == sums.mt && one.index == sums.index);
+                picked[if n == 1 { 0 } else if k == n - 1 { 1 } else { 2 }] += 1;
+            }
+        }
+        assert!(picked.iter().all(|&count| count > 1_000), "{picked:?}");
+    }
 }

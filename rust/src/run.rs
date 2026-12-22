@@ -13,9 +13,16 @@ pub const GAMMA: f64 = 0.95;
 
 /// Process CPU seconds (`time.process_time`); in a batch, the thread's.
 pub fn cpu_seconds() -> f64 {
-    let clock = if crate::batch::in_batch() { libc::CLOCK_THREAD_CPUTIME_ID } else { libc::CLOCK_PROCESS_CPUTIME_ID };
+    #[cfg(test)]
+    crate::tests::event("clock");
+    seconds_of(if crate::batch::in_batch() { libc::CLOCK_THREAD_CPUTIME_ID } else { libc::CLOCK_PROCESS_CPUTIME_ID })
+}
+
+/// One reading of a clock. A clock that cannot be read ends the program: no row with a wrong time is written.
+pub(crate) fn seconds_of(clock: libc::clockid_t) -> f64 {
     let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-    unsafe { libc::clock_gettime(clock, &mut t) };
+    let code = unsafe { libc::clock_gettime(clock, &mut t) };
+    assert!(code == 0, "clock {clock} cannot be read: {}", std::io::Error::last_os_error());
     t.tv_sec as f64 + t.tv_nsec as f64 * 1e-9
 }
 

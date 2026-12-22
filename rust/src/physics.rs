@@ -44,6 +44,12 @@ pub trait Physics {
     fn identity(&self) -> &(String, String);
     fn as_any(&self) -> &dyn Any;
     fn states_known(&self) -> usize;
+    /// Empties the stored transitions, observation laws and state texts: a cold decision computes those that it reads. The numbers of states
+    /// and observations, the terminal flags, the prior and the list of all observations stay, and so do the lengths of the tables.
+    fn forget_laws(&self);
+    /// How many transition laws, observation laws and state texts are stored.
+    #[cfg(any(test, feature = "reference-trace"))]
+    fn laws_stored(&self) -> [usize; 3];
 }
 
 struct Inner<S> {
@@ -232,6 +238,22 @@ impl<D: Native + 'static> Physics for Tables<D> {
     }
     fn states_known(&self) -> usize {
         self.inner.borrow().states.len()
+    }
+    fn forget_laws(&self) {
+        #[cfg(test)]
+        if crate::tests::laws_kept() {
+            return;
+        }
+        let mut inner = self.inner.borrow_mut();
+        inner.trans.iter_mut().for_each(|laws| *laws = None);
+        inner.obs.clear();
+        inner.texts.iter_mut().for_each(|text| *text = None);
+    }
+    #[cfg(any(test, feature = "reference-trace"))]
+    fn laws_stored(&self) -> [usize; 3] {
+        let inner = self.inner.borrow();
+        let transitions = inner.trans.iter().flatten().map(|laws| laws.iter().flatten().count()).sum();
+        [transitions, inner.obs.len(), inner.texts.iter().flatten().count()]
     }
 }
 

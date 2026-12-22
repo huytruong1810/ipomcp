@@ -173,7 +173,7 @@ impl Arm {
                 agent.update_root(action, observation);
                 Ok(())
             }
-            Arm::Rts { rts, model } => rts.update(model, action, observation, Some(false)).map(|p| *model = belief::model(&model.frame, Some(p.belief))),
+            Arm::Rts { rts, model } => rts.update(model, action, observation, Some(false)).map(|p| *model = belief::model(&model.frame, Some(p))),
             Arm::Mcts(planner) => planner.update(action, observation),
             Arm::Exact { bank, model, .. } => {
                 belief::update(&mut **bank, model, action, observation, Some(false)).map(|p| *model = belief::model(&model.frame, Some(p.belief)))

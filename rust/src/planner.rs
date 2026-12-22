@@ -335,7 +335,8 @@ struct Cert {
     q_lo: Vec<f64>,
     q_hi: Vec<f64>,
     pruned: Vec<bool>,
-    law: Vec<Rc<[(u32, f64)]>>,
+    /// `continuation_law` of each action, made when the search first follows the action.
+    law: Vec<Option<Rc<[(u32, f64)]>>>,
     bounds: Option<Rc<NodeBounds>>,
 }
 
@@ -702,7 +703,7 @@ impl Bank {
         Ok("closed")
     }
 
-    /// `SolverBank.forget()`: every store and table emptied (a cold decision); unresolved and charged levels stay.
+    /// `SolverBank.forget()`: every store and table emptied, the model's own included (a cold decision); unresolved and charged levels stay.
     fn forget(&mut self) {
         for f in self.frontier.iter_mut() {
             f.kernels.clear();
@@ -710,6 +711,7 @@ impl Bank {
             f.alpha.clear();
         }
         self.clear_caches();
+        self.physics.forget_laws();
     }
 
     /// `clear_caches()`: drop what depends on the modeled solutions (unresolved levels are kept).
@@ -826,7 +828,15 @@ impl Bank {
     fn directed_step(&mut self, plan: &Plan, tree: &mut Tree, node: usize, depth: usize, model: &Rc<Model>) -> Result<f64, Error> {
         let remaining = self.depth - depth;
         let action = self.directed_action(plan, tree.nodes[node].cert.as_ref().unwrap(), depth)?;
-        let law = tree.nodes[node].cert.as_ref().unwrap().law[action].clone();
+        let stored = tree.nodes[node].cert.as_ref().unwrap().law[action].clone();
+        let law = match stored {
+            Some(law) => law,
+            None => {
+                let law = self.continuation_law(model, action)?;
+                tree.nodes[node].cert.as_mut().unwrap().law[action] = Some(law.clone());
+                law
+            }
+        };
         let mut best: Option<(u32, f64)> = None;
         {
             let cert = tree.nodes[node].cert.as_ref().unwrap();
@@ -906,11 +916,7 @@ impl Bank {
             cert.solved = true;
             return Ok(());
         }
-        let mut law = Vec::with_capacity(plan.n);
-        for a in 0..plan.n {
-            law.push(self.continuation_law(model, a)?);
-        }
-        tree.nodes[node].cert.as_mut().unwrap().law = law;
+        tree.nodes[node].cert.as_mut().unwrap().law = vec![None; plan.n];
         self.prune(plan, tree.nodes[node].cert.as_mut().unwrap())?;
         if remaining == 2 {
             let cert = tree.nodes[node].cert.as_ref().unwrap();
@@ -993,7 +999,7 @@ impl Bank {
         let (mut lows, mut highs) = (vec![], vec![]);
         {
             let cert = tree.nodes[node].cert.as_ref().unwrap();
-            for &(o, p) in cert.law[action].iter() {
+            for &(o, p) in cert.law[action].as_ref().expect("the law of the action just followed").iter() {
                 match tree.child(node, action, o).and_then(|c| tree.nodes[c].cert.as_ref()) {
                     Some(cc) => {
                         lows.push(p * cc.lo.unwrap());
@@ -1349,7 +1355,7 @@ impl Bank {
             _ => {
                 let mut values = Vec::with_capacity(n);
                 for action in 0..n {
-                    let branches = crate::exact::branches(self, &*physics, model, action, 200_000)?;
+                    let branches = crate::exact::branches(self, &*physics, model, action, 200_000, None)?;
                     let mut terms = Vec::with_capacity(branches.successors.len());
                     for (_, p, successor) in branches.successors.iter() {
                         let q = self.reference_values(successor, horizon - 1, cache)?;
@@ -1443,6 +1449,8 @@ impl Planner {
 
     /// `take_searches()`: {"root": [[simulations, reason], ...], "modeled": [...], "solves": n}.
     pub fn take_searches(&mut self) -> J {
+        #[cfg(test)]
+        crate::tests::event("searches taken");
         let root = std::mem::take(&mut self.root_searches);
         let (modeled, solves) = self.bank.take_searches();
         serde_json::json!({"root": root.into_iter().map(|(s, r)| serde_json::json!([s, r])).collect::<Vec<_>>(), "modeled": modeled, "solves": solves})
@@ -1559,12 +1567,13 @@ pub fn decide(problem: &Problem, args: &Args) -> Result<Map<String, J>, String> 
     // The phases of the row's `searches`: "updates" (the replay), then "decision".
     let mut searches = Map::new();
     let failure = |row: &mut Map<String, J>, e: Error, phase: &str, started: f64, planner: &mut Planner, mut searches: Map<String, J>| -> Result<Map<String, J>, String> {
+        let elapsed = cpu_seconds() - started;
         match e {
             Error::Unsupported(text) => {
                 row.insert("failure".into(), J::from(text));
                 row.insert("loss".into(), J::Null);
                 row.insert("failed_in".into(), J::from(phase));
-                row.insert("failed_cpu_seconds".into(), J::from(cpu_seconds() - started));
+                row.insert("failed_cpu_seconds".into(), J::from(elapsed));
                 searches.insert(phase.into(), planner.take_searches());
                 row.insert("searches".into(), J::Object(searches));
                 Ok(row.clone())
@@ -1659,4 +1668,42 @@ pub fn decide(problem: &Problem, args: &Args) -> Result<Map<String, J>, String> 
         row.insert("bounds_contain_reference".into(), J::Bool(contains(&bounds)));
     }
     Ok(row)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::physics::make_physics;
+
+    #[test]
+    fn the_law_of_an_action_is_made_when_the_search_first_follows_it() {
+        let mut never = 0;
+        for (domain, level, particles) in [("tiger-joint", 3, 0), ("uav", 2, 0), ("uav", 2, 16), ("wumpus3", 2, 64), ("rc-cap4", 2, 0), ("pe-r2-c35", 2, 16)] {
+            belief::reset();
+            let mut planner = Planner::new(make_physics(domain).unwrap(), level, 4, 100, 40, particles, 5, false).unwrap();
+            let (model, bank) = (planner.model.clone(), &mut planner.bank);
+            let plan = bank.plan(0);
+            let mut tree = Tree::new(model.clone());
+            bank.expand(&plan, &mut tree, 0, &model, 4).unwrap();
+            assert!(bank.laws.keys().all(|k| k.0 != model.cid), "{domain}: a law made by the expansion");
+            for _ in 0..30 {
+                if bank.resolved(&plan, &mut tree, 0).unwrap() {
+                    break;
+                }
+                match bank.simulate(&plan, &mut tree, 0, 0, &model) {
+                    Err(Error::Unsupported(_)) => break, // the belief is lost
+                    done => done.unwrap(),
+                };
+                for (k, node) in tree.nodes.iter().enumerate() {
+                    let made: Vec<usize> = node.cert.iter().flat_map(|c| c.law.iter().enumerate().filter(|(_, l)| l.is_some()).map(|(a, _)| a)).collect();
+                    let followed: BTreeSet<usize> = tree.children.keys().filter(|c| c.0 == k).map(|c| c.1).collect();
+                    assert_eq!(made, followed.into_iter().collect::<Vec<_>>(), "{domain}, N = {particles}, node {k}");
+                }
+            }
+            let root = &tree.nodes[0].cert.as_ref().unwrap().law;
+            println!("{domain}, N = {particles}: {} nodes; laws of the root's actions made: {} of {}", tree.nodes.len(), root.iter().flatten().count(), plan.n);
+            never += root.iter().filter(|l| l.is_none()).count();
+        }
+        assert!(never > 0);
+    }
 }

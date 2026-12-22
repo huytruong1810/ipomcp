@@ -286,6 +286,8 @@ pub fn digest_of(belief: &Belief) -> Rc<str> {
 
 /// `canonical_mass_and_digest(belief)`: the indices of the atoms in canonical order, and the digest.
 pub fn canonical_and_digest(belief: &Belief) -> (Vec<usize>, Rc<str>) {
+    #[cfg(test)]
+    crate::tests::encoded(belief, true);
     let mut rows: Vec<((String, String), usize)> =
         belief.mass.iter().enumerate().map(|(k, (s, m, w))| (row_encodings(*s, m, *w), k)).collect();
     rows.sort_by(|a, b| a.0.cmp(&b.0));
@@ -300,6 +302,55 @@ pub fn canonical_and_digest(belief: &Belief) -> (Vec<usize>, Rc<str>) {
     let d: Rc<str> = sha_hex(&text).into();
     STORE.with(|s| s.borrow_mut().digests.entry(belief.cid).or_insert_with(|| d.clone()).clone());
     (rows.into_iter().map(|(_, k)| k).collect(), d)
+}
+
+/// An atom's model as its text names it: the digest of the model's belief, `null` without one.
+fn nested_text(model: &Model) -> String {
+    let Some(b) = &model.belief else { return "null".to_string() };
+    #[cfg(test)]
+    crate::tests::digest_read(b);
+    format!("\"{}\"", digest_of(b))
+}
+
+/// `ordered_mass(belief)` as the indices of its atoms: sorted by their loose texts, with no compact text and no hash. Equal loose texts have
+/// equal compact texts and both sorts are stable, so it is the order that `canonical_and_digest` gives.
+pub fn canonical_order(belief: &Belief) -> Vec<usize> {
+    #[cfg(test)]
+    crate::tests::encoded(belief, false);
+    let mut rows: Vec<(String, usize)> = belief
+        .mass
+        .iter()
+        .enumerate()
+        .map(|(k, (s, m, w))| (format!("[{}, \"{}\", {}, {}]", m.frame.physics.state_text(*s).0, float_hex(*w), m.frame.loose, nested_text(m)), k))
+        .collect();
+    rows.sort_by(|a, b| a.0.cmp(&b.0));
+    rows.into_iter().map(|(_, k)| k).collect()
+}
+
+/// Whether the digest of this belief's content is stored.
+pub fn has_digest(belief: &Belief) -> bool {
+    STORE.with(|s| s.borrow().digests.contains_key(&belief.cid))
+}
+
+/// `belief_digest(belief)` of a belief whose canonical order is known: the stored digest, else the hash of its compact texts in that order.
+pub fn digest_in_order(belief: &Belief, order: &[usize]) -> Rc<str> {
+    if let Some(d) = STORE.with(|s| s.borrow().digests.get(&belief.cid).cloned()) {
+        return d;
+    }
+    #[cfg(test)]
+    crate::tests::hashed(belief);
+    let mut text = String::from("[");
+    for (position, &k) in order.iter().enumerate() {
+        if position > 0 {
+            text.push(',');
+        }
+        let (s, m, w) = &belief.mass[k];
+        let _ = write!(text, "[{},\"{}\",{},{}]", m.frame.physics.state_text(*s).1, float_hex(*w), m.frame.compact, nested_text(m));
+    }
+    text.push(']');
+    let d: Rc<str> = sha_hex(&text).into();
+    STORE.with(|s| s.borrow_mut().digests.insert(belief.cid, d.clone()));
+    d
 }
 
 /// `atom_sort_key((atom, mass))`

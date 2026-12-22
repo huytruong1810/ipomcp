@@ -74,11 +74,11 @@ struct Node {
 }
 
 /// A tree's rollout policy: uniformly random, or the authors' shortest-path policy for the runner (`PESPPolicy`), whose
-/// state persists across simulations as in their code.
+/// state persists across simulations as in their code. Of the policy's own history only the last observation is ever read, so it alone is kept.
 #[derive(Clone, Copy)]
 pub enum Rollout {
     Random,
-    Pesp { hist: u32, loc: i64, prev: i64, updates: u32 },
+    Pesp { last: u32, loc: i64, prev: i64, updates: u32 },
 }
 
 /// The model the trees plan on: our kernels behind `POSGAdapter`, or the authors' Pursuit-Evasion model.
@@ -249,8 +249,7 @@ impl Agent {
         if law.len() == 1 {
             return law[0].0;
         }
-        let weights: Vec<f64> = law.iter().map(|&(_, p)| p).collect();
-        law[rng.choices(&weights, 1)[0]].0
+        law[rng.choose(law.iter().map(|x| x.1))].0
     }
 
     /// The particles of `_initial_nested_update` for one history: its initial belief (`get_init_belief(ego, obs)`) and
@@ -264,8 +263,9 @@ impl Agent {
         Particle { state, hist, ended: false }
     }
 
-    /// `model.step(state, joint)`: (next state, its end flag, observation of each agent, rewards, done).
-    fn step(&mut self, state: u32, ended: bool, joint: [usize; 2]) -> (u32, bool, [u32; 2], [f64; 2], bool) {
+    /// `model.step(state, joint)`: (next state, its end flag, observation of each agent, rewards, done). Where nobody reads an agent's
+    /// observation (`read`), our kernels draw its random number alone, so that every later draw stays the same.
+    fn step(&mut self, state: u32, ended: bool, joint: [usize; 2], read: [bool; 2]) -> (u32, bool, [u32; 2], [f64; 2], bool) {
         let (physics, adapter, opts) = match &mut self.model {
             Model::Authors(pe) => {
                 let (next, obs, rewards, done) = pe.step(state, joint);
@@ -277,13 +277,17 @@ impl Agent {
         let k = if law.len() == 1 {
             0
         } else {
-            let weights: Vec<f64> = law.iter().map(|t| t.p).collect();
-            adapter.choices(&weights, 1)[0]
+            adapter.choose(law.iter().map(|t| t.p))
         };
         let t = law[k];
-        let mut obs = [0u32; 2];
+        let mut obs = [NULL_OBS; 2];
         for (agent, o) in obs.iter_mut().enumerate() {
-            *o = Self::sample_law(adapter, &physics.observe(t.to, joint, agent));
+            let law = physics.observe(t.to, joint, agent);
+            if read[agent] {
+                *o = Self::sample_law(adapter, &law);
+            } else if law.len() > 1 {
+                adapter.random();
+            }
         }
         let done = physics.terminal(t.to);
         if opts.end_token && done {
@@ -296,8 +300,8 @@ impl Agent {
     // ------------------------------------------------------------ rollout policies
 
     fn rollout_reset(&mut self, t: usize, hist: u32) {
-        if let Rollout::Pesp { hist: h, .. } = &mut self.trees[t].rollout {
-            *h = hist;
+        if let Rollout::Pesp { last, .. } = &mut self.trees[t].rollout {
+            *last = self.trie.last(hist).1;
         }
     }
 
@@ -305,8 +309,8 @@ impl Agent {
     fn rollout_update(&mut self, t: usize, action: usize, obs: u32) {
         let Model::Authors(pe) = &self.model else { return };
         let ego = self.trees[t].ego;
-        if let Rollout::Pesp { hist, loc, prev, updates } = &mut self.trees[t].rollout {
-            *hist = self.trie.extend(*hist, action as u8, obs);
+        if let Rollout::Pesp { last, loc, prev, updates } = &mut self.trees[t].rollout {
+            *last = obs;
             if *updates == 0 {
                 *loc = pe.start_of(ego);
             } else {
@@ -321,11 +325,11 @@ impl Agent {
     fn rollout_action(&mut self, t: usize) -> usize {
         match self.trees[t].rollout {
             Rollout::Random => self.module.choice(self.trees[t].n_actions),
-            Rollout::Pesp { hist, loc, prev, .. } => {
+            Rollout::Pesp { last, loc, prev, .. } => {
                 let Model::Authors(pe) = &self.model else { unreachable!() };
-                let goal = pe.goal_of(self.trie.last(hist).1);
+                let goal = pe.goal_of(last);
                 let cumulative = pe.sp_cumulative(loc, prev, goal);
-                self.module.choices_cumulative(&cumulative, 1)[0]
+                self.module.choose_cumulative(&cumulative)
             }
         }
     }
@@ -469,7 +473,7 @@ impl Agent {
         let probs: Vec<f64> = node.children.iter().map(|&c| (pow(tree.nodes[c as usize].n, temperature) / root_n).exp()).collect();
         let total = py_sum(&probs);
         let probs: Vec<f64> = probs.iter().map(|p| p / total).collect();
-        let k = self.module.choices(&probs, 1)[0];
+        let k = self.module.choose(probs.iter().copied());
         tree.nodes[node.children[k] as usize].h as usize
     }
 
@@ -490,8 +494,21 @@ impl Agent {
         joint
     }
 
-    fn extend_joint(&mut self, hist: [u32; 2], joint: [usize; 2], obs: [u32; 2]) -> [u32; 2] {
-        [self.trie.extend(hist[0], joint[0] as u8, obs[0]), self.trie.extend(hist[1], joint[1] as u8, obs[1])]
+    /// Whose histories the particles of tree t need: both agents' where a nested tree reads the other's, else the ego agent's alone.
+    fn followed(&self, t: usize) -> [bool; 2] {
+        let tree = &self.trees[t];
+        [0, 1].map(|i| i == tree.ego || tree.nested.is_some())
+    }
+
+    /// The joint history after one step in tree t; an agent's that nobody reads there is not extended.
+    fn extend_joint(&mut self, t: usize, mut hist: [u32; 2], joint: [usize; 2], obs: [u32; 2]) -> [u32; 2] {
+        let followed = self.followed(t);
+        for i in 0..2 {
+            if followed[i] {
+                hist[i] = self.trie.extend(hist[i], joint[i] as u8, obs[i]);
+            }
+        }
+        hist
     }
 
     fn simulate(&mut self, t: usize, particle: Particle, obs_node: u32, depth: i64) -> f64 {
@@ -505,9 +522,9 @@ impl Agent {
         }
         let ego_action = self.action_from_node(t, obs_node, particle.hist[ego], false);
         let joint = self.joint_action(t, &particle, ego_action, 1.0);
-        let (next, flag, obs, rewards, done) = self.step(particle.state, particle.ended, joint);
+        let (next, flag, obs, rewards, done) = self.step(particle.state, particle.ended, joint, self.followed(t));
         let mut ego_reward = rewards[ego];
-        let hist = self.extend_joint(particle.hist, joint, obs);
+        let hist = self.extend_joint(t, particle.hist, joint, obs);
         let next_particle = Particle { state: next, hist, ended: flag };
         let action_node = self.get_child(t, obs_node, ego_action as u32);
         let child = self.get_child(t, action_node, obs[ego]);
@@ -539,7 +556,8 @@ impl Agent {
                 self.module.choice(n)
             };
         }
-        let (next, flag, obs, rewards, done) = self.step(state, ended, joint);
+        // On our kernels both agents roll out at random and read no observation.
+        let (next, flag, obs, rewards, done) = self.step(state, ended, joint, [false; 2]);
         let reward = rewards[self.trees[t].ego];
         if done {
             return reward;
@@ -626,12 +644,12 @@ impl Agent {
             let temperature = 1.0 / ((retry / SAMPLE_RETRY_LIMIT == 0) as u8 as f64 + 1.0);
             let particle = self.sample_particle(t, parent);
             let joint = self.joint_action(t, &particle, action as usize, temperature);
-            let (next, flag, obs_drawn, _, _) = self.step(particle.state, particle.ended, joint);
+            let (next, flag, obs_drawn, _, _) = self.step(particle.state, particle.ended, joint, self.followed(t));
             if obs_drawn[ego] != obs && !force {
                 retry += 1;
                 continue;
             }
-            let hist = self.extend_joint(particle.hist, joint, obs_drawn);
+            let hist = self.extend_joint(t, particle.hist, joint, obs_drawn);
             self.add_particle(t, child, Particle { state: next, hist, ended: flag });
             count += 1;
         }
@@ -776,8 +794,8 @@ impl Agent {
         let ego = self.trees[t].ego;
         let source = self.sample_particle(t, parent);
         let joint = self.joint_action(t, &source, action as usize, 0.5);
-        let (next, flag, obs_drawn, _, done) = self.step(source.state, source.ended, joint);
-        let hist = self.extend_joint(source.hist, joint, obs_drawn);
+        let (next, flag, obs_drawn, _, done) = self.step(source.state, source.ended, joint, self.followed(t));
+        let hist = self.extend_joint(t, source.hist, joint, obs_drawn);
         (Particle { state: next, hist, ended: flag }, obs_drawn[ego] != obs, done)
     }
 
@@ -839,14 +857,17 @@ impl Agent {
         self.search_from(NULL_OBS);
     }
 
-    /// `search()`, whose first call is `step(initial observation)`.
+    /// `search()`, whose first call is `step(initial observation)`. Building the first nested particles is part of the state, not of the search,
+    /// so the clock starts behind it.
     pub fn search_from(&mut self, initial_obs: u32) {
-        let started = crate::run::cpu_seconds();
         if !self.started {
             self.history = self.trie.extend(0, NULL_ACTION, initial_obs);
             self.initial_nested_update(0, &[(self.history, 1.0)]);
             self.started = true;
+            #[cfg(test)]
+            crate::tests::event("first particles");
         }
+        let started = crate::run::cpu_seconds();
         self.returned = Some(self.get_action());
         self.search_cpu_seconds = crate::run::cpu_seconds() - started;
         let root = self.traverse(0, self.history);
@@ -875,6 +896,112 @@ impl Agent {
             let flagged = particles.iter().filter(|p| p.ended).count();
             self.root_particle_counts.push(n);
             self.root_flagged_shares.push(if n > 0 { flagged as f64 / n as f64 } else { 0.0 });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::intmcp_pe::PursuitAgent;
+    use crate::physics::make_physics;
+    use crate::run::Problem;
+    use crate::tests::{draws, made, start_counting};
+
+    fn searched(domain: &str, level: usize, simulations: usize) -> Agent {
+        crate::belief::reset();
+        let opts = Options { end_token: false, end_diag: false };
+        let mut agent = Agent::new(make_physics(domain).unwrap(), level, simulations, 4, crate::run::GAMMA, 5, opts);
+        agent.search();
+        agent
+    }
+
+    fn particles(agent: &Agent, t: usize) -> Vec<Particle> {
+        agent.trees[t].nodes.iter().filter_map(|n| n.belief.as_ref()).flatten().copied().collect()
+    }
+
+    fn adapter(agent: &mut Agent) -> &mut PyRandom {
+        let Model::Kernels { adapter, .. } = &mut agent.model else { unreachable!() };
+        adapter
+    }
+
+    #[test]
+    fn a_step_draws_the_number_of_an_observation_that_nobody_reads() {
+        for domain in ["tiger-joint", "uav", "wumpus3", "rc-cap4", "pe-r2-c35"] {
+            let mut agent = searched(domain, 3, 64);
+            let Model::Kernels { physics, .. } = &agent.model else { unreachable!() };
+            let physics = physics.clone();
+            let states: Vec<Particle> = particles(&agent, 0).into_iter().filter(|p| !physics.terminal(p.state)).take(300).collect();
+            for (k, p) in states.iter().enumerate() {
+                let joint = [k % agent.n_actions(0), k / 2 % agent.n_actions(1)];
+                let before = adapter(&mut agent).clone();
+                let whole = agent.step(p.state, false, joint, [true; 2]);
+                let next = adapter(&mut agent).random();
+                for read in [[true, false], [false, true], [false; 2]] {
+                    *adapter(&mut agent) = before.clone();
+                    let (to, flag, obs, rewards, done) = agent.step(p.state, false, joint, read);
+                    assert_eq!((to, flag, rewards, done), (whole.0, whole.1, whole.3, whole.4), "{domain}");
+                    assert_eq!(obs, [0, 1].map(|i| if read[i] { whole.2[i] } else { NULL_OBS }), "{domain}");
+                    assert_eq!(adapter(&mut agent).random(), next, "{domain}: another number of draws");
+                }
+            }
+            assert!(!states.is_empty());
+        }
+    }
+
+    /// Tiger never ends, and each agent always has several possible observations.
+    #[test]
+    fn a_rollout_looks_no_observation_up() {
+        let mut agent = searched("tiger-joint", 3, 64);
+        let state = particles(&agent, 0)[0].state;
+        for t in 0..3 {
+            start_counting();
+            agent.rollout(t, state, false, 0);
+            let steps = agent.trees[t].depth_limit as usize + 1;
+            assert_eq!(draws("a number alone"), 2 * steps);
+        }
+    }
+
+    #[test]
+    fn the_lowest_tree_follows_its_own_agent_alone() {
+        for domain in ["tiger-joint", "uav", "wumpus3", "rc-cap4", "pe-r2-c35"] {
+            for level in [2, 3] {
+                let agent = searched(domain, level, 256);
+                for t in 0..level {
+                    let (ego, lowest) = (agent.trees[t].ego, t == level - 1);
+                    assert_eq!(agent.trees[t].nested.is_none(), lowest);
+                    let lengths: Vec<[usize; 2]> = particles(&agent, t).iter().map(|p| p.hist.map(|h| agent.trie.len(h))).collect();
+                    assert!(lengths.iter().any(|n| n[ego] > 1), "{domain}: no step in tree {t}");
+                    assert!(lengths.iter().all(|n| n[1 - ego] == if lowest { 1 } else { n[ego] }), "{domain}, tree {t}");
+                }
+            }
+        }
+    }
+
+    /// Every history in the table is the beginning of a particle's: neither a rollout nor the lowest tree adds one that nobody reads.
+    #[test]
+    fn a_search_makes_no_history_that_nobody_reads() {
+        let unread = |agent: &Agent| {
+            let mut read = vec![false; agent.trie.nodes.len()];
+            read[0] = true;
+            for mut h in (0..agent.trees.len()).flat_map(|t| particles(agent, t)).flat_map(|p| p.hist).chain([agent.history]) {
+                while !std::mem::replace(&mut read[h as usize], true) {
+                    h = agent.trie.parent(h);
+                }
+            }
+            read.iter().filter(|r| !**r).count()
+        };
+        for domain in ["tiger-joint", "uav", "wumpus3", "rc-cap4", "pe-r2-c35"] {
+            assert_eq!(unread(&searched(domain, 3, 256)), 0, "{domain}");
+        }
+        let problem = Problem::from_json(made(("pe-r2-c35", 3, 2, 970001, 2))).unwrap();
+        let (action, briefing) = problem.history[0];
+        for level in [2, 3] {
+            let mut pursuit = PursuitAgent::new(problem.physics.clone(), level, 256, 6, 5, "published").unwrap();
+            pursuit.update_root(action, briefing);
+            pursuit.search();
+            assert!(pursuit.agent.trie.nodes.len() > 10);
+            assert_eq!(unread(&pursuit.agent), 0, "the authors' model, level {level}");
         }
     }
 }

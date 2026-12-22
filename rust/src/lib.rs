@@ -16,4 +16,6 @@ pub mod pyval;
 pub mod rts;
 pub mod run;
 pub mod rng;
+#[cfg(test)]
+mod tests;
 pub mod trace;

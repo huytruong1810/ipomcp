@@ -43,7 +43,7 @@ pub struct Exact {
 }
 
 impl Exact {
-    /// `SolverBank.forget()` of the exact solver: posteriors, values and branches emptied (results never change).
+    /// `SolverBank.forget()` of the exact solver: posteriors, values, branches and the model's own tables emptied (results never change).
     pub fn forget(&mut self) {
         #[cfg(feature = "reference-trace")]
         if self.trace.skip_clear {
@@ -52,6 +52,7 @@ impl Exact {
         self.filter.clear();
         self.q.clear();
         self.branches.clear();
+        self.physics.forget_laws();
     }
 }
 
@@ -135,7 +136,16 @@ impl Exact {
     /// `_immediate(model)`: E[R | b, a] for every action.
     fn immediate(&mut self, model: &Rc<Model>) -> Result<Vec<f64>, Error> {
         let physics = self.physics.clone();
-        immediate(self, &*physics, model)
+        let mut values = Vec::with_capacity(physics.n_actions(model.frame.agent));
+        for action in 0..physics.n_actions(model.frame.agent) {
+            // Stored branches hold the same sum.
+            let stored = self.branches.get(&(model.cid, action)).map(|b| b.reward);
+            values.push(match stored {
+                Some(reward) => reward,
+                None => expected_reward(self, &*physics, model, action)?,
+            });
+        }
+        Ok(values)
     }
 
     /// `branches(model, action)` (`_enumerate` with the bank's action law, expanded).
@@ -144,7 +154,9 @@ impl Exact {
             return Ok(b.clone());
         }
         let physics = self.physics.clone();
-        let b = Rc::new(branches(self, &*physics, model, action, ENUMERATION_BRANCHES)?);
+        // The value of the last step is the expected reward: where it is stored, the same terms are not summed again.
+        let reward = self.q.get(&(model.cid, 1)).map(|q| q[action]);
+        let b = Rc::new(branches(self, &*physics, model, action, ENUMERATION_BRANCHES, reward)?);
         if self.branches.len() >= self.cache_size {
             self.branches.clear();
             #[cfg(feature = "reference-trace")]
@@ -163,29 +175,31 @@ impl Exact {
 
 /// `BestResponseReference._immediate(model)` with `c` the bank (its filter's action laws).
 pub fn immediate<C: Ctx + ?Sized>(c: &mut C, physics: &dyn Physics, model: &Rc<Model>) -> Result<Vec<f64>, Error> {
-    let me = model.frame.agent;
-    let belief = model.belief.clone().unwrap();
-    let mut values = Vec::new();
-    for action in 0..physics.n_actions(me) {
-        let mut terms = Vec::new();
-        for (state, opponent, prior) in belief.mass.iter() {
-            let law = belief::action_distribution(c, opponent)?;
-            for &(other_action, mass) in law.iter() {
-                let mut joint = [0; 2];
-                joint[me] = action;
-                joint[opponent.frame.agent] = other_action;
-                for t in physics.transition(*state, joint).iter() {
-                    terms.push(prior * mass * t.p * t.r[me]);
-                }
-            }
-        }
-        values.push(fsum(terms));
-    }
-    Ok(values)
+    (0..physics.n_actions(model.frame.agent)).map(|action| expected_reward(c, physics, model, action)).collect()
 }
 
-/// `BestResponseReference.branches(model, action)` with `c` the bank, under its branch budget `max_branches`.
-pub fn branches<C: Ctx + ?Sized>(c: &mut C, physics: &dyn Physics, model: &Rc<Model>, action: usize, max_branches: usize) -> Result<Branches, Error> {
+/// E[R | b, a] of one action.
+fn expected_reward<C: Ctx + ?Sized>(c: &mut C, physics: &dyn Physics, model: &Rc<Model>, action: usize) -> Result<f64, Error> {
+    let me = model.frame.agent;
+    let belief = model.belief.clone().unwrap();
+    let mut terms = Vec::new();
+    for (state, opponent, prior) in belief.mass.iter() {
+        let law = belief::action_distribution(c, opponent)?;
+        for &(other_action, mass) in law.iter() {
+            let mut joint = [0; 2];
+            joint[me] = action;
+            joint[opponent.frame.agent] = other_action;
+            for t in physics.transition(*state, joint).iter() {
+                terms.push(prior * mass * t.p * t.r[me]);
+            }
+        }
+    }
+    Ok(fsum(terms))
+}
+
+/// `BestResponseReference.branches(model, action)` with `c` the bank, under its branch budget `max_branches`; `reward` is its expected reward if the
+/// caller holds it.
+pub fn branches<C: Ctx + ?Sized>(c: &mut C, physics: &dyn Physics, model: &Rc<Model>, action: usize, max_branches: usize, reward: Option<f64>) -> Result<Branches, Error> {
     let me = model.frame.agent;
     let belief = model.belief.clone().unwrap();
     let mut rewards = Vec::new();
@@ -201,7 +215,9 @@ pub fn branches<C: Ctx + ?Sized>(c: &mut C, physics: &dyn Physics, model: &Rc<Mo
             joint[other] = other_action;
             for t in physics.transition(*state, joint).iter() {
                 let event = prior * policy_mass * t.p;
-                rewards.push(event * t.r[me]);
+                if reward.is_none() {
+                    rewards.push(event * t.r[me]);
+                }
                 if physics.terminal(t.to) {
                     terminal_mass.push(event);
                     continue;
@@ -238,7 +254,7 @@ pub fn branches<C: Ctx + ?Sized>(c: &mut C, physics: &dyn Physics, model: &Rc<Mo
     if (total - 1.0).abs() > f64::max(1e-12 * f64::max(total.abs(), 1.0), 1e-12) {
         return Err(Error::Other("ValueError: Reference branches do not conserve probability".into()));
     }
-    Ok(Branches { reward: fsum(rewards), successors })
+    Ok(Branches { reward: reward.unwrap_or_else(|| fsum(rewards)), successors })
 }
 
 /// `nested_levels(level)`: each level k >= 1 models the other agent at level k - 1.
@@ -539,11 +555,13 @@ impl Exact {
             return;
         }
         let (updates, advances, policies, atoms) = self.filter.sizes();
+        let [transitions, observations, texts] = self.physics.laws_stored();
         let counts = self.trace.counts;
         let mut point = serde_json::json!({
             "moment": moment,
             "filter_updates": updates, "filter_advances": advances, "filter_policies": policies, "filter_atoms": atoms,
             "q_entries": self.q.len(), "branch_entries": self.branches.len(),
+            "transition_laws": transitions, "observation_laws": observations, "state_texts": texts,
             "q_computed": counts[0], "q_clears": counts[1], "branches_computed": counts[2], "branch_clears": counts[3],
         });
         if let Some(stored) = root_stored {
@@ -587,5 +605,36 @@ impl Exact {
         use std::io::Write as _;
         let mut file = std::fs::OpenOptions::new().create(true).append(true).open(path).map_err(|e| e.to_string())?;
         writeln!(file, "{line}").map_err(|e| e.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::physics::make_physics;
+
+    /// The two sums of an expected reward have the same bits, and the function that comes second takes the stored number, here a marked one.
+    #[test]
+    fn an_expected_reward_is_summed_once() {
+        let bits = |values: &[f64]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+        for domain in ["tiger-joint", "uav", "wumpus3", "rc-cap4", "pe-r2-c35"] {
+            belief::reset();
+            let physics = make_physics(domain).unwrap();
+            let model = build(&physics, 3);
+            let mut bank = Exact::new(physics.clone(), 2, GAMMA, REFERENCE_BRANCHES, 200_000);
+            let n = physics.n_actions(0);
+            let alone = bank.immediate(&model).unwrap();
+            let within: Vec<f64> = (0..n).map(|a| bank.branches(&model, a).unwrap().reward).collect();
+            assert_eq!(bits(&alone), bits(&within), "{domain}");
+            let marked: Vec<f64> = (0..n).map(|a| 7e6 + a as f64).collect();
+            bank.forget();
+            bank.q.insert((model.cid, 1), marked.clone().into());
+            assert!((0..n).all(|a| bank.branches(&model, a).unwrap().reward == marked[a]), "{domain}");
+            bank.forget();
+            for (a, &reward) in marked.iter().enumerate() {
+                bank.branches.insert((model.cid, a), Rc::new(Branches { reward, successors: vec![] }));
+            }
+            assert_eq!(bank.immediate(&model).unwrap(), marked, "{domain}");
+        }
     }
 }
