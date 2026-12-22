@@ -10,7 +10,8 @@
 //! - `--from-start`: the search begins at the start of the game and also does the work of agent i's own updates; `past_products` and
 //!   `past_work` are the parts done before the first round of the decision.
 //! - `--limit N`, `--memory-kib N`: give the decision up, anywhere inside a search, when the work and the making of the tables together reach N
-//!   products, or the process this size. The row then says `proven: false` and holds the counts and the certified regret reached.
+//!   products, or the process this size. The row then says `proven: false` and holds the counts and the certified regret reached, null if the
+//!   decision itself had not begun.
 //! - `--replay search|exact|both`: the sets of best actions behind agent i's own updates come from this search (the default) or from the exact
 //!   solver; with `both` the two beliefs must be the same to the last bit. This work is in no count of the decision.
 //! - `--sizes`: what the searches hold at the end, and the memory of the process then and at its largest.
@@ -310,7 +311,27 @@ fn decision(minds: &mut Minds, problem: &Problem, model: &Model, args: &Args, bu
     let action = |a: usize| problem.physics.action_name(0, a);
     let names = |set: u32| J::from(bits(set).map(action).collect::<Vec<_>>());
     let tree = if from_start { minds.root_since(&exact::build(&problem.physics, problem.level), &problem.history) } else { minds.root_of(model) };
-    let mut tree = tree.map_err(|e| e.to_string())?;
+    let mut tree = match tree {
+        Ok(tree) => tree,
+        Err(Error::Budget(what)) => {
+            // Given up while the models of the belief or of the past were settled: nothing is known about the decision.
+            let mut row = counts(&minds.counts, problem.level);
+            let made = minds.table_products();
+            for key in ["returned_action", "regret", "loss", "open_at_the_end"] {
+                row.insert(key.into(), J::Null);
+            }
+            row.insert("proven".into(), J::Bool(false));
+            row.insert("end".into(), J::from(format!("unfinished before the decision: {what}")));
+            row.insert("best_actions".into(), names(0));
+            row.insert("possible_actions".into(), names((1 << problem.physics.n_actions(0)) - 1));
+            row.insert("table_products".into(), J::from([0, 1].map(|k| made[k] - tables[k]).to_vec()));
+            if clock {
+                row.insert("cpu_seconds".into(), J::from(cpu_seconds() - started));
+            }
+            return Ok(row);
+        }
+        Err(e) => return Err(e.to_string()),
+    };
     let past = (minds.counts.products(), minds.counts.work());
     let state = |minds: &Minds, tree: &Tree| {
         let (leader, regret) = minds.standing(tree);

@@ -710,7 +710,7 @@ fn marks_and_a_later_decision() {
         let words: Vec<String> = flags.split_whitespace().map(String::from).collect();
         super::command::decide(&problem, &crate::run::Args::parse(&words)).unwrap()
     };
-    let (mut reached, mut problems) = (0, 0);
+    let (mut reached, mut problems, mut stopped) = (0, 0, 0);
     for (domain, horizon, steps) in [("tiger-joint-v1", 3, 1), ("tiger-joint-v4", 3, 2), ("uav-v2", 2, 1), ("rc-cap7-v2", 5, 1)] {
         for seed in 0..4 {
             belief::reset();
@@ -734,10 +734,21 @@ fn marks_and_a_later_decision() {
                 }
                 reached += 1;
             }
+            // A run that was given up has the counts reached and tells nothing that is read off a search in the middle of a step.
+            for flags in ["", "--settle", "--settle --shared", "--from-start"] {
+                let row = run(json, &format!("--registered --replay exact --limit 40 {flags}"));
+                let end = row["end"].as_str().unwrap();
+                assert!(row["proven"] == !end.starts_with("unfinished") && row["work"].is_u64() && row["models_met"].is_array());
+                if end.starts_with("unfinished") {
+                    assert!(row["open_at_the_end"].is_null() && row["returned_action"].is_null() == end.starts_with("unfinished before"), "{end}");
+                    stopped += 1;
+                }
+            }
             assert_eq!(whole["marks"].as_array().unwrap().len(), [0, 50, 1000, 5000, 20000].iter().filter(|&&m| whole["work"].as_u64().unwrap() >= m).count());
         }
     }
     assert!(problems > 10 && reached > 2 * problems, "too few marks reached: {reached} in {problems} problems");
+    assert!(stopped > 2 * problems, "too few runs were given up: {stopped} in {problems} problems");
 }
 
 /// A budget stops after the first round that reaches it, where the trace of the whole run has the same line.
