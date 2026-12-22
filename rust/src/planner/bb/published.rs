@@ -8,6 +8,7 @@ use indexmap::IndexMap;
 use rustc_hash::FxHashMap;
 
 use super::super::state_tables::{largest, Later, Side};
+use super::minds::sum;
 use crate::num::{fsum, max, min, pow};
 use crate::physics::Physics;
 
@@ -76,10 +77,20 @@ impl Published {
                 for (reward, law) in side.moves(state, a, known) {
                     let next: Vec<(f64, Rc<Lines>)> = law.iter().map(|&(s, p)| (p, self.lines(side, r - 1, s, known))).collect();
                     self.made += (rest * next.len()) as u64;
-                    let reward = reward - side.pad(r);
-                    for (k, x) in row.iter_mut().enumerate() {
-                        let later = if let [(p, v)] = &next[..] { p * v.all[k] } else { fsum(next.iter().map(|(p, v)| p * v.all[k])) };
-                        *x = min(*x, reward + side.gamma * later);
+                    let (reward, gamma) = (reward - side.pad(r), side.gamma);
+                    // One loop for each number of next states: most entries of this table have one or two.
+                    match &next[..] {
+                        [(p, v)] => row.iter_mut().zip(v.all.iter()).for_each(|(x, v)| *x = min(*x, reward + gamma * (p * v))),
+                        [(p, v), (q, w)] => {
+                            row.iter_mut().zip(v.all.iter().zip(w.all.iter())).for_each(|(x, (v, w))| *x = min(*x, reward + gamma * (p * v + q * w + 0.0)));
+                        }
+                        _ => {
+                            let mut terms = vec![0.0; next.len()];
+                            for (k, x) in row.iter_mut().enumerate() {
+                                terms.iter_mut().zip(&next).for_each(|(x, (p, v))| *x = p * v.all[k]);
+                                *x = min(*x, reward + gamma * sum(&terms));
+                            }
+                        }
                     }
                 }
             }

@@ -318,6 +318,7 @@ pub struct Engine {
     scratch: Vec<Scratch>,
     sums: Sums,
     terms: Vec<f64>,
+    plain: Vec<f64>,
     lines: Vec<Lines>,
 }
 
@@ -365,6 +366,7 @@ impl Engine {
             scratch: (0..=level).map(|_| Scratch::default()).collect(),
             sums: Sums::default(),
             terms: Vec::new(),
+            plain: Vec::new(),
             lines: Vec::new(),
             physics,
         }
@@ -768,17 +770,21 @@ impl Engine {
         };
         let rest = lines[0].1.len() / n;
         // With several sequences for each first action the best one is found by plain sums; its value is summed exactly.
-        let mut sums = vec![0.0; if rest > 1 { n * rest } else { 0 }];
+        let mut sums = std::mem::take(&mut self.plain);
+        sums.clear();
         if rest > 1 {
-            for (w, low, _) in &lines {
+            sums.extend(lines[0].1.iter().map(|v| 0.0 + lines[0].0 * v));
+            for (w, low, _) in &lines[1..] {
                 sums.iter_mut().zip(low.iter()).for_each(|(x, v)| *x += w * v);
             }
         }
+        // The first of the largest sums.
+        let first = |sums: &[f64]| (1..sums.len()).fold(0, |best, k| if sums[k] > sums[best] { k } else { best });
         // At the last step against level 0's law both tables hold the expected reward.
         let same = r == 1 && known && !self.rules.habits;
         let mut bounds = [(0.0, 0.0); MOST];
         for (a, bound) in bounds[..n].iter_mut().enumerate() {
-            let k = a * rest + if rest > 1 { argmax(sums[a * rest..(a + 1) * rest].iter().copied()).unwrap() } else { 0 };
+            let k = a * rest + if rest > 1 { first(&sums[a * rest..(a + 1) * rest]) } else { 0 };
             let low = total(&|x| x.1[k]) - back;
             *bound = (low, if same { low } else { total(&|x| x.2[a]) - back });
         }
@@ -788,6 +794,7 @@ impl Engine {
         self.work[level].lookups += looks;
         self.looks += looks;
         self.read(level, if self.rules.free { 0 } else { sums.len() });
+        self.plain = sums;
         self.check()?;
         Ok(bounds)
     }
