@@ -286,6 +286,54 @@ impl Judge {
     }
 }
 
+/// The lower ends of the mass that waits under an opened action belong to one policy, whose action depends on the history alone: they are
+/// worked out again here from the actions at the histories. How many were compared.
+fn check_policy(minds: &mut Minds, t: &Tree) -> Result<u64, String> {
+    let (mut known, mut compared, others) = (FxHashMap::default(), 0, minds.side[t.agent].others);
+    for (n, node) in t.nodes.iter().enumerate() {
+        for a in (0..node.acts.len()).filter(|&a| node.acts[a].opened) {
+            for entry in node.entries.iter().filter(|e| e.since == tree::NOW && e.passed >> a & 1 == 0) {
+                for b in bits(minds.items[entry.item as usize].possible) {
+                    let value: f64 = entry.mass.iter().map(|&(s, w)| w * followed(minds, t, &mut known, n as u32, a, s, b)).sum();
+                    let kept = entry.lo[a * others + b];
+                    if (value - kept).abs() > EPS * max(1.0, value.abs()) {
+                        return Err(format!("history {n}, action {a}: the policy returns {value} against an item that plays {b}, not {kept}"));
+                    }
+                    compared += 1;
+                }
+            }
+        }
+    }
+    Ok(compared)
+}
+
+/// From state `s` at history `n`, the other playing `b` now and the worst later: the return of `a` and then of the action at each history.
+fn followed(minds: &mut Minds, t: &Tree, known: &mut FxHashMap<(u32, u32), f64>, n: u32, a: usize, s: u32, b: usize) -> f64 {
+    let node = &t.nodes[n as usize];
+    let others = minds.side[t.agent].others;
+    if !node.acts[a].opened {
+        return minds.side[t.agent].pair(node.r, s).lo[a * others + b];
+    }
+    let event = minds.side[t.agent].event(s, a, b);
+    let mut later = 0.0;
+    for x in event.next.iter() {
+        for &(o, p) in x.own.iter() {
+            let kid = node.acts[a].kids.iter().find(|k| k.0 == o).expect("a history of this action").1;
+            let worst = match known.get(&(kid, x.to)) {
+                Some(&worst) => worst,
+                None => {
+                    let act = t.nodes[kid as usize].act_lo;
+                    let worst = (0..others).map(|b| followed(minds, t, known, kid, act, x.to, b)).fold(f64::INFINITY, min);
+                    known.insert((kid, x.to), worst);
+                    worst
+                }
+            };
+            later += x.p * p * worst;
+        }
+    }
+    event.reward + minds.gamma * later
+}
+
 /// One decision with every check, from i's belief or from the start of the game. The rounds checked, or what is wrong.
 fn examine(physics: &Rc<dyn Physics>, horizon: usize, case: &Case, config: &Config, from_start: bool) -> Result<u64, String> {
     let mut judge = Judge::new(physics, horizon);
@@ -297,7 +345,7 @@ fn examine(physics: &Rc<dyn Physics>, horizon: usize, case: &Case, config: &Conf
     let mut wrong = None;
     let finished = minds.run(&mut tree, u64::MAX, |minds, tree| {
         if wrong.is_none() {
-            wrong = judge.check(minds, tree, &q, scale).err();
+            wrong = judge.check(minds, tree, &q, scale).and_then(|_| check_policy(minds, tree)).err();
         }
     });
     if let Some(wrong) = wrong {
@@ -310,6 +358,12 @@ fn examine(physics: &Rc<dyn Physics>, horizon: usize, case: &Case, config: &Conf
         return Err("the whole set was asked for".into());
     }
     judge.check_histories(&minds, &tree)?;
+    for x in 0..minds.items.len() {
+        let Kind::Tree(place) = &mut minds.items[x].kind else { continue };
+        let inner = place.take().expect("a search inside a model");
+        check_policy(&mut minds, &inner)?;
+        minds.items[x].kind = Kind::Tree(Some(inner));
+    }
     Ok(judge.checks)
 }
 
