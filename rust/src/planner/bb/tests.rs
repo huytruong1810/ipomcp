@@ -745,6 +745,11 @@ fn products_counted_twice() {
                 e.decide(&m, None).0.unwrap();
                 let m = e.whole(&m).unwrap();
                 assert_eq!(count_again(&e, &m), e.spent, "{} {method}: products", case.name);
+                let read = e.work.iter().map(|w| w.bookkeeping.get()).sum::<u64>();
+                assert!(read > 0, "{} {method}: numbers read", case.name);
+                if *method == "exact" {
+                    assert_eq!(read, read_by_enumeration(&e), "{}: numbers read", case.name);
+                }
                 if !e.rules.habits && *method != "exact" {
                     assert_eq!(lookups_again(&e, &m), e.looks, "{} {method}: look-ups", case.name);
                 }
@@ -786,6 +791,48 @@ fn count_again(e: &Engine, start: &Rc<Model>) -> u64 {
     let single = e.store.successors.keys().filter(|(cid, a, _)| !e.store.opened.contains_key(&(*cid, *a)) || e.rules.enumerate);
     let single = single.map(|(cid, a, o)| sum(cid, *a, false, &|to, j, me, deep| 1 + if deep && seen(to, j, me).iter().any(|x| x.0 == *o) { seen(to, j, 1 - me).len() } else { 0 }));
     rewards + outlooks + opened + single.sum::<u64>()
+}
+
+/// The numbers that an enumeration reads beside its products: the values of all actions of every child, and those of every model at its best actions.
+fn read_by_enumeration(e: &Engine) -> u64 {
+    let n = |cid: u32, r: usize| e.store.values[&(cid, r)].len();
+    let children = |cid: u32, r: usize| -> usize {
+        e.store.opened.iter().filter(|x| x.0.0 == cid).flat_map(|x| x.1.iter()).map(|x| n(x.2.cid, r - 1)).sum()
+    };
+    let inner = e.store.values.keys().filter(|x| x.1 > 1).map(|&(cid, r)| children(cid, r)).sum::<usize>();
+    (inner + e.store.laws.keys().map(|&cid| n(cid, e.horizon)).sum::<usize>()) as u64
+}
+
+/// The numbers read in the first round of the published method, by hand: an action is opened at the root and nothing else happens.
+#[test]
+fn numbers_read_in_one_round() {
+    let physics = variants::physics("tiger-joint-v1").unwrap();
+    for method in ["bb-apart", "bb"] {
+        let mut e = Engine::new(physics.clone(), 1, 3, Rules::named(method).unwrap(), u64::MAX);
+        let n = e.plans[0].n;
+        let mut t = e.plant(&build(&physics, 1), false).unwrap();
+        // The sums of all sequences are compared where a mass lies at several states, once for each belief.
+        let sums = |t: &Tree, histories: std::ops::RangeInclusive<usize>| -> usize {
+            let beliefs: FxHashMap<u32, &History> = histories.map(|k| (t.nodes[k].model.cid, &t.nodes[k])).collect();
+            beliefs.values().filter(|h| h.r > 1 && h.model.belief.as_ref().unwrap().mass.len() > 1).map(|h| n.pow(h.r as u32)).sum()
+        };
+        // A new history: both ends of every action to see what may be dropped, and again for its value.
+        let new = 4 * n;
+        let before = e.work[1].bookkeeping.get() as usize;
+        assert_eq!(before, new + sums(&t, 0..=0), "{method}: the first bounds");
+        e.round(&mut t).unwrap();
+        // Equal children are one history if they are not kept apart.
+        let (children, histories) = (t.nodes[0].branches.iter().map(|x| x.len()).sum::<usize>(), t.nodes.len() - 1);
+        assert!(histories > 1 && if e.rules.merge { histories < children } else { histories == children });
+        // The root's choice; the new histories; the action's interval from its children; what may be dropped at the root, and its value.
+        let renewed = 2 * children + 4 * n;
+        let mut round = 4 * n + histories * new + sums(&t, 1..=histories) + renewed;
+        if e.rules.merge {
+            // The root is brought up to date once more, in case other ways have led to its children.
+            round += renewed;
+        }
+        assert_eq!(e.work[1].bookkeeping.get() as usize - before, round, "{method}: a round with {children} new histories");
+    }
 }
 
 /// The look-ups behind the first bounds of all histories: for each state of a mass the entries by first action, or by whole sequence where the mass

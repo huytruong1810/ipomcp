@@ -4,6 +4,8 @@
 //! - `rows`: products of nested beliefs (openings and updates). `lookups`: products of a mass at one physical state with one entry of a table.
 //!   `table_making`: products behind the tables over physical states. `--limit` holds for all three together; a run that reaches it, or the limit of
 //!   memory, still gives its row, with `proven` false.
+//! - `bookkeeping`: numbers read to bring intervals up to date, to drop actions, to choose where to go on and to see the end, which neither a product
+//!   nor a look-up counts. It is not part of the work and has no limit.
 //! - `models_met`; `models_by_tables`: their best actions are known from the tables at their own belief; `models_searched`: solved, with at least one
 //!   step of a search inside.
 //! - `--again`: after the decision everything is forgotten but the physics and the tables over physical states, and it is made once more, as a later
@@ -124,8 +126,8 @@ pub(super) fn decision(problem: &Problem, method: &str, rules: Rules, how: How, 
 /// The counts of the replay; what it has computed is forgotten.
 fn replay(engine: &mut Engine) -> J {
     let tables = engine.table_making();
-    let (rows, looks, levels) = work_json(&engine.restart(Forget::Everything));
-    json!({"rows": rows, "lookups": looks, "table_making": tables, "levels": levels})
+    let ([rows, looks, bookkeeping], levels) = work_json(&engine.restart(Forget::Everything));
+    json!({"rows": rows, "lookups": looks, "table_making": tables, "bookkeeping": bookkeeping, "levels": levels})
 }
 
 /// One decision and its counts.
@@ -162,11 +164,12 @@ fn outcome(engine: &mut Engine, problem: &Problem, model: &Rc<Model>, trace: boo
     row.insert("proven".into(), J::Bool(stopped.is_none()));
     row.insert("stopped_by".into(), stopped.map_or(J::Null, J::from));
     row.insert("rounds".into(), J::from(rounds));
-    let (rows, looks, levels) = work_json(&engine.work);
+    let ([rows, looks, bookkeeping], levels) = work_json(&engine.work);
     row.insert("rows".into(), J::from(rows));
     row.insert("vector_rows".into(), J::from(0));
     row.insert("lookups".into(), J::from(looks));
     row.insert("table_making".into(), J::from(engine.table_making()));
+    row.insert("bookkeeping".into(), J::from(bookkeeping));
     row.insert("levels".into(), levels);
     if trace {
         row.insert("trace".into(), J::Array(lines));

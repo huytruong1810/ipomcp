@@ -18,6 +18,7 @@
 //!
 //! The tables over physical states are those of `state_tables.rs` and `published.rs`; `planner` alone keeps the ones of our planner.
 
+use std::cell::Cell;
 use std::rc::Rc;
 
 use indexmap::IndexMap;
@@ -158,6 +159,9 @@ struct Work {
     /// Look-ups: products of a history's mass at one physical state with one entry of a table over physical states (of returns, or of the next
     /// state and observation). They do not grow with the nested belief.
     lookups: u64,
+    /// Numbers read to bring intervals up to date, to drop actions, to choose where to go on and to see whether the end is reached: the ends of
+    /// the intervals of actions and children, and sums of look-ups that are compared. Neither a product nor a look-up counts them.
+    bookkeeping: Cell<u64>,
     /// Different models of this level in the beliefs formed one level up.
     met: FxHashSet<u32>,
     /// Models whose actions were needed: those whose best actions the tables at their own belief already tell, and the others, in which the search
@@ -180,7 +184,7 @@ impl Work {
         let rows: Map<String, J> = KINDS.iter().zip(self.rows).map(|(k, n)| (k.to_string(), J::from(n))).collect();
         json!({"level": level, "models_met": self.met.len(), "models_by_tables": self.by_tables, "models_searched": self.searched, "rounds": self.rounds,
                "longest_search": self.longest, "histories": self.histories, "openings": self.openings, "beliefs": self.beliefs, "updates": self.updates,
-               "rows": self.rows.iter().sum::<u64>(), "rows_by_kind": rows, "lookups": self.lookups})
+               "rows": self.rows.iter().sum::<u64>(), "rows_by_kind": rows, "lookups": self.lookups, "bookkeeping": self.bookkeeping.get()})
     }
 }
 
@@ -358,6 +362,11 @@ impl Engine {
         self.check()
     }
 
+    fn read(&self, level: usize, numbers: usize) {
+        let x = &self.work[level].bookkeeping;
+        x.set(x.get() + numbers as u64);
+    }
+
     /// Ends the run at the limit of all products together or at the limit of memory.
     fn check(&mut self) -> Result<(), Error> {
         // The tables of our planner are counted at the end only.
@@ -431,10 +440,12 @@ impl Engine {
         }
         let law: Law = if self.rules.exact_models {
             let q = self.values(m, self.horizon)?;
+            self.read(level, q.len());
             self.work[level].searched += 1;
             greedy_policy(&q.iter().copied().enumerate().collect::<Vec<_>>(), TIE_TOLERANCE).into()
         } else {
             let q = self.search(m)?;
+            self.read(level, 2 * q.len());
             let (_, plausible) = plausible_sets(&q, TIE_TOLERANCE, self.plans[agent].rounding)?;
             let best: Vec<usize> = (0..plausible.len()).filter(|&a| plausible[a]).collect();
             best.iter().map(|&a| (a, 1.0 / best.len() as f64)).collect()
@@ -627,7 +638,9 @@ impl Engine {
             let mut terms = Vec::new();
             if r > 1 {
                 for (_, p, next) in self.open(m, a, HISTORY)?.iter() {
-                    terms.push(p * max_first(&self.values(next, r - 1)?));
+                    let q = self.values(next, r - 1)?;
+                    self.read(level, q.len());
+                    terms.push(p * max_first(&q));
                 }
             }
             self.work[level].openings += 1;
@@ -681,6 +694,7 @@ impl Engine {
         let looks = rows.iter().map(|x| x.1.len() + if same { 0 } else { n }).sum::<usize>() as u64;
         self.work[level].lookups += looks;
         self.looks += looks;
+        self.read(level, sums.len());
         self.check()?;
         Ok(bounds)
     }
@@ -757,6 +771,8 @@ impl Engine {
                         continue;
                     }
                     let bounds = self.by_tables(level, agent, r - 1, &mass)?;
+                    // The best of n, below and above, and their part in the sum over the observations.
+                    self.read(level, 2 * n + 2);
                     each.push((o, pmax(bounds.iter().map(|x| x.0)), pmax(bounds.iter().map(|x| x.1))));
                 }
                 let reward = self.reward(m, a)?;
@@ -844,6 +860,7 @@ impl Engine {
             for b in 0..self.plans[m.frame.agent].n {
                 rewards.push(self.reward(&next, b)?);
             }
+            self.read(m.frame.level, rewards.len());
             terms.push(p * pmax(rewards));
         }
         Ok(self.reward(m, a)? + self.gamma * fsum(terms))
@@ -852,6 +869,7 @@ impl Engine {
     /// Drops the actions that can no longer be best (Algorithm 2, lines 7 to 9; Algorithm 3, lines 13 to 15), by the test of our planner.
     fn drop(&self, plan: &Plan, h: &mut History) -> Result<(), Error> {
         if self.rules.drop {
+            self.read(h.model.frame.level, 2 * h.q.len());
             let (_, plausible) = plausible_sets(&h.q, TIE_TOLERANCE, plan.rounding)?;
             for (dropped, plausible) in h.dropped.iter_mut().zip(plausible) {
                 *dropped |= !plausible;
@@ -862,6 +880,7 @@ impl Engine {
 
     /// The history's two values from its actions'; it is solved once they are equal, up to the planner's epsilon.
     fn close(&self, plan: &Plan, h: &mut History) -> Result<(), Error> {
+        self.read(h.model.frame.level, 2 * h.q.len());
         let values = (pmax(h.q.iter().map(|x| x.0)), pmax(h.q.iter().map(|x| x.1)));
         (h.lo, h.hi) = tighten((h.lo, h.hi), values, plan.gap)?;
         h.solved = if self.rules.drop { h.solved || h.hi - h.lo <= plan.epsilon } else { h.complete.iter().all(|&x| x) };
@@ -871,6 +890,7 @@ impl Engine {
     /// The action of a round: the largest upper value; of equal ones the widest. A root takes only actions that may be best and are open.
     fn choose(&self, h: &History, root: bool) -> Result<usize, Error> {
         let plan = &self.plans[h.model.frame.agent];
+        self.read(h.model.frame.level, 2 * plan.n * if root && self.rules.drop { 2 } else { 1 });
         let width = |a: usize| h.q[a].1 - h.q[a].0;
         let mut kept: Vec<usize> = (0..plan.n).filter(|&a| if self.rules.drop { !h.dropped[a] } else { !h.complete[a] }).collect();
         if root && self.rules.drop {
@@ -925,6 +945,8 @@ impl Engine {
                 t.nodes[k].branches[a].push(Branch { observation: *o, p: *p, lo, hi, child: Some(child) });
             }
         } else if !self.rules.one_branch {
+            // Of every child: is it solved?
+            self.read(level, t.nodes[k].branches[a].len());
             for b in 0..t.nodes[k].branches[a].len() {
                 let child = t.nodes[k].branches[a][b].child.expect("a child for every observation");
                 if !t.nodes[child].solved {
@@ -932,6 +954,7 @@ impl Engine {
                 }
             }
         } else {
+            self.read(level, 2 * t.nodes[k].branches[a].len());
             let mut widest: Option<(usize, f64)> = None;
             for (b, branch) in t.nodes[k].branches[a].iter().enumerate() {
                 let gap = match branch.child {
@@ -973,6 +996,7 @@ impl Engine {
         let reward = self.reward(&m, a)?;
         let ends = |b: &Branch| b.child.map_or((b.lo, b.hi), |c| (b.p * t.nodes[c].lo, b.p * t.nodes[c].hi));
         let branches = &t.nodes[k].branches[a];
+        self.read(m.frame.level, 2 * branches.len());
         let values = (reward + self.gamma * fsum(branches.iter().map(|b| ends(b).0)), reward + self.gamma * fsum(branches.iter().map(|b| ends(b).1)));
         let complete = branches.iter().all(|b| b.child.is_some_and(|c| t.nodes[c].solved));
         let q = tighten(t.nodes[k].q[a], values, self.plans[m.frame.agent].gap)?;
@@ -1010,6 +1034,8 @@ impl Engine {
         if !self.rules.drop || !(t.whole_set || self.rules.early) || (self.rules.habits && t.rounds == 0 && !root.solved) {
             return Ok(root.solved);
         }
+        let read = |times: usize| self.read(root.model.frame.level, times * 2 * plan.n);
+        read(1);
         if root.solved && (!t.whole_set || (0..plan.n).all(|a| root.dropped[a] || root.q[a].1 - root.q[a].0 <= plan.epsilon)) {
             return Ok(true);
         }
@@ -1025,6 +1051,7 @@ impl Engine {
             return Ok(plausible.iter().filter(|&&p| p).count() == 1);
         }
         // The leader against all others, its own upper value left out.
+        read(1);
         let leader = leader(&root.q);
         let mut q = root.q.clone();
         q[leader].1 = q[leader].0;
@@ -1191,9 +1218,8 @@ fn resident_kib() -> u64 {
     pages.unwrap_or(0) * unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u64 / 1024
 }
 
-/// The work of every level from i's own down to level 1, and its sums: products of nested beliefs, and look-ups.
-fn work_json(work: &[Work]) -> (u64, u64, J) {
-    let rows = work.iter().flat_map(|w| w.rows).sum();
-    let looks = work.iter().map(|w| w.lookups).sum();
-    (rows, looks, J::Array((1..work.len()).rev().map(|level| work[level].json(level)).collect()))
+/// The work of every level from i's own down to level 1, and its sums: products of nested beliefs, look-ups, bookkeeping.
+fn work_json(work: &[Work]) -> ([u64; 3], J) {
+    let sums = [work.iter().flat_map(|w| w.rows).sum(), work.iter().map(|w| w.lookups).sum(), work.iter().map(|w| w.bookkeeping.get()).sum()];
+    (sums, J::Array((1..work.len()).rev().map(|level| work[level].json(level)).collect()))
 }
