@@ -292,7 +292,9 @@ pub fn row_of(command: &str, args: &Args) -> Result<Option<Map<String, J>>, Stri
             }
             let started = cpu_seconds();
             let mut row = decide(Problem::from_json(problem)?, args)?;
-            row.insert("total_cpu_seconds".into(), J::from(cpu_seconds() - started));
+            if args.get("planner") != Some("one-search") || args.has("clock") {
+                row.insert("total_cpu_seconds".into(), J::from(cpu_seconds() - started));
+            }
             row
         }
         "reference" => crate::exact::reference_command(args)?,

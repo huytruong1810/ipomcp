@@ -1,0 +1,435 @@
+//! `decide --planner one-search`: one search through both minds. It proves the best action of agent i and works only on those models of the
+//! other agent, and those parts of them, that can still change the decision.
+//!
+//! A model of the other agent is an open item: until its set of best actions is known, it is held to the actions that may still be best for
+//! it. The search of a model is the same procedure one level down, and it is shared by all histories at which the model occurs.
+//! Work is counted in products (state, other agent's action, next state, observations); no clock is read unless `--clock` is given.
+
+use std::rc::Rc;
+
+use rustc_hash::FxHashMap;
+
+use super::rounding_allowance;
+use crate::belief::{Error, Model};
+use crate::exact::TIE_TOLERANCE;
+use crate::num::{argmax, max, min};
+use crate::physics::Physics;
+
+mod command;
+mod floor;
+mod side;
+#[cfg(test)]
+mod tests;
+mod tree;
+
+pub use command::{decide, main};
+use floor::Floor;
+use side::Side;
+use tree::Tree;
+
+/// Levels 0 to 4.
+pub const LEVELS: usize = 5;
+
+/// The actions in a set.
+pub fn bits(mut set: u32) -> impl Iterator<Item = usize> {
+    std::iter::from_fn(move || {
+        if set == 0 {
+            return None;
+        }
+        let k = set.trailing_zeros() as usize;
+        set &= set - 1;
+        Some(k)
+    })
+}
+
+/// What is known about the best actions: those that may be best, and those that are.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Verdict {
+    pub possible: u32,
+    pub certain: u32,
+}
+
+/// The verdict of proven lower bounds `margin(x, b)` on value(x) - value(b), with the tolerance of the exact solver's policy: an action is
+/// best if its value is at least `best - TIE_TOLERANCE * max(1, |best|)`. The best value lies in [lo, up]; `rounding` is what rounding can
+/// explain in a margin.
+pub fn verdict(n: usize, margin: impl Fn(usize, usize) -> f64, lo: f64, up: f64, rounding: f64) -> Verdict {
+    let wide = TIE_TOLERANCE * max(max(1.0, lo.abs()), up.abs());
+    let tight = if lo <= 0.0 && 0.0 <= up { TIE_TOLERANCE } else { TIE_TOLERANCE * max(1.0, min(lo.abs(), up.abs())) };
+    let possible = (0..n).filter(|&a| (0..n).all(|b| b == a || margin(b, a) <= wide + rounding)).fold(0, |m, a| m | 1 << a);
+    let mut certain = bits(possible).filter(|&a| (0..n).all(|b| b == a || margin(a, b) >= rounding - tight)).fold(0, |m, a| m | 1 << a);
+    if possible.count_ones() == 1 {
+        certain = possible;
+    }
+    Verdict { possible, certain }
+}
+
+/// Which own actions a search works on.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Order {
+    /// The leader (its smallest margin is the largest) against its strongest rival: the widest open part of the two plans.
+    Pair,
+    /// The action with the largest upper value among those that are not closed.
+    Upper,
+    /// One step on the leader and one on its strongest rival.
+    Both,
+}
+
+#[derive(Clone, Debug)]
+pub struct Config {
+    /// At the decision's own root, where one proven action is enough.
+    pub top: Order,
+    /// Inside models, by their level.
+    pub inside: [Order; LEVELS],
+    /// The whole set of best actions at the decision's own root as well.
+    pub set: bool,
+    /// A round works on every model with at least half of the largest width, not on one.
+    pub half: bool,
+    /// Settled mass goes on before any model is worked on.
+    pub own_first: bool,
+    /// A step goes to the widest history below, and there on, instead of to the widest single open part of the plan.
+    pub branch: bool,
+    /// Models of level 1 share one graph of beliefs.
+    pub share: bool,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        let mut inside = [Order::Pair; LEVELS];
+        inside[1] = Order::Upper;
+        Config {
+            top: Order::Pair,
+            inside,
+            set: false,
+            half: false,
+            own_first: false,
+            branch: false,
+            share: true,
+        }
+    }
+}
+
+impl Config {
+    pub fn order(&self, level: usize, top: bool) -> Order {
+        if top { self.top } else { self.inside[level] }
+    }
+}
+
+/// The work done so far, by the level of the agent whose search did it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Counts {
+    /// Products (state, other action, next state, observations) behind openings.
+    pub rows: [u64; LEVELS],
+    /// The same behind updates of a model's belief that no opening had made.
+    pub updates: [u64; LEVELS],
+    /// The same behind the vectors of the lower policy.
+    pub vectors: [u64; LEVELS],
+    /// Products of a mass with an entry of a table or of a vector.
+    pub glances: [u64; LEVELS],
+    /// Actions opened at a history, histories with mass, rounds.
+    pub opened: [u64; LEVELS],
+    pub nodes: [u64; LEVELS],
+    pub rounds: [u64; LEVELS],
+    /// Models met; settled by the tables alone; worked on; settled after that, and of these the ones settled by the searches of others.
+    pub met: [u64; LEVELS],
+    pub by_tables: [u64; LEVELS],
+    pub worked: [u64; LEVELS],
+    pub settled: [u64; LEVELS],
+    pub by_others: [u64; LEVELS],
+}
+
+impl Counts {
+    /// The products of all kinds but the glances: what `--budget` limits.
+    pub fn work(&self) -> u64 {
+        self.rows.iter().chain(&self.updates).chain(&self.vectors).sum()
+    }
+}
+
+/// An open item: a part of the other agent's possible minds that is carried as one. A search over histories knows of it only the actions
+/// that may still be best for it, whether that set is final, and two ways to work on it: `narrow` (one step) and `close` (until final).
+/// Today every item is one model.
+pub struct Item {
+    pub agent: usize,
+    pub level: usize,
+    /// The actions that may still be best; once `done`, the item draws uniformly from them.
+    pub possible: u32,
+    pub done: bool,
+    /// Counts the changes of the two fields above.
+    pub version: u32,
+    worked: bool,
+    kind: Kind,
+    /// After (own action, observation).
+    next: FxHashMap<(usize, u32), u32>,
+}
+
+enum Kind {
+    /// A level-0 model: every action with the same probability, always.
+    Random,
+    /// A level-1 model: a point of the shared graph.
+    Point { belief: u32, point: u32 },
+    /// A model of level 2 and above: a search of its own over its histories. None while that search runs.
+    Tree(Option<Box<Tree>>),
+}
+
+/// (state, item, weight).
+type Atom = (u32, u32, f64);
+
+/// Everything that one decision knows: the items, the tables and the work done.
+pub struct Minds {
+    pub config: Config,
+    pub horizon: usize,
+    pub gamma: f64,
+    pub items: Vec<Item>,
+    /// Items by content: level 1 by belief of the graph, above by (agent, level, atoms).
+    points: [FxHashMap<u32, u32>; 2],
+    /// Level-1 items by the point where their search begins.
+    roots: [FxHashMap<u32, u32>; 2],
+    trees: FxHashMap<(usize, usize, Box<[(u32, u32, u64)]>), Vec<(u32, Rc<[Atom]>)>>,
+    random: [u32; 2],
+    side: [Side; 2],
+    floor: [Floor; 2],
+    pub counts: Counts,
+    /// Counts the changes of any item.
+    epoch: u64,
+    /// By agent: what rounding can explain in a margin, and the width below which nothing is worked on.
+    rounding: [f64; 2],
+    narrow: [f64; 2],
+}
+
+/// Beliefs are one if the sum of their absolute differences is at most this; they are looked up by probabilities equal to 11 digits.
+const SAME: f64 = 1e-13;
+
+fn quantized(p: f64) -> u64 {
+    (p * 1e11).round() as u64
+}
+
+impl Minds {
+    pub fn new(physics: &Rc<dyn Physics>, horizon: usize, gamma: f64, config: Config) -> Minds {
+        let bounds = [physics.reward_bounds(0), physics.reward_bounds(1)];
+        // Rounding, and the return that a belief can lose by being merged with its equal.
+        let rounding = bounds.map(|b| {
+            let returns = (0..horizon).fold(0.0, |x, _| 1.0 + gamma * x);
+            rounding_allowance(b, gamma, horizon) + SAME * returns * max(b.0.abs(), b.1.abs())
+        });
+        let mut minds = Minds {
+            horizon,
+            gamma,
+            items: Vec::new(),
+            points: Default::default(),
+            roots: Default::default(),
+            trees: FxHashMap::default(),
+            random: [0; 2],
+            side: [Side::new(physics, 0, gamma, horizon), Side::new(physics, 1, gamma, horizon)],
+            floor: [Floor::new(), Floor::new()],
+            config,
+            counts: Counts::default(),
+            epoch: 0,
+            rounding,
+            narrow: [TIE_TOLERANCE * 1e-3; 2],
+        };
+        for agent in 0..2 {
+            let all = (1 << minds.side[agent].n) - 1;
+            minds.random[agent] = minds.add(agent, 0, Verdict { possible: all, certain: all }, Kind::Random);
+        }
+        minds
+    }
+
+    fn add(&mut self, agent: usize, level: usize, v: Verdict, kind: Kind) -> u32 {
+        let done = v.possible == v.certain;
+        self.counts.met[level] += 1;
+        self.counts.by_tables[level] += done as u64;
+        self.items.push(Item { agent, level, possible: v.possible, done, version: 0, worked: false, kind, next: FxHashMap::default() });
+        self.items.len() as u32 - 1
+    }
+
+    /// The item of a nested belief as the exact filter gives it.
+    pub fn item_of(&mut self, model: &Model) -> Result<u32, Error> {
+        let (agent, level) = (model.frame.agent, model.frame.level);
+        match level {
+            0 => Ok(self.random[agent]),
+            1 => {
+                let mut support: Vec<(u32, f64)> = model.belief.as_ref().unwrap().mass.iter().map(|(s, _, w)| (*s, *w)).collect();
+                support.sort_unstable_by_key(|x| x.0);
+                Ok(self.point_item(agent, support))
+            }
+            _ => {
+                let atoms = self.atoms_of(model)?;
+                self.tree_item(agent, level, atoms)
+            }
+        }
+    }
+
+    fn atoms_of(&mut self, model: &Model) -> Result<Vec<Atom>, Error> {
+        let belief = model.belief.clone().unwrap();
+        belief.mass.iter().map(|(s, m, w)| Ok((*s, self.item_of(m)?, *w))).collect()
+    }
+
+    /// The search of agent i's own decision from its nested belief.
+    pub fn root_of(&mut self, model: &Model) -> Result<Tree, Error> {
+        let atoms = self.atoms_of(model)?;
+        Ok(self.plant(model.frame.agent, model.frame.level, by_item(atoms).1))
+    }
+
+    /// The level-1 model with this belief (sorted by state, of total 1).
+    fn point_item(&mut self, agent: usize, support: Vec<(u32, f64)>) -> u32 {
+        let belief = self.floor[agent].model(support, self.side[agent].n);
+        self.point_item_at(agent, belief)
+    }
+
+    fn point_item_at(&mut self, agent: usize, belief: u32) -> u32 {
+        if let Some(&item) = self.points[agent].get(&belief) {
+            return item;
+        }
+        let point = self.floor[agent].point(&mut self.side[agent], &mut self.counts, belief, self.horizon);
+        let v = self.floor[agent].verdict(point, self.rounding[agent]);
+        let item = self.add(agent, 1, v, Kind::Point { belief, point });
+        self.points[agent].insert(belief, item);
+        self.roots[agent].insert(point, item);
+        item
+    }
+
+    /// The model of level 2 or above with these atoms, in any order and scale.
+    fn tree_item(&mut self, agent: usize, level: usize, atoms: Vec<Atom>) -> Result<u32, Error> {
+        let (flat, mass) = by_item(atoms);
+        let key: Box<[(u32, u32, u64)]> = flat.iter().map(|&(s, m, w)| (s, m, quantized(w))).collect();
+        if let Some(found) = self.trees.get(&(agent, level, key.clone())) {
+            for (item, atoms) in found {
+                if atoms.iter().zip(&flat).map(|(x, y)| (x.2 - y.2).abs()).sum::<f64>() <= SAME {
+                    return Ok(*item);
+                }
+            }
+        }
+        let tree = self.plant(agent, level, mass);
+        let item = self.add(agent, level, tree.verdict, Kind::Tree(Some(Box::new(tree))));
+        self.trees.entry((agent, level, key)).or_default().push((item, flat.into()));
+        Ok(item)
+    }
+
+    /// One step inside an item. Its set of possible actions can only shrink.
+    pub fn narrow(&mut self, x: u32) -> Result<(), Error> {
+        let item = &mut self.items[x as usize];
+        assert!(!item.done, "A settled item needs no work");
+        let (agent, level) = (item.agent, item.level);
+        let rounds = self.counts.rounds[level];
+        let v = match &mut item.kind {
+            Kind::Random => unreachable!("a level-0 model is settled"),
+            Kind::Point { point, .. } => {
+                let point = *point;
+                let (side, counts) = (&mut self.side[agent], &mut self.counts);
+                let (v, opened) = self.floor[agent].round(side, counts, &self.config, self.narrow[agent], self.rounding[agent], point);
+                self.counts.rounds[1] += (opened > 0) as u64;
+                v
+            }
+            Kind::Tree(tree) => {
+                let mut tree = tree.take().expect("a model does not occur inside itself");
+                let result = self.step(&mut tree, false, false);
+                let v = tree.verdict;
+                self.items[x as usize].kind = Kind::Tree(Some(tree));
+                result?;
+                v
+            }
+        };
+        if self.counts.rounds[level] > rounds && !std::mem::replace(&mut self.items[x as usize].worked, true) {
+            self.counts.worked[level] += 1;
+        }
+        self.learn(x, v);
+        // What was opened for this model may have settled others.
+        for point in self.floor[agent].news() {
+            let other = self.roots[agent][&point];
+            if !self.items[other as usize].done {
+                let v = self.floor[agent].verdict(point, self.rounding[agent]);
+                self.learn(other, v);
+            }
+        }
+        Ok(())
+    }
+
+    fn learn(&mut self, x: u32, v: Verdict) {
+        let item = &mut self.items[x as usize];
+        let done = v.possible == v.certain;
+        if v.possible != item.possible || done {
+            (item.possible, item.done) = (v.possible, done);
+            item.version += 1;
+            self.epoch += 1;
+            if done {
+                self.counts.settled[item.level] += 1;
+                self.counts.by_others[item.level] += !item.worked as u64;
+            }
+        }
+    }
+
+    /// Work on an item until its set is final.
+    pub fn close(&mut self, x: u32) -> Result<(), Error> {
+        while !self.items[x as usize].done {
+            self.narrow(x)?;
+        }
+        Ok(())
+    }
+
+    /// The item after its own action and private observation.
+    pub fn advance(&mut self, x: u32, action: usize, observation: u32) -> Result<u32, Error> {
+        if let Some(&next) = self.items[x as usize].next.get(&(action, observation)) {
+            return Ok(next);
+        }
+        let (agent, level) = (self.items[x as usize].agent, self.items[x as usize].level);
+        let after: Vec<(u32, u32)> = match &self.items[x as usize].kind {
+            Kind::Random => return Ok(x),
+            &Kind::Point { belief, .. } => {
+                let after = self.floor[agent].after(&mut self.side[agent], &mut self.counts, self.config.share, belief, action, observation);
+                after.into_iter().map(|(o, belief)| (o, self.point_item_at(agent, belief))).collect()
+            }
+            Kind::Tree(_) => {
+                let kids = self.exact_kids(x, action)?;
+                kids.into_iter().map(|(o, atoms)| Ok((o, self.tree_item(agent, level, atoms)?))).collect::<Result<_, Error>>()?
+            }
+        };
+        for (o, next) in after {
+            self.items[x as usize].next.insert((action, o), next);
+        }
+        self.items[x as usize].next.get(&(action, observation)).copied().ok_or_else(|| {
+            Error::Unsupported(format!("A model of level {level} meets an observation that it holds impossible after action {action}"))
+        })
+    }
+}
+
+/// Atoms merged, scaled to total 1 and sorted by (item, state); the same as one mass over states for each item.
+fn by_item(mut atoms: Vec<Atom>) -> (Vec<Atom>, Vec<(u32, Vec<(u32, f64)>)>) {
+    atoms.sort_by_key(|x| (x.1, x.0));
+    let mut flat: Vec<Atom> = Vec::with_capacity(atoms.len());
+    for (s, m, w) in atoms {
+        match flat.last_mut() {
+            Some(last) if (last.0, last.1) == (s, m) => last.2 += w,
+            _ => flat.push((s, m, w)),
+        }
+    }
+    let total: f64 = flat.iter().map(|x| x.2).sum();
+    flat.iter_mut().for_each(|x| x.2 /= total);
+    let mass = flat.chunk_by(|x, y| x.1 == y.1).map(|group| (group[0].1, group.iter().map(|x| (x.0, x.2)).collect())).collect();
+    (flat, mass)
+}
+
+impl Minds {
+    /// Work until agent i's decision is proven or `budget` products are spent. `look` sees the state before the first round and after
+    /// every round.
+    pub fn run(&mut self, t: &mut Tree, budget: u64, mut look: impl FnMut(&mut Minds, &Tree)) -> Result<bool, Error> {
+        self.settle(t);
+        let one = !self.config.set;
+        let mut finished = Self::finished(t, one);
+        look(self, t);
+        while !finished && self.counts.work() < budget {
+            finished = self.step(t, one, true)?;
+            look(self, t);
+        }
+        Ok(finished)
+    }
+
+    /// The leader, and how much it can lose at most against the best action.
+    pub fn standing(&self, t: &Tree) -> (usize, f64) {
+        let n = self.side[t.agent].n;
+        let regret = |x: usize| {
+            if t.verdict.certain >> x & 1 == 1 { 0.0 } else { (0..n).filter(|&b| b != x).fold(0.0, |m, b| max(m, -t.margin[x * n + b])) }
+        };
+        let leaders: Vec<usize> = bits(t.verdict.possible).collect();
+        let k = argmax(leaders.iter().map(|&x| -regret(x))).expect("a possible action");
+        (leaders[k], regret(leaders[k]))
+    }
+}

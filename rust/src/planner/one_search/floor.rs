@@ -1,0 +1,324 @@
+//! Level-1 models: an agent whose opponent draws its actions uniformly at random. Their searches share one graph: equal beliefs are one
+//! belief, for every model and every number of steps to go, so no belief is updated twice by the same action, and what one model's search
+//! learns below a belief holds for every model that reaches it.
+
+use std::rc::Rc;
+
+use rustc_hash::FxHashMap;
+
+use super::side::Side;
+use super::{bits, quantized, Config, Counts, Order, Verdict, SAME};
+use crate::num::argmax;
+
+/// What one own action does at a belief, whatever the number of steps to go.
+struct Opening {
+    reward: f64,
+    /// (following belief, probability), observations with the same following belief together.
+    following: Box<[(u32, f64)]>,
+    /// (own observation, following belief), sorted.
+    by_observation: Box<[(u32, u32)]>,
+}
+
+struct Belief {
+    /// (state, probability), sorted by state.
+    support: Rc<[(u32, f64)]>,
+    opened: Box<[Option<Rc<Opening>>]>,
+}
+
+/// A belief with r steps to go.
+struct Point {
+    belief: u32,
+    r: usize,
+    /// The interval of every own action.
+    lo: Box<[f64]>,
+    up: Box<[f64]>,
+    /// The width of the widest single action that is not opened yet in the plan that begins with each own action, weighted by the
+    /// probability and the discount with which it enters the interval here.
+    wide: Box<[f64]>,
+    /// (following point, probability) below every action that is opened here.
+    below: Box<[Option<Rc<[(u32, f64)]>>]>,
+    /// (point, its action) above.
+    above: Vec<(u32, u8)>,
+}
+
+impl Point {
+    fn best(&self) -> usize {
+        argmax(self.up.iter().copied()).unwrap()
+    }
+    /// The interval of the value, and the widest single open action in the plan of the largest upper value.
+    fn summary(&self) -> (f64, f64, f64) {
+        (self.lo[argmax(self.lo.iter().copied()).unwrap()], self.up[self.best()], self.wide[self.best()])
+    }
+}
+
+pub struct Floor {
+    beliefs: Vec<Belief>,
+    index: FxHashMap<Box<[(u32, u64)]>, Vec<u32>>,
+    points: Vec<Point>,
+    at: FxHashMap<(u32, usize), u32>,
+    /// The points without anything above them whose intervals changed since `news` was read: the roots of models.
+    changed: Vec<u32>,
+}
+
+impl Floor {
+    pub fn new() -> Floor {
+        Floor { beliefs: Vec::new(), index: FxHashMap::default(), points: Vec::new(), at: FxHashMap::default(), changed: Vec::new() }
+    }
+
+    fn fresh(&mut self, support: Vec<(u32, f64)>, n: usize) -> u32 {
+        self.beliefs.push(Belief { support: support.into(), opened: vec![None; n].into_boxed_slice() });
+        self.beliefs.len() as u32 - 1
+    }
+
+    /// The belief with this support (sorted by state, of total 1): equal beliefs are one.
+    pub fn model(&mut self, support: Vec<(u32, f64)>, n: usize) -> u32 {
+        let key: Box<[(u32, u64)]> = support.iter().map(|&(s, p)| (s, quantized(p))).collect();
+        if let Some(found) = self.index.get(&key) {
+            for &id in found {
+                let known = &self.beliefs[id as usize].support;
+                if known.iter().zip(&support).map(|(x, y)| (x.1 - y.1).abs()).sum::<f64>() <= SAME {
+                    return id;
+                }
+            }
+        }
+        let id = self.fresh(support, n);
+        self.index.entry(key).or_default().push(id);
+        id
+    }
+
+    pub fn support(&self, belief: u32) -> Rc<[(u32, f64)]> {
+        self.beliefs[belief as usize].support.clone()
+    }
+
+    /// One pass over the belief: the reward of action `a` and the following belief after every observation.
+    fn open(&mut self, side: &mut Side, share: bool, belief: u32, a: usize, rows: &mut u64) -> Rc<Opening> {
+        if let Some(o) = &self.beliefs[belief as usize].opened[a] {
+            return o.clone();
+        }
+        let support = self.support(belief);
+        let mut reward = 0.0;
+        let mut flat: Vec<(u32, u32, f64)> = Vec::new();
+        for &(s, p) in support.iter() {
+            let average = side.average(s, a);
+            reward += p * average.reward;
+            *rows += average.own;
+            flat.extend(average.rows.iter().map(|&(o, t, w)| (o, t, p * w)));
+        }
+        flat.sort_unstable_by_key(|x| (x.0, x.1));
+        let (mut following, mut by_observation): (Vec<(u32, f64)>, Vec<(u32, u32)>) = (Vec::new(), Vec::new());
+        for group in flat.chunk_by(|x, y| x.0 == y.0) {
+            let (total, support) = normalized(group.iter().map(|x| (x.1, x.2)));
+            // Without the shared graph every model has a tree of its own, as in the prototypes.
+            let next = if share { self.model(support, side.n) } else { self.fresh(support, side.n) };
+            by_observation.push((group[0].0, next));
+            match following.iter_mut().find(|x| x.0 == next) {
+                Some(x) => x.1 += total,
+                None => following.push((next, total)),
+            }
+        }
+        let opening = Rc::new(Opening { reward, following: following.into(), by_observation: by_observation.into() });
+        self.beliefs[belief as usize].opened[a] = Some(opening.clone());
+        opening
+    }
+
+    /// (observation, following belief) after action `a`: with the shared graph for every observation, else only for the one that is asked.
+    pub fn after(&mut self, side: &mut Side, counts: &mut Counts, share: bool, belief: u32, a: usize, observation: u32) -> Vec<(u32, u32)> {
+        if share {
+            return self.open(side, true, belief, a, &mut counts.updates[1]).by_observation.to_vec();
+        }
+        let mut mass: Vec<(u32, f64)> = Vec::new();
+        for &(s, p) in self.support(belief).iter() {
+            for b in 0..side.others {
+                let event = side.event(s, a, b);
+                counts.updates[1] += event.next.len() as u64;
+                for x in event.next.iter() {
+                    mass.extend(x.own.iter().filter(|o| o.0 == observation).map(|o| (x.to, p / side.others as f64 * x.p * o.1)));
+                }
+            }
+        }
+        if mass.is_empty() {
+            return Vec::new();
+        }
+        mass.sort_unstable_by_key(|x| x.0);
+        vec![(observation, self.model(normalized(mass.into_iter()).1, side.n))]
+    }
+
+    /// The belief with r steps to go; at first every action has the interval that the tables give.
+    pub fn point(&mut self, side: &mut Side, counts: &mut Counts, belief: u32, r: usize) -> u32 {
+        if let Some(&p) = self.at.get(&(belief, r)) {
+            return p;
+        }
+        let n = side.n;
+        let (mut lo, mut up) = (vec![0.0; n], vec![0.0; n]);
+        let support = self.support(belief);
+        for &(s, p) in support.iter() {
+            let known = side.known(r, s);
+            for a in 0..n {
+                lo[a] += p * known[a];
+                up[a] += p * known[n + a];
+            }
+        }
+        if r == 1 {
+            up.copy_from_slice(&lo);
+        }
+        counts.glances[1] += (support.len() * n * if r == 1 { 1 } else { 2 }) as u64;
+        counts.nodes[1] += 1;
+        let id = self.points.len() as u32;
+        let wide = lo.iter().zip(&up).map(|(l, u)| u - l).collect();
+        self.points.push(Point { belief, r, lo: lo.into(), up: up.into(), wide, below: vec![None; n].into_boxed_slice(), above: Vec::new() });
+        self.at.insert((belief, r), id);
+        id
+    }
+
+    pub fn verdict(&self, point: u32, rounding: f64) -> Verdict {
+        let p = &self.points[point as usize];
+        let (lo, up, _) = p.summary();
+        super::verdict(p.lo.len(), |x, b| p.lo[x] - p.up[b], lo, up, rounding)
+    }
+
+    /// The roots of models whose intervals changed since this was asked last.
+    pub fn news(&mut self) -> Vec<u32> {
+        std::mem::take(&mut self.changed)
+    }
+
+    /// The interval of action `a` from the points below it, and its widest open action.
+    fn renew(&mut self, gamma: f64, counts: &mut Counts, point: u32, a: usize) {
+        let p = &self.points[point as usize];
+        let below = p.below[a].clone().expect("an opened action");
+        let reward = self.beliefs[p.belief as usize].opened[a].as_ref().unwrap().reward;
+        let (mut lo, mut up, mut wide) = (reward, reward, 0.0);
+        for &(q, w) in below.iter() {
+            let q = self.points[q as usize].summary();
+            lo += gamma * w * q.0;
+            up += gamma * w * q.1;
+            wide = if gamma * w * q.2 > wide { gamma * w * q.2 } else { wide };
+        }
+        counts.glances[1] += 2 * below.len() as u64;
+        let p = &mut self.points[point as usize];
+        // Both intervals hold the value: keep what is known, but never let rounding cross the ends.
+        lo = if lo > p.lo[a] { lo } else { p.lo[a] };
+        up = if up < p.up[a] { up } else { p.up[a] };
+        if lo > up {
+            let middle = 0.5 * (lo + up);
+            (lo, up) = (middle, middle);
+        }
+        (p.lo[a], p.up[a], p.wide[a]) = (lo, up, wide);
+    }
+
+    /// Carries a change of the interval of `point` to everything above it.
+    fn carry(&mut self, gamma: f64, counts: &mut Counts, point: u32) {
+        let mut level = vec![point];
+        while !level.is_empty() {
+            let mut next: Vec<(u32, u8)> = Vec::new();
+            for &q in &level {
+                let above = &self.points[q as usize].above;
+                if above.is_empty() {
+                    self.changed.push(q);
+                }
+                next.extend(above);
+            }
+            next.sort_unstable();
+            next.dedup();
+            level.clear();
+            for (p, a) in next {
+                let before = self.points[p as usize].summary();
+                self.renew(gamma, counts, p, a as usize);
+                // A root is read action by action, any other point by its summary.
+                let point = &self.points[p as usize];
+                if (point.above.is_empty() || point.summary() != before) && level.last() != Some(&p) {
+                    level.push(p);
+                }
+            }
+        }
+    }
+
+    /// One round of the model whose root is `point`: the verdict after it, and the actions opened for it.
+    pub fn round(&mut self, side: &mut Side, counts: &mut Counts, config: &Config, narrow: f64, rounding: f64, point: u32) -> (Verdict, u64) {
+        let v = self.verdict(point, rounding);
+        if v.possible == v.certain {
+            return (v, 0);
+        }
+        let p = &self.points[point as usize];
+        // Every action that may be best and is not closed, the largest upper value first.
+        let mut picks: Vec<usize> = bits(v.possible).filter(|&a| p.up[a] - p.lo[a] > narrow).collect();
+        picks.sort_by(|&a, &b| p.up[b].partial_cmp(&p.up[a]).unwrap());
+        let order = config.order(1, false);
+        // How many of the picks get a step each.
+        let mut steps = 1;
+        if order != Order::Upper {
+            // The leader and its strongest rival first, the wider of the two before the other.
+            let leader = bits(v.possible).reduce(|x, a| if p.lo[a] > p.lo[x] { a } else { x }).unwrap();
+            let rival = bits(v.possible).filter(|&a| a != leader).reduce(|x, a| if p.up[a] > p.up[x] { a } else { x }).unwrap();
+            let width = |a: usize| if a == leader || a == rival { p.up[a] - p.lo[a] } else { f64::NEG_INFINITY };
+            picks.sort_by(|&a, &b| width(b).partial_cmp(&width(a)).unwrap());
+            if order == Order::Both {
+                steps = picks.iter().filter(|&&a| a == leader || a == rival).count().max(1);
+            }
+        }
+        let mut opened = 0;
+        for (k, a) in picks.into_iter().enumerate() {
+            if opened > 0 && k >= steps {
+                break;
+            }
+            if self.step(side, counts, config, narrow, point, a) {
+                opened += 1;
+                let v = self.verdict(point, rounding);
+                if v.possible == v.certain {
+                    return (v, opened);
+                }
+            }
+        }
+        if opened > 0 {
+            return (self.verdict(point, rounding), opened);
+        }
+        // Nothing is left to open: what is still possible is best up to rounding.
+        (Verdict { possible: v.possible, certain: v.possible }, 0)
+    }
+
+    /// Opens one action in the plan that begins with action `a`: the widest single one, or with `branch` the one that is met by following
+    /// the widest history. False if nothing in the plan is wide enough.
+    fn step(&mut self, side: &mut Side, counts: &mut Counts, config: &Config, narrow: f64, point: u32, a: usize) -> bool {
+        let (mut point, mut a, mut weight) = (point, a, 1.0);
+        while let Some(below) = &self.points[point as usize].below[a] {
+            let width = |q: u32| {
+                let (lo, up, wide) = self.points[q as usize].summary();
+                if config.branch { up - lo } else { wide }
+            };
+            let k = argmax(below.iter().map(|&(q, w)| w * width(q))).expect("a following belief");
+            let (q, w) = below[k];
+            weight *= side.gamma * w;
+            if weight * width(q) <= narrow {
+                return false;
+            }
+            (point, a) = (q, self.points[q as usize].best());
+        }
+        let (belief, r) = (self.points[point as usize].belief, self.points[point as usize].r);
+        if r == 1 || weight * (self.points[point as usize].up[a] - self.points[point as usize].lo[a]) <= narrow {
+            return false;
+        }
+        let opening = self.open(side, config.share, belief, a, &mut counts.rows[1]);
+        counts.opened[1] += 1;
+        let below: Vec<(u32, f64)> = opening.following.iter().map(|&(b, w)| (self.point(side, counts, b, r - 1), w)).collect();
+        for &(q, _) in &below {
+            self.points[q as usize].above.push((point, a as u8));
+        }
+        self.points[point as usize].below[a] = Some(below.into());
+        self.renew(side.gamma, counts, point, a);
+        self.carry(side.gamma, counts, point);
+        true
+    }
+}
+
+/// Masses (state, weight), sorted by state: their total, and the merged masses scaled to total 1.
+fn normalized(mass: impl Iterator<Item = (u32, f64)>) -> (f64, Vec<(u32, f64)>) {
+    let mut out: Vec<(u32, f64)> = Vec::new();
+    for (s, w) in mass {
+        match out.last_mut() {
+            Some(last) if last.0 == s => last.1 += w,
+            _ => out.push((s, w)),
+        }
+    }
+    let total: f64 = out.iter().map(|x| x.1).sum();
+    out.iter_mut().for_each(|x| x.1 /= total);
+    (total, out)
+}
