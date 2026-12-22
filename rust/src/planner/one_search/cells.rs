@@ -62,6 +62,9 @@ pub struct Simplex {
     pub possible: u32,
     /// The corner with the most room between upper values and plans; None if there is no room at any.
     ask: Option<usize>,
+    /// How many plans have been held against the upper values at its corners, and how often these values had fallen by then.
+    held: usize,
+    falls: u64,
 }
 
 struct Cell {
@@ -80,8 +83,12 @@ struct Known {
     up: Box<[f64]>,
     /// By plan: its return. The first n repeat an action to the end; then n for every solved belief, one for each first action.
     returns: Vec<f64>,
+    /// The first plan with the largest return.
+    best: usize,
     /// How many solved beliefs have been asked.
     asked: usize,
+    /// How often an upper value has fallen.
+    falls: u64,
 }
 
 /// After one own action: (own observation, its probability, the belief behind it), sorted by observation.
@@ -140,7 +147,7 @@ impl Minds {
             return Ok(at.1);
         }
         let all = (1 << self.side[agent].n) - 1;
-        let item = self.cell_item(agent, vec![Simplex { corners, volume, possible: all, ask: None }], Verdict { possible: all, certain: 0 });
+        let item = self.cell_item(agent, vec![Simplex { corners, volume, possible: all, ask: None, held: 0, falls: 0 }], Verdict { possible: all, certain: 0 });
         self.cells[agent].index.entry(key).or_default().push((exact, item));
         self.judge(item);
         Ok(item)
@@ -305,12 +312,20 @@ impl Minds {
         let at: Vec<&Known> = live.iter().map(|&k| &self.cells[agent].known[&x.corners[k].belief]).collect();
         let weight: Vec<f64> = live.iter().map(|&k| x.corners[k].weight).collect();
         let plans = at[0].returns.len();
-        let best: Vec<f64> = at.iter().map(|c| c.returns.iter().fold(f64::NEG_INFINITY, |m, &v| max(m, v))).collect();
-        self.counts.reads[1] += (plans * live.len() * (1 + x.possible.count_ones() as usize)) as u64;
-        let mut thin = 0.0;
+        let best: Vec<f64> = at.iter().map(|c| c.returns[c.best]).collect();
+        // A plan that has put no action out before does so only if an upper value has fallen since.
+        let falls = at.iter().map(|c| c.falls).sum();
+        let old = if falls == x.falls { x.held } else { 0 };
+        (x.held, x.falls) = (plans, falls);
+        let (mut thin, mut reads) = (0.0, 0);
         for y in bits(x.possible) {
             let mut layer = f64::INFINITY;
-            for p in 0..plans {
+            reads += 2 * live.len();
+            if (0..live.len()).any(|k| best[k] < at[k].up[y] - near) {
+                continue;
+            }
+            reads += (plans - old) * live.len();
+            for p in old..plans {
                 if (0..live.len()).any(|k| at[k].returns[p] < at[k].up[y] - near) {
                     continue;
                 }
@@ -333,14 +348,16 @@ impl Minds {
         assert!(x.possible != 0, "An action is always left");
         let top: Vec<f64> = at.iter().map(|c| bits(x.possible).fold(f64::NEG_INFINITY, |m, y| max(m, c.up[y]))).collect();
         let everywhere = |y: usize| (y..plans).step_by(n).any(|p| (0..live.len()).all(|k| at[k].returns[p] >= top[k] - near));
-        let next = if x.possible.count_ones() == 1 || bits(x.possible).all(everywhere) {
+        let no_room = top.iter().zip(&best).all(|(t, b)| b >= &(t - near));
+        reads += if no_room { plans * live.len() } else { 0 };
+        let next = if x.possible.count_ones() == 1 || no_room && bits(x.possible).all(everywhere) {
             Next::Closed
         } else {
             let room: Vec<f64> = top.iter().zip(&best).map(|(t, b)| t - b).collect();
             let widest = argmax(room.iter().copied()).unwrap();
             x.ask = (room[widest] > near).then_some(live[widest]);
             // The plans that are the best known ones at some corner.
-            let mut winners: Vec<usize> = at.iter().map(|c| argmax(c.returns.iter().copied()).unwrap()).collect();
+            let mut winners: Vec<usize> = at.iter().map(|c| c.best).collect();
             winners.sort_unstable();
             winners.dedup();
             let mut cut: Option<(f64, Vec<f64>)> = None;
@@ -377,6 +394,7 @@ impl Minds {
             }
         };
         self.cells[agent].thin += thin;
+        self.counts.reads[1] += reads as u64;
         next
     }
 
@@ -393,11 +411,20 @@ impl Minds {
                     row.iter_mut().zip(table.iter()).for_each(|(v, t)| *v += p * t);
                 }
                 self.counts.lookups[1] += (2 * n * support.len()) as u64;
-                Known { table: row[n..].into(), up: row[n..].into(), returns: row[..n].to_vec(), asked: 0 }
+                let returns = row[..n].to_vec();
+                Known { table: row[n..].into(), up: row[n..].into(), best: argmax(returns.iter().copied()).unwrap(), returns, asked: 0, falls: 0 }
             }
         };
         for k in known.asked..solved {
+            let (up, plans) = (known.up.clone(), known.returns.len());
             self.floor[agent].tell(&mut self.side[agent], &mut self.counts, k, &support, &known.table, &mut known.up, &mut known.returns);
+            known.falls += (known.up != up) as u64;
+            for p in plans..known.returns.len() {
+                if known.returns[p] > known.returns[known.best] {
+                    known.best = p;
+                }
+            }
+            self.counts.reads[1] += 3 * n as u64;
         }
         known.asked = solved;
         self.cells[agent].known.insert(belief, known);
@@ -424,12 +451,13 @@ impl Minds {
         self.learn_at(agent, belief);
         let known = &self.cells[agent].known;
         let above: Vec<f64> = (0..self.side[agent].n).map(|y| x.corners.iter().zip(at).filter(|x| *x.1 > 0.0).map(|(c, w)| w * known[&c.belief].up[y]).sum()).collect();
-        let up = &mut self.cells[agent].known.get_mut(&belief).unwrap().up;
-        up.iter_mut().zip(&above).for_each(|(u, &a)| *u = min(*u, a));
+        let known = self.cells[agent].known.get_mut(&belief).unwrap();
+        known.falls += known.up.iter().zip(&above).any(|(u, a)| a < u) as u64;
+        known.up.iter_mut().zip(&above).for_each(|(u, &a)| *u = min(*u, a));
         (0..x.corners.len())
             .filter(|&k| part[k] > 0.0)
             .map(|k| {
-                let mut piece = Simplex { volume: x.volume * part[k], ..x.clone() };
+                let mut piece = Simplex { volume: x.volume * part[k], held: 0, falls: 0, ..x.clone() };
                 piece.corners[k] = corner.clone();
                 piece
             })
