@@ -17,12 +17,14 @@ use crate::physics::Physics;
 
 mod command;
 mod floor;
+mod replay;
 mod side;
 #[cfg(test)]
 mod tests;
 mod tree;
 
 pub use command::{decide, main};
+pub use replay::replayed;
 use floor::Floor;
 use side::Side;
 use tree::Tree;
@@ -181,6 +183,23 @@ impl Counts {
     }
 }
 
+/// Where a decision is given up, anywhere inside a search: the work and the making of the tables together, and the memory of the process.
+#[derive(Clone, Copy, Debug)]
+pub struct Cap {
+    pub products: u64,
+    pub memory_kib: u64,
+}
+
+impl Cap {
+    pub const NONE: Cap = Cap { products: u64::MAX, memory_kib: u64::MAX };
+}
+
+/// The memory that the process holds now.
+fn resident_kib() -> u64 {
+    let pages = std::fs::read_to_string("/proc/self/statm").ok().and_then(|text| text.split_whitespace().nth(1)?.parse::<u64>().ok());
+    4 * pages.expect("the size of the process in pages of 4 KiB")
+}
+
 /// An open item: a part of the other agent's possible minds that is carried as one. A search over histories knows of it only the actions
 /// that may still be best for it, whether that set is final, and two ways to work on it: `narrow` (one step) and `close` (until final).
 /// Today every item is one model.
@@ -229,6 +248,9 @@ pub struct Minds {
     side: [Side; 2],
     floor: [Floor; 2],
     pub counts: Counts,
+    pub cap: Cap,
+    /// Steps since the start, for the looks at the memory and at the tables, which cost something themselves.
+    steps: u64,
     /// Counts the changes of any item.
     epoch: u64,
     /// The room in which the open parts of a round are gathered.
@@ -265,6 +287,8 @@ impl Minds {
             floor: [Floor::new(config.share && config.reuse), Floor::new(config.share && config.reuse)],
             config,
             counts: Counts::default(),
+            cap: Cap::NONE,
+            steps: 0,
             epoch: 0,
             open: tree::Open::default(),
             rounding,
@@ -280,12 +304,25 @@ impl Minds {
 
     /// What a later decision begins with: the physics and the tables over physical states. Everything else is forgotten.
     pub fn later(self, physics: &Rc<dyn Physics>) -> Minds {
-        Minds { side: self.side, ..Minds::new(physics, self.horizon, self.gamma, self.config) }
+        Minds { side: self.side, cap: self.cap, ..Minds::new(physics, self.horizon, self.gamma, self.config) }
     }
 
     /// By agent: the products behind the tables over physical states that have been made.
     pub fn table_products(&self) -> [u64; 2] {
         [0, 1].map(|k| self.side[k].table_products())
+    }
+
+    /// Before every step of any search: is the cap reached? All that is proven so far stays proven.
+    fn allowed(&mut self) -> Result<(), Error> {
+        self.steps += 1;
+        let look = self.steps % 256 == 1;
+        if self.cap.products < u64::MAX && self.counts.work() + if look { self.table_products().iter().sum() } else { 0 } >= self.cap.products {
+            return Err(Error::Budget(format!("products, {}", self.cap.products)));
+        }
+        if look && self.cap.memory_kib < u64::MAX && resident_kib() >= self.cap.memory_kib {
+            return Err(Error::Budget(format!("memory, {} KiB", self.cap.memory_kib)));
+        }
+        Ok(())
     }
 
     fn add(&mut self, agent: usize, level: usize, v: Verdict, kind: Kind) -> u32 {
@@ -384,6 +421,7 @@ impl Minds {
 
     /// One step inside an item. Its set of possible actions can only shrink. `threat`: the action that would hurt the plan above most.
     pub fn narrow(&mut self, x: u32, threat: Option<usize>) -> Result<(), Error> {
+        self.allowed()?;
         let item = &mut self.items[x as usize];
         assert!(!item.done, "A settled item needs no work");
         let (agent, level) = (item.agent, item.level);

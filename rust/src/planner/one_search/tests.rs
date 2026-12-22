@@ -376,6 +376,74 @@ fn the_scale_of_the_past_changes_nothing() {
     assert!(shown > 10, "too few searches with several rounds");
 }
 
+/// The replay with this search's sets of best actions gives the exact solver's belief to the last bit.
+#[test]
+fn a_replay_without_the_exact_solver() {
+    let mut replayed_problems = 0;
+    let shapes = [("tiger-joint-v1", 2, 3, 3), ("tiger-joint-v3", 2, 2, 6), ("tiger-joint-v2", 3, 2, 2), ("uav-v2", 2, 2, 3), ("rc-cap4-v1", 2, 4, 5), ("pe-r23-v2", 2, 3, 2), ("wumpus3-v1", 2, 1, 1)];
+    for (domain, level, horizon, steps) in shapes {
+        for seed in 0..4 {
+            belief::reset();
+            let physics = variants::physics(domain).unwrap();
+            let Some(case) = played(&physics, level, horizon, steps, seed) else { continue };
+            let exact = super::command::replayed_exactly(&physics, level, horizon, &case.history).unwrap();
+            let model = replayed(&physics, level, horizon, GAMMA, &case.history, Cap::NONE).unwrap().0;
+            let atoms = |m: &Model| m.belief.as_ref().unwrap().mass.iter().map(|(s, other, w)| (*s, other.cid, w.to_bits())).collect::<Vec<_>>();
+            assert!(atoms(&exact) == atoms(&model), "{domain} level {level} seed {seed}: another belief");
+            assert_eq!(belief::digest_of(exact.belief.as_ref().unwrap()), belief::digest_of(model.belief.as_ref().unwrap()));
+            replayed_problems += 1;
+        }
+    }
+    assert!(replayed_problems > 20, "too few problems: {replayed_problems}");
+}
+
+/// A search given up at its cap, anywhere inside: what it says of the decision holds, and it says no more than it has proven.
+#[test]
+fn a_cap_leaves_what_is_proven() {
+    let (mut stopped, mut inside) = (0, 0);
+    for (domain, level, horizon, steps) in [("tiger-joint-v4", 2, 3, 2), ("tiger-joint-v2", 3, 2, 2), ("uav-v2", 2, 2, 2), ("rc-cap4-v1", 2, 4, 2)] {
+        for seed in 0..4 {
+            belief::reset();
+            let physics = variants::physics(domain).unwrap();
+            let Some(case) = played(&physics, level, horizon, steps, seed) else { continue };
+            let q = Exact::new(physics.clone(), horizon, GAMMA, REFERENCE_BRANCHES, usize::MAX).q_values(&case.model, horizon).unwrap();
+            let best = q[argmax(q.iter().copied()).unwrap()];
+            let exact = (0..q.len()).filter(|&a| q[a] >= best - TIE_TOLERANCE * max(1.0, best.abs())).fold(0u32, |m, a| m | 1 << a);
+            let run = |cap: Cap, open_past: bool| {
+                let mut minds = Minds::new(&physics, horizon, GAMMA, Config { open_past, set: true, ..Config::default() });
+                minds.cap = cap;
+                let tree = if open_past { minds.root_since(&build(&physics, level), &case.history) } else { minds.root_of(&case.model) };
+                // The cap may be reached before there is a decision to speak of.
+                let mut tree = match tree {
+                    Err(Error::Budget(_)) => return None,
+                    tree => tree.unwrap(),
+                };
+                let finished = match minds.run(&mut tree, u64::MAX, |_, _| ()) {
+                    Ok(finished) => finished,
+                    Err(Error::Budget(_)) => false,
+                    Err(e) => panic!("{e}"),
+                };
+                Some((finished, minds.standing(&tree), tree.verdict, minds.counts.work() + minds.table_products().iter().sum::<u64>()))
+            };
+            for open_past in [false, true] {
+                let whole = run(Cap::NONE, open_past).unwrap();
+                assert!(whole.0 && whole.2 == Verdict { possible: exact, certain: exact });
+                for part in [0, 1, 3, 10, 30, 60, 90, 99] {
+                    let limit = whole.3 * part / 100;
+                    let Some((finished, (leader, regret), verdict, _)) = run(Cap { products: limit, ..Cap::NONE }, open_past) else { continue };
+                    assert!(best - q[leader] <= regret + 1e-8 * max(1.0, best.abs()), "{domain} seed {seed}: the leader loses more than {regret}");
+                    assert!(exact & !verdict.possible == 0 && verdict.certain & !exact == 0, "{domain} seed {seed}: {verdict:?} against {exact:b}");
+                    stopped += !finished as u32;
+                    inside += (!finished && verdict.possible.count_ones() < q.len() as u32) as u32;
+                }
+                // Any process is larger than 1 KiB.
+                assert!(run(Cap { memory_kib: 1, ..Cap::NONE }, open_past).is_none_or(|x| !x.0 || whole.3 == x.3));
+            }
+        }
+    }
+    assert!(stopped > 40 && inside > 5, "too few searches were given up: {stopped}, {inside} of them with an action excluded");
+}
+
 /// One run with marks notes what runs with these budgets return, and a later decision with the same tables is the same decision.
 #[test]
 fn marks_and_a_later_decision() {
@@ -397,7 +465,7 @@ fn marks_and_a_later_decision() {
             problems += 1;
             let history: Vec<serde_json::Value> = case.history.iter().map(|&(a, o)| serde_json::json!([physics.action_name(0, a), physics.obs_value(o).to_json()])).collect();
             // As the command makes it: another way to the same belief differs in last digits.
-            let model = super::command::replayed(&physics, 2, horizon, &case.history).unwrap();
+            let model = replayed(&physics, 2, horizon, GAMMA, &case.history, Cap::NONE).unwrap().0;
             let digest = belief::digest_of(model.belief.as_ref().unwrap()).to_string();
             let json = serde_json::json!({"domain": domain, "level": 2, "horizon": horizon, "steps": steps, "seed": seed, "history": history, "digest": digest});
             let json = json.as_object().unwrap();

@@ -633,6 +633,9 @@ impl Minds {
             if entry.passed >> a & 1 == 1 || entry.since > 0 || !item.done {
                 continue;
             }
+            self.allowed()?;
+            let entry = &t.nodes[n as usize].entries[e];
+            let item = &self.items[entry.item as usize];
             let (item, possible, level) = (entry.item, item.possible, item.level);
             let q = 1.0 / possible.count_ones() as f64;
             for k in 0..entry.mass.len() {
@@ -1431,6 +1434,7 @@ impl Minds {
 
     /// One round. True if the search is finished.
     pub fn step(&mut self, t: &mut Tree, one: bool, top: bool, threat: Option<usize>) -> Result<bool, Error> {
+        self.allowed()?;
         if let Some((_, work)) = t.again.take_if(|again| again.0 == self.epoch) {
             self.counts.rounds[t.level] += 1;
             return self.work(t, work, &[], one);
