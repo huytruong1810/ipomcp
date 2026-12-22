@@ -723,7 +723,6 @@ impl Bank {
         for f in self.frontier.iter_mut() {
             f.nodes.clear();
         }
-        belief::forget_digests();
     }
 
     fn config_of(&self, model: &Model) -> Config {
