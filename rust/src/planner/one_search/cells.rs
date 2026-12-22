@@ -316,6 +316,12 @@ impl Cells {
     pub fn simplices(&self, id: u32) -> &[Simplex] {
         &self.cells[id as usize].simplices
     }
+
+    /// The most by which a plan returns more than the upper value of its first action, at any belief. More than rounding would be a fault.
+    pub fn crossed(&self) -> f64 {
+        let at = |k: &Known| (0..k.returns.len()).map(|p| (p, k.returns[p])).chain([(k.best, k.reach)]).map(|(p, value)| value - k.up[p % k.up.len()]).fold(0.0, max);
+        self.known.values().map(at).fold(0.0, max)
+    }
 }
 
 impl Minds {
@@ -347,7 +353,7 @@ impl Minds {
 
     fn corner(&mut self, agent: usize, given: &Given, place: Place) -> Corner {
         let parts: Vec<(u32, f64)> = given.iter().zip(place.iter()).map(|(g, x)| (g.0, g.1 * x)).filter(|x| x.1 > 0.0).collect();
-        let belief = if parts.is_empty() { NONE } else { self.between(agent, &parts) };
+        let belief = if parts.is_empty() { NONE } else { self.mixture(agent, &parts) };
         Corner { place, belief, weight: parts.iter().map(|x| x.1).sum() }
     }
 
@@ -418,7 +424,7 @@ impl Minds {
             None => {
                 let whole = simplices.swap_remove(widest);
                 let middle: Vec<f64> = whole.corners.iter().map(|c| (c.belief != NONE) as u8 as f64).collect();
-                let (corner, pieces) = self.cut(agent, &whole, &middle);
+                let (corner, pieces) = self.cut(agent, id, &whole, &middle);
                 self.cells[agent].cells[id].simplices.extend(pieces);
                 corner
             }
@@ -472,7 +478,7 @@ impl Minds {
             let closed = match self.look_inside(agent, id, &mut simplex) {
                 Next::Cut(at) => {
                     self.cells[agent].cuts += 1;
-                    todo.extend(self.cut(agent, &simplex, &at).1);
+                    todo.extend(self.cut(agent, id, &simplex, &at).1);
                     continue;
                 }
                 next => matches!(next, Next::Closed),
@@ -511,7 +517,7 @@ impl Minds {
 
     /// What is known at the corners of a simplex, and with that about its inside.
     fn look_inside(&mut self, agent: usize, cell: usize, x: &mut Simplex) -> Next {
-        let (n, near) = (self.side[agent].n, 2.0 * self.rounding[agent]);
+        let (n, near) = (self.side[agent].n, self.near(agent));
         let live: Vec<usize> = (0..x.corners.len()).filter(|&k| x.corners[k].belief != NONE).collect();
         let at: Vec<Around> = live.iter().map(|&k| self.around(agent, cell, &x.corners[k])).collect();
         let cells = &self.cells[agent];
@@ -579,14 +585,13 @@ impl Minds {
     }
 
     /// Cuts a simplex at the models that believe this mixture of what is believed at its corners.
-    fn cut(&mut self, agent: usize, x: &Simplex, at: &[f64]) -> (Corner, Vec<Simplex>) {
-        let total: f64 = at.iter().sum();
-        let parts: Vec<(u32, f64)> = x.corners.iter().zip(at).filter(|x| *x.1 > 0.0).map(|(c, &w)| (c.belief, w / total)).collect();
-        let belief = self.between(agent, &parts);
+    fn cut(&mut self, agent: usize, cell: usize, x: &Simplex, at: &[f64]) -> (Corner, Vec<Simplex>) {
         // A part of a belief counts the more, the less likely the corner's history was.
-        let parts: Vec<f64> = x.corners.iter().zip(at).map(|(c, &w)| if w > 0.0 { w / total / c.weight } else { 0.0 }).collect();
+        let parts: Vec<f64> = x.corners.iter().zip(at).map(|(c, &w)| if w > 0.0 { w / c.weight } else { 0.0 }).collect();
         let (place, pieces) = divide(x.corners.iter().map(|c| &c.place), &parts);
-        let corner = Corner { place, belief, weight: 1.0 / parts.iter().sum::<f64>() };
+        let given = self.cells[agent].cells[cell].given.clone();
+        let corner = self.corner(agent, &given, place);
+        self.between(agent, corner.belief, x.corners.iter().zip(at).map(|(c, &w)| (c.belief, w)));
         let piece = |(k, share): (usize, f64)| {
             let mut piece = Simplex { volume: x.volume * share, seen: 0, ..x.clone() };
             piece.corners[k] = corner.clone();
@@ -595,8 +600,9 @@ impl Minds {
         (corner.clone(), pieces.into_iter().map(piece).collect())
     }
 
-    /// The belief with these parts of others. The value of an action is convex: there it lies below the mixture of the values at the others.
-    fn between(&mut self, agent: usize, parts: &[(u32, f64)]) -> u32 {
+    /// The belief with these parts of given ones. No corner is made from other corners: what a belief loses when it is merged with its equal would
+    /// add up from cut to cut.
+    fn mixture(&mut self, agent: usize, parts: &[(u32, f64)]) -> u32 {
         let mut mass: Vec<(u32, f64)> = Vec::new();
         for &(b, w) in parts {
             mass.extend(self.floor[agent].support(b).iter().map(|&(s, p)| (s, w * p)));
@@ -605,9 +611,27 @@ impl Minds {
         mass.sort_unstable_by_key(|x| x.0);
         let belief = self.floor[agent].model(normalized(mass.into_iter()).1, self.side[agent].n);
         self.know_at(agent, belief);
-        let total = parts.iter().map(|x| x.1).sum::<f64>();
-        self.below(agent, belief, &Around { tile: 0, parts: parts.iter().map(|&(b, w)| (b, w / total)).collect(), slip: 0.0 });
+        self.between(agent, belief, parts.iter().copied());
         belief
+    }
+
+    /// The value of an action is convex: at a belief with these parts of others it lies below the mixture of the values there.
+    fn between(&mut self, agent: usize, belief: u32, parts: impl Iterator<Item = (u32, f64)>) {
+        let parts: Vec<(u32, f64)> = parts.filter(|x| x.1 > 0.0).collect();
+        let total = parts.iter().map(|x| x.1).sum::<f64>();
+        let around = Around { tile: 0, parts: parts.into_iter().map(|(b, w)| (b, w / total)).collect(), slip: self.slip(agent, 0.0) };
+        self.below(agent, belief, &around);
+    }
+
+    /// What the value at a belief can differ from that at a mixture of others with the same place, if the parts of the given beliefs add up to it but
+    /// for `off`: the belief and each of the others were merged with an equal one once.
+    fn slip(&self, agent: usize, off: f64) -> f64 {
+        (off + 2.0 * SAME) * self.largest[agent]
+    }
+
+    /// What rounding can explain in a margin at a corner of a cell: both sides of it may come from the corners of the tile around it.
+    fn near(&self, agent: usize) -> f64 {
+        2.0 * (self.rounding[agent] + self.slip(agent, 0.0))
     }
 
     fn below(&mut self, agent: usize, belief: u32, at: &Around) {
@@ -702,7 +726,7 @@ impl Minds {
         let Cell { given, chart, .. } = &cells.cells[cell];
         let (chart, (tile, off, parts)) = (*chart, holding(&cells.charts[*chart], &position(given, &corner.place)));
         let parts = cells.charts[chart][tile].corners.iter().zip(&parts).map(|(c, &w)| (c.0, w)).collect();
-        let around = Around { tile, parts, slip: off * self.largest[agent] };
+        let around = Around { tile, parts, slip: self.slip(agent, off) };
         self.survey(agent, chart, tile);
         self.learn_at(agent, corner.belief, Some(&around));
         self.below(agent, corner.belief, &around);
@@ -753,13 +777,13 @@ impl Minds {
             let around = self.around(agent, cell, corner);
             let cells = &self.cells[agent];
             let (own, x) = (&cells.known[&corner.belief], &cells.charts[chart][around.tile]);
-            if cut && own.room() <= near {
+            if cut && own.room() <= self.near(agent) {
                 return None;
             }
             let at: Vec<&Known> = around.parts.iter().map(|x| &cells.known[&x.0]).collect();
             let shares: Vec<f64> = at.iter().zip(&around.parts).map(|(c, x)| x.1 * c.room()).collect();
             let widest = argmax(shares.iter().copied()).unwrap();
-            if at[widest].room() > near && shares.iter().sum::<f64>() >= around.mixed(|b| cells.known[&b].reach) - own.reach {
+            if at[widest].room() > near && shares.iter().sum::<f64>() >= around.mixed(|b| cells.known[&b].reach) - around.slip - own.reach {
                 return Some(around.parts[widest].0);
             }
             let returns: Vec<Vec<f64>> = at.iter().map(|c| x.plans.iter().map(|&p| c.returns[p]).collect()).collect();
@@ -778,8 +802,11 @@ impl Minds {
             return x.corners[at.iter().position(|&w| w > 0.0).unwrap()].0;
         }
         let (corners, volume) = (x.corners.clone(), x.volume);
-        let belief = self.between(agent, &corners.iter().zip(at).filter(|x| *x.1 > 0.0).map(|(c, &w)| (c.0, w)).collect::<Vec<_>>());
         let (place, pieces) = divide(corners.iter().map(|c| &c.1), at);
+        let given = self.cells[agent].charts[chart][0].corners.iter().map(|c| (c.0, c.1.iter().zip(place.iter()).map(|(x, y)| x * y).sum()));
+        let given: Vec<(u32, f64)> = given.filter(|x| x.1 > 0.0).collect();
+        let belief = self.mixture(agent, &given);
+        self.between(agent, belief, corners.iter().zip(at).map(|(c, &w)| (c.0, w)));
         let cells = &mut self.cells[agent];
         let tiles = &mut cells.charts[chart];
         for (k, share) in pieces {

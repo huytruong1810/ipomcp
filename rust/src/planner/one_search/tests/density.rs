@@ -345,7 +345,12 @@ fn exact_values(problem: &Problem, pieces: &[Pieces]) -> Result<(Vec<f64>, f64),
 fn run(problem: &Problem, settle: bool, look: impl FnMut(&mut Minds, &Tree)) -> Result<(Minds, usize), String> {
     let mut minds = Minds::new(&problem.physics, problem.horizon, GAMMA, config(settle));
     let mut tree = begin(&mut minds, problem, None).map_err(|e| e.to_string())?;
-    match decide(&mut minds, &mut tree, look) {
+    let end = decide(&mut minds, &mut tree, look);
+    let crossed = minds.cells[1].crossed() / minds.largest[1];
+    if crossed > 1e-14 {
+        return Err(format!("settled {settle}: a plan returns more than the upper value of its first action, by {crossed:e} of the largest return"));
+    }
+    match end {
         (x, loss, _) if loss <= LOSS => Ok((minds, x)),
         (_, loss, Err(e)) => Err(format!("given up at a loss of {loss}: {e}")),
         _ => unreachable!("it ends with a proof or an error"),
@@ -443,7 +448,7 @@ fn run_densities(lines: &[&str]) {
 
 #[test]
 fn densities_between_beliefs() {
-    run_densities(&["small 2 2 1 0-59", "small 2 2 1 922-922", "small 2 2 1 1356-1356", "small 3 2 1 0-14", "tiger-joint-v1 2 3 0 0-1", "tiger-joint-v3 2 2 2 0-3", "tiger-joint-v2 3 2 1 0-3"]);
+    run_densities(&["small 2 2 1 0-59", "small 2 2 1 922-922", "small 2 2 1 1356-1356", "small 3 2 0 7-7", "small 3 2 1 0-14", "tiger-joint-v1 2 3 0 0-1", "tiger-joint-v3 2 2 2 0-3", "tiger-joint-v2 3 2 1 0-3"]);
 }
 
 #[test]
