@@ -152,7 +152,7 @@ impl Published {
             let ended = self.ended(r - 1, gamma);
             // At the last step the expected rewards are all that is asked for.
             let extremes = if r == 1 { Default::default() } else { self.extremes(side, physics, state) };
-            for (a, rewards) in side.rewards(state, false).chunks(side.others).enumerate() {
+            for (a, rewards) in side.rewards(state, false).to_vec().chunks(side.others).enumerate() {
                 let (worst, best) = (rewards.iter().copied().fold(f64::INFINITY, min), largest(rewards.iter().copied()));
                 if r == 1 {
                     low.push(worst - self.shift);
