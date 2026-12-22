@@ -8,6 +8,7 @@ pub fn decide(problem: Problem, planner: &str, args: &Args) -> Result<Map<String
     match planner {
         "rts" => crate::rts::decide(&problem, args),
         "mcts" => crate::planner::decide(&problem, args),
+        "one-search" => crate::planner::one_search::decide(&problem, args),
         _ => Err(format!("unimplemented: --planner {planner}")),
     }
 }

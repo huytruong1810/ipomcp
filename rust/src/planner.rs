@@ -19,6 +19,7 @@ use crate::run::{action_map, cpu_seconds, greedy_policy, loss, row_head, Args, P
 
 pub mod bb;
 pub mod made;
+pub mod one_search;
 pub mod state_tables;
 pub mod variants;
 

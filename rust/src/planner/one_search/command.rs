@@ -1,0 +1,425 @@
+//! The row of `decide --planner one-search`.
+//!
+//! - `--budget N`: stop after the first round at which the work (`Counts::work`) reaches N, and return the leader with its certified regret.
+//! - `--marks N,N,...`: note in one run what a run with each of these budgets would return, for the budgets that the work reaches.
+//! - `--trace`: one line for the state before the first round and after every round, so that one run holds the whole curve.
+//! - `--again`: afterwards everything but the physics and the tables over physical states is forgotten, and the same decision is made once
+//!   more, as a later decision with the same tables would be. It has to come out the same, with no product for tables.
+//! - `--top pair|upper|both`, `--inside RULE,...` (levels 1, 2, ...; also `threat`), `--half`, `--own-first`, `--branch`, `--settle`, `--eager`, `--no-share`, `--shared`, `--no-merge`,
+//!   `--reuse`, `--proven`, `--single`, `--joint`, `--open-past`, `--set`: see `Config`.
+//! - `--from-start`: the search begins at the start of the game and also does the work of agent i's own updates; `past_products` and
+//!   `past_work` are the parts done before the first round of the decision.
+//! - `--limit N`, `--memory-kib N`: give the decision up, anywhere inside a search, when the work and the making of the tables together reach N
+//!   products, or the process this size. The row then says `proven: false` and holds the counts and the certified regret reached, null if the
+//!   decision itself had not begun.
+//! - `--replay search|exact|both`: the sets of best actions behind agent i's own updates come from this search (the default) or from the exact
+//!   solver; with `both` the two beliefs must be the same to the last bit. This work is in no count of the decision.
+//! - `--proof FILE`, for one problem and with `--from-start`: afterwards the proof of the decision is written there (`proof.rs`). It changes nothing in
+//!   the row. Without a proven decision there is no file, and a line on the error stream says so.
+//! - `--sizes`: what the searches hold at the end, and the memory of the process then and at its largest.
+//! - `--known FILE`: the beliefs that must not be run; the command refuses them. Only `--registered` lifts this.
+//! - `--clock`: CPU seconds in the row and in the trace. Without it no clock is read.
+
+use std::collections::HashSet;
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::path::Path;
+use std::rc::Rc;
+
+use serde_json::{json, Map, Value as J};
+
+use super::{bits, replayed, Cap, Config, Counts, Minds, Order, Tree, LEVELS};
+use crate::belief::{self, Error, Model};
+use crate::exact::{self, Exact};
+use crate::physics::Physics;
+use crate::run::{cpu_seconds, loss, row_head, Args, Problem, GAMMA};
+
+fn is_digest(text: &str) -> bool {
+    text.len() == 64 && text.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// The digests in a list of known beliefs, whose lines are domain, level, horizon, digest, sources. A list of another form is refused: a
+/// guard that reads the wrong field never fires.
+pub fn known_digests(text: &str) -> Result<HashSet<String>, String> {
+    let mut out = HashSet::new();
+    for line in text.lines() {
+        let fields: Vec<&str> = line.split('\t').collect();
+        if fields.len() != 5 || fields[1].parse::<u32>().is_err() || fields[2].parse::<u32>().is_err() || !is_digest(fields[3]) {
+            return Err(format!("the list of known beliefs has a line of another form: {}", line.chars().take(80).collect::<String>()));
+        }
+        out.insert(fields[3].to_string());
+    }
+    if out.is_empty() {
+        return Err("the list of known beliefs is empty".into());
+    }
+    Ok(out)
+}
+
+/// Refuses a belief of the list.
+pub fn refuse_known(digest: &str, known: &HashSet<String>) -> Result<(), String> {
+    if !is_digest(digest) {
+        return Err(format!("no digest: {digest:?}"));
+    }
+    if known.contains(digest) {
+        return Err(format!("a known belief must not be run: {digest}"));
+    }
+    Ok(())
+}
+
+/// Agent i's nested belief after `history` with the exact solver's sets of best actions, the check of `replayed`.
+pub fn replayed_exactly(physics: &Rc<dyn Physics>, level: usize, horizon: usize, history: &[(usize, u32)]) -> Result<Rc<Model>, Error> {
+    let mut exact = Exact::new(physics.clone(), horizon, GAMMA, exact::REFERENCE_BRANCHES, usize::MAX);
+    history.iter().try_fold(exact::build(physics, level), |model, &(a, o)| belief::advance(&mut exact, &model, a, o, Some(false)))
+}
+
+fn order(text: &str) -> Result<Order, String> {
+    match text {
+        "pair" => Ok(Order::Pair),
+        "upper" => Ok(Order::Upper),
+        "both" => Ok(Order::Both),
+        "threat" => Ok(Order::Threat),
+        _ => Err(format!("an order is pair, upper, both or threat, not {text:?}")),
+    }
+}
+
+fn config(args: &Args) -> Result<Config, String> {
+    let mut c = Config::default();
+    if let Some(text) = args.get("top") {
+        c.top = order(text)?;
+    }
+    if let Some(text) = args.get("inside") {
+        for (k, rule) in text.split(',').enumerate() {
+            *c.inside.get_mut(k + 1).ok_or("--inside names too many levels")? = order(rule)?;
+        }
+    }
+    (c.half, c.own_first, c.branch, c.set) = (args.has("half"), args.has("own-first"), args.has("branch"), args.has("set"));
+    (c.share, c.reuse, c.proven, c.single) = (!args.has("no-share"), args.has("reuse"), args.has("proven"), args.has("single"));
+    (c.settle_first, c.merge, c.eager) = (args.has("settle"), !args.has("no-merge"), args.has("eager"));
+    (c.joint, c.open_past, c.shared) = (args.has("joint"), args.has("open-past"), args.has("shared"));
+    if c.shared && !c.share {
+        return Err("--shared needs the shared graph of level-1 beliefs".into());
+    }
+    Ok(c)
+}
+
+fn name(order: Order) -> &'static str {
+    match order {
+        Order::Pair => "pair",
+        Order::Upper => "upper",
+        Order::Both => "both",
+        Order::Threat => "threat",
+    }
+}
+
+/// The counts of each kind by level, from level 1 to the decision's own.
+fn counts(c: &Counts, level: usize) -> Map<String, J> {
+    let kinds: [(&str, &[u64; LEVELS]); 14] = [
+        ("rows", &c.rows),
+        ("updates", &c.updates),
+        ("vectors", &c.vectors),
+        ("lookups", &c.lookups),
+        ("reads", &c.reads),
+        ("opened", &c.opened),
+        ("histories", &c.nodes),
+        ("rounds", &c.rounds),
+        ("models_met", &c.met),
+        ("models_looked_at", &c.looked),
+        ("models_by_tables", &c.by_tables),
+        ("models_worked_on", &c.worked),
+        ("models_settled", &c.settled),
+        ("models_settled_by_others", &c.by_others),
+    ];
+    let mut out = Map::new();
+    out.insert("work".into(), J::from(c.work()));
+    out.insert("products".into(), J::from(c.products()));
+    // What the searches read to choose, to sum up, to compare and to renew their plans, as far as it is no part of a product: no work.
+    out.insert("bookkeeping".into(), J::from(c.reads.iter().sum::<u64>()));
+    for (kind, by_level) in kinds {
+        out.insert(kind.into(), J::from(by_level[1..=level].to_vec()));
+    }
+    out
+}
+
+impl Minds {
+    /// The models of the other agent that are not settled at the end: their number, and by step of agent i's lower policy the probability
+    /// that the other agent then has one of them. "free" are those that may still take every action.
+    fn left_open(&self, t: &Tree, leader: usize) -> J {
+        let all = (1 << self.side[1 - t.agent].n) - 1;
+        let models = self.items.iter().filter(|x| x.level + 1 == t.level && x.agent != t.agent && !x.done);
+        let (open, free) = models.fold((0, 0), |(open, free), x| (open + 1, free + (x.possible == all) as u64));
+        let mut by_step = vec![[0.0; 2]; self.horizon];
+        let whole = self.reach(t).1;
+        let mut found = |r: usize, item: u32, mass: f64| {
+            let item = &self.items[item as usize];
+            if !item.done {
+                // What is open at one step stays open at all later ones.
+                for later in &mut by_step[self.horizon - r..] {
+                    later[0] += mass / whole;
+                    later[1] += if item.possible == all { mass / whole } else { 0.0 };
+                }
+            }
+        };
+        // Of mass that waits in the past at most what the agent's observations since can leave of it.
+        t.past.waiting().for_each(|late| found(self.horizon, late.item, late.ends[1]));
+        for (n, _, weight) in Self::plan(t, leader, false, 1.0) {
+            let node = &t.nodes[n as usize];
+            node.entries.iter().for_each(|entry| found(node.r, entry.item, weight * entry.mass.iter().map(|x| x.1).sum::<f64>()));
+        }
+        let column = |k: usize| by_step.iter().map(|x| x[k]).collect::<Vec<f64>>();
+        json!({"models": open, "free_models": free, "probability_by_step": column(0), "free_probability_by_step": column(1)})
+    }
+}
+
+/// `ipomcp one-search PROBLEM.json ... [--out FILE.jsonl]` with the flags of `decide`: one row for each file, whose domain may also be a
+/// variant of `variants.rs`. A problem that fails gives a row with its error, and the next one runs. With `--settings "FLAGS;FLAGS;..."`
+/// each problem is decided once for each group of flags, every time from nothing, and the row names the group.
+pub fn main(argv: &[String]) -> Result<(), String> {
+    let run = || -> Result<(), String> {
+        let args = Args::parse(argv);
+        let mut out: Box<dyn Write> = match args.get("out") {
+            Some(path) => Box::new(OpenOptions::new().create(true).append(true).open(path).map_err(|e| format!("{path}: {e}"))?),
+            None => Box::new(std::io::stdout()),
+        };
+        let settings: Vec<Option<&str>> = args.get("settings").map_or(vec![None], |text| text.split(';').map(Some).collect());
+        if args.has("proof") && (args.words.len() > 1 || args.has("settings")) {
+            return Err("--proof FILE is for one decision".into());
+        }
+        for path in &args.words {
+            belief::reset();
+            let stem = Path::new(path).file_stem().map(|x| x.to_string_lossy().into_owned());
+            let start = super::super::variants::load(Path::new(path)).and_then(|problem| Ok((Start::new(&problem, &args)?, problem)));
+            for &setting in &settings {
+                let words = setting.map(|text| argv.iter().cloned().chain(text.split_whitespace().map(String::from)).collect::<Vec<_>>());
+                let args = words.map_or_else(|| Args::parse(argv), |words| Args::parse(&words));
+                let row = start.as_ref().map_err(String::clone).and_then(|(start, problem)| search(problem, start, &args));
+                let mut row = row.unwrap_or_else(|error| Map::from_iter([("error".to_string(), J::from(error))]));
+                if args.has("sizes") {
+                    row.insert("peak_kib".into(), J::from(peak_kib()));
+                }
+                row.insert("problem".into(), J::from(stem.clone()));
+                row.insert("setting".into(), J::from(setting));
+                writeln!(out, "{}", J::Object(row)).and_then(|_| out.flush()).map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(())
+    };
+    // Exact replays recurse as deep as the horizon times the level.
+    std::thread::scope(|scope| std::thread::Builder::new().stack_size(256 << 20).spawn_scoped(scope, run).expect("a thread").join())
+        .map_err(|_| "a decision panicked".to_string())?
+}
+
+pub fn decide(problem: &Problem, args: &Args) -> Result<Map<String, J>, String> {
+    let clock = args.has("clock");
+    let started = if clock { cpu_seconds() } else { 0.0 };
+    let start = Start::new(problem, args)?;
+    let replayed = if clock { cpu_seconds() - started } else { 0.0 };
+    let mut row = search(problem, &start, args)?;
+    if clock {
+        row.insert("history_cpu_seconds".into(), J::from(replayed));
+    }
+    Ok(row)
+}
+
+/// Agent i's exact belief at the decision, if it may be run, whose sets of best actions made it, and the work behind that.
+struct Start {
+    model: Rc<Model>,
+    replay: String,
+    work: u64,
+}
+
+impl Start {
+    fn new(problem: &Problem, args: &Args) -> Result<Start, String> {
+        let (physics, level, horizon, history) = (&problem.physics, problem.level, problem.horizon, &problem.history);
+        let replay = args.str_or("replay", "search").to_string();
+        let failed = |e: Error| format!("unfinished in the replay: {e}");
+        let (model, work) = match replay.as_str() {
+            "exact" => (replayed_exactly(physics, level, horizon, history).map_err(failed)?, 0),
+            "search" | "both" => {
+                let (model, counts) = replayed(physics, level, horizon, GAMMA, history, cap(args)?).map_err(failed)?;
+                (model, counts.work())
+            }
+            _ => return Err(format!("--replay is search, exact or both, not {replay:?}")),
+        };
+        if replay == "both" {
+            // One object per content: the same atoms in the same order, every probability to the last bit.
+            let exact = replayed_exactly(physics, level, horizon, history).map_err(failed)?;
+            if exact.cid != model.cid {
+                return Err("the two replays of the history lead to different beliefs".into());
+            }
+        }
+        let digest = belief::digest_of(model.belief.as_ref().ok_or("a level-0 agent decides nothing")?);
+        if problem.json["digest"].as_str() != Some(&*digest) {
+            return Err(format!("the history leads to the belief {digest}, not to the problem's"));
+        }
+        if !args.has("registered") {
+            let path = args.get("known").ok_or("--known FILE is required: the list of beliefs that must not be run")?;
+            let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+            refuse_known(&digest, &known_digests(&text)?)?;
+        }
+        Ok(Start { model, replay, work })
+    }
+}
+
+/// The largest size that the process has had.
+fn peak_kib() -> u64 {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    status.lines().find_map(|line| line.strip_prefix("VmHWM:")?.split_whitespace().next()?.parse().ok()).unwrap_or(0)
+}
+
+/// `--limit` and `--memory-kib`.
+fn cap(args: &Args) -> Result<Cap, String> {
+    let one = |flag: &str| Ok::<u64, String>(numbers(args, flag)?.pop().unwrap_or(u64::MAX));
+    Ok(Cap { products: one("limit")?, memory_kib: one("memory-kib")? })
+}
+
+fn search(problem: &Problem, start: &Start, args: &Args) -> Result<Map<String, J>, String> {
+    let config = config(args)?;
+    if args.has("proof") && (!args.has("from-start") || config.joint || args.has("again") || args.has("clock")) {
+        return Err("--proof needs --from-start and goes with none of --joint, --again and --clock".into());
+    }
+    let budget = numbers(args, "budget")?.pop().unwrap_or(u64::MAX);
+    let mut row = row_head(problem, "one-search", if budget == u64::MAX { -1 } else { budget as i64 }, 0, 0, 0);
+    let inside: Vec<&str> = config.inside[1..problem.level.max(2)].iter().map(|&o| name(o)).collect();
+    row.insert(
+        "options".into(),
+        json!({"top": name(config.top), "inside": inside, "half": config.half, "own_first": config.own_first, "branch": config.branch,
+               "settle": config.settle_first, "eager": config.eager, "share": config.share, "shared": config.shared, "merge": config.merge, "reuse": config.reuse, "proven": config.proven,
+               "single": config.single, "joint": config.joint, "open_past": config.open_past, "set": config.set}),
+    );
+    row.insert("replay".into(), J::from(start.replay.as_str()));
+    row.insert("replay_work".into(), J::from(start.work));
+    let mut minds = Minds::new(&problem.physics, problem.horizon, GAMMA, config);
+    minds.cap = cap(args)?;
+    let first = decision(&mut minds, problem, &start.model, args, budget)?;
+    if args.has("again") {
+        let again = decision(&mut minds.later(&problem.physics), problem, &start.model, args, budget)?;
+        let own = |row: &Map<String, J>| row.iter().filter(|x| !matches!(x.0.as_str(), "table_products" | "cpu_seconds" | "marks" | "trace")).map(|x| x.1.clone()).collect::<Vec<J>>();
+        if own(&again) != own(&first) || again["table_products"] != json!([0, 0]) {
+            return Err("the same decision came out in another way with the tables of the first".into());
+        }
+        row.insert("again".into(), J::Object(again));
+    }
+    row.extend(first);
+    Ok(row)
+}
+
+/// The numbers behind a flag, separated by commas; none without the flag.
+fn numbers(args: &Args, flag: &str) -> Result<Vec<u64>, String> {
+    let Some(text) = args.get(flag) else { return Ok(Vec::new()) };
+    text.split(',').map(|x| x.parse::<u64>().map_err(|_| format!("bad --{flag} {text}"))).collect()
+}
+
+/// One decision and its counts.
+fn decision(minds: &mut Minds, problem: &Problem, model: &Model, args: &Args, budget: u64) -> Result<Map<String, J>, String> {
+    let (clock, tracing, from_start) = (args.has("clock"), args.has("trace"), args.has("from-start"));
+    let mut marks = numbers(args, "marks")?;
+    marks.sort_unstable();
+    let started = if clock { cpu_seconds() } else { 0.0 };
+    let tables = minds.table_products();
+    let held = if args.has("sizes") { super::resident_kib() } else { 0 };
+    let action = |a: usize| problem.physics.action_name(0, a);
+    let names = |set: u32| J::from(bits(set).map(action).collect::<Vec<_>>());
+    let tree = if from_start { minds.root_since(&exact::build(&problem.physics, problem.level), &problem.history) } else { minds.root_of(model) };
+    let mut tree = match tree {
+        Ok(tree) => tree,
+        Err(Error::Budget(what)) => {
+            // Given up while the models of the belief or of the past were settled: nothing is known about the decision.
+            let mut row = counts(&minds.counts, problem.level);
+            let made = minds.table_products();
+            for key in ["returned_action", "regret", "loss", "open_at_the_end"] {
+                row.insert(key.into(), J::Null);
+            }
+            row.insert("proven".into(), J::Bool(false));
+            row.insert("end".into(), J::from(format!("unfinished before the decision: {what}")));
+            row.insert("best_actions".into(), names(0));
+            row.insert("possible_actions".into(), names((1 << problem.physics.n_actions(0)) - 1));
+            row.insert("table_products".into(), J::from([0, 1].map(|k| made[k] - tables[k]).to_vec()));
+            if clock {
+                row.insert("cpu_seconds".into(), J::from(cpu_seconds() - started));
+            }
+            return Ok(row);
+        }
+        Err(e) => return Err(e.to_string()),
+    };
+    let past = (minds.counts.products(), minds.counts.work());
+    let state = |minds: &Minds, (leader, regret): (usize, f64)| {
+        let mut line = Map::new();
+        line.insert("returned_action".into(), J::from(action(leader)));
+        line.insert("regret".into(), J::from(regret));
+        line.extend(counts(&minds.counts, problem.level));
+        if clock {
+            line.insert("cpu_seconds".into(), J::from(cpu_seconds() - started));
+        }
+        line
+    };
+    let (mut trace, mut marked, mut reached) = (Vec::new(), Vec::new(), 0);
+    let finished = minds.run(&mut tree, budget, |minds, tree| {
+        if tracing {
+            let standing = minds.standing(tree);
+            trace.push(J::Object(state(minds, standing)));
+        }
+        while marks.get(reached).is_some_and(|&mark| minds.counts.work() >= mark) {
+            let standing = minds.standing(tree);
+            let mut line = state(minds, standing);
+            line.insert("mark".into(), J::from(marks[reached]));
+            marked.push(J::Object(line));
+            reached += 1;
+        }
+    });
+    // Given up at the cap: what was proven before the last step stays proven.
+    let end = match finished {
+        Ok(true) if tree.verdict.certain == tree.verdict.possible => "set".to_string(),
+        Ok(true) => "decision".to_string(),
+        Ok(false) => "unfinished: budget".to_string(),
+        Err(Error::Budget(what)) => format!("unfinished: {what}"),
+        Err(e) => return Err(e.to_string()),
+    };
+    let standing = minds.last_standing(&mut tree);
+    let (leader, mut row) = (standing.0, state(minds, standing));
+    let proven = !end.starts_with("unfinished");
+    row.insert("proven".into(), J::Bool(proven));
+    row.insert("end".into(), J::from(end));
+    row.insert("best_actions".into(), names(tree.verdict.certain));
+    row.insert("possible_actions".into(), names(tree.verdict.possible));
+    row.insert("loss".into(), loss(&*problem.physics, &[(leader, 1.0)], &problem.q));
+    let made = minds.table_products();
+    row.insert("table_products".into(), J::from([0, 1].map(|k| made[k] - tables[k]).to_vec()));
+    if minds.config.shared {
+        // A part of the work with a column of its own.
+        let kept = [0, 1].map(|k| minds.floor[k].solved());
+        row.insert("sharing".into(), json!({"models_kept": kept, "products": minds.counts.plans[1], "lookups": minds.counts.asked[1]}));
+    }
+    // A search that was given up may have stopped in the middle of a step: then only what was proven before it is told, the leader, its regret
+    // and the two sets above.
+    row.insert("open_at_the_end".into(), if proven { minds.left_open(&tree, leader) } else { J::Null });
+    if from_start {
+        row.insert("past_products".into(), J::from(past.0));
+        row.insert("past_work".into(), J::from(past.1));
+    }
+    if args.has("sizes") {
+        let trees = minds.items.iter().filter_map(|x| if let super::Kind::Tree(Some(t)) = &x.kind { Some(Minds::sizes(t)) } else { None });
+        let trees = trees.fold([0; 5], |sum, x| [0, 1, 2, 3, 4].map(|k| sum[k] + x[k]));
+        row.insert("sizes".into(), json!({"own": Minds::sizes(&tree), "models_above_1": trees, "level_1": [minds.floor[0].sizes(), minds.floor[1].sizes()], "items": minds.items.len()}));
+        row.insert("resident_kib_before".into(), J::from(held));
+        row.insert("resident_kib".into(), J::from(super::resident_kib()));
+    }
+    if tracing {
+        row.insert("trace".into(), J::Array(trace));
+    }
+    if !marks.is_empty() {
+        row.insert("marks".into(), J::Array(marked));
+    }
+    if let Some(path) = args.get("proof") {
+        // The row is complete. What follows is in none of its counts.
+        let domain = problem.json["domain"].as_str().ok_or("a problem without a domain")?;
+        let text = match proven {
+            true => minds.proof(&mut tree, &exact::build(&problem.physics, problem.level), leader, &*problem.physics, domain).map_err(|e| e.to_string()),
+            false => Err("the decision is not proven".to_string()),
+        };
+        match text {
+            Ok(text) => std::fs::write(path, text).map_err(|e| format!("{path}: {e}"))?,
+            Err(why) => eprintln!("no proof in {path}: {why}"),
+        }
+    }
+    Ok(row)
+}
