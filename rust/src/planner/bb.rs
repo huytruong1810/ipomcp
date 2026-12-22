@@ -1016,7 +1016,8 @@ impl Engine {
                "kept": root.dropped.iter().filter(|&&d| !d).count(), "rows": self.spent,
                "table_products": levels.iter().map(|w| w.table_products).sum::<u64>(),
                "models_met": levels.iter().map(|w| w.met.len()).collect::<Vec<_>>(), "models_by_tables": levels.iter().map(|w| w.by_tables).collect::<Vec<_>>(),
-               "models_searched": levels.iter().map(|w| w.searched).collect::<Vec<_>>(), "beliefs": levels.iter().map(|w| w.beliefs).collect::<Vec<_>>()})
+               "models_searched": levels.iter().map(|w| w.searched).collect::<Vec<_>>(), "beliefs": levels.iter().map(|w| w.beliefs).collect::<Vec<_>>(),
+               "histories": levels.iter().map(|w| w.histories).collect::<Vec<_>>(), "openings": levels.iter().map(|w| w.openings).collect::<Vec<_>>()})
     }
 }
 

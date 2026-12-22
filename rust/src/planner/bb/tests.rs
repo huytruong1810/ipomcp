@@ -246,6 +246,7 @@ fn check(case: &Case, methods: &[&str], deep: bool) -> bool {
         } else {
             assert!(root.solved && root.hi - root.lo <= e.plans[0].epsilon, "{what}: an end with an open value");
         }
+        check_counts(case, &e, &t, &m, &what);
         if method == "planner" {
             check_planner(case, &e, &t, &m, &what);
         }
@@ -262,6 +263,24 @@ fn check(case: &Case, methods: &[&str], deep: bool) -> bool {
     true
 }
 
+/// The counters of i's own level against its tree, and the models met against the beliefs of i that were formed.
+fn check_counts(case: &Case, e: &Engine, t: &Tree, m: &Rc<Model>, what: &str) {
+    let w = &e.work[case.level];
+    let opened: usize = t.nodes.iter().map(|h| h.opened.iter().filter(|&&x| x).count()).sum();
+    assert_eq!((w.histories, w.openings, w.rounds), (t.nodes.len() as u64, opened as u64, t.rounds), "{what}: histories, openings, rounds");
+    assert_eq!(e.spent, e.work.iter().flat_map(|w| w.rows).sum::<u64>(), "{what}: products");
+    let formed = e.store.opened.values().flat_map(|x| x.iter().map(|y| &y.2)).chain(e.store.successors.values());
+    let own: Vec<&Rc<Model>> = formed.filter(|x| x.frame.level == case.level).collect();
+    let different: FxHashSet<u32> = own.iter().map(|x| x.cid).collect();
+    assert!(w.beliefs as usize >= different.len() && w.updates == 0, "{what}: beliefs");
+    if case.level == 2 {
+        let met: FxHashSet<u32> = own.iter().copied().chain([m]).flat_map(|x| x.belief.as_ref().unwrap().mass.iter().map(|y| y.1.cid)).collect();
+        assert_eq!(met, e.work[1].met, "{what}: models met");
+        assert!(e.store.laws.keys().all(|cid| met.contains(cid)), "{what}: a model was solved that no belief holds");
+    }
+    assert_eq!(e.work[1..case.level].iter().map(|w| w.by_tables + w.searched).sum::<u64>(), e.store.laws.len() as u64, "{what}: models solved");
+}
+
 /// The actions of every model of j that a search asked for, against the exact solver; with `deep` a second search of each, history by history.
 fn check_laws(e: &mut Engine, t: &Tree, exact: &mut Exact, what: &str, deep: bool) {
     let mut models: IndexMap<u32, Rc<Model>> = IndexMap::new();
@@ -273,13 +292,26 @@ fn check_laws(e: &mut Engine, t: &Tree, exact: &mut Exact, what: &str, deep: boo
             }
         }
     }
+    let first: Vec<(u64, u64)> = e.work.iter().map(|w| (w.by_tables, w.searched)).collect();
+    let mut again = vec![(0, 0); first.len()];
     for (cid, other) in &models {
         let Some(law) = e.store.laws.get(cid).cloned() else { continue };
         let right = belief::action_distribution(exact, other).unwrap();
         assert_eq!(law[..], right[..], "{what}: the actions of a model of j at level {}", other.frame.level);
         if deep && !e.rules.exact_models {
+            let start = e.plant(other, true).unwrap();
+            let level = other.frame.level;
+            if e.ended(&start).unwrap() && !start.nodes[0].opened.contains(&true) { again[level].0 += 1 } else { again[level].1 += 1 }
             let tree = e.search(other, true).unwrap();
             tree.nodes.iter().for_each(|h| check_history(h, exact, what));
+        }
+    }
+    // The beliefs of the last two steps are no histories of the tree when both are solved at once: their models are not seen here.
+    let all = e.store.laws.keys().all(|cid| models.contains_key(cid));
+    for level in 1..first.len() - 1 {
+        if deep && !e.rules.exact_models {
+            assert!(again[level].0 <= first[level].0 && again[level].1 <= first[level].1, "{what}: settled by tables or searched at level {level}");
+            assert!(!all || again[level] == first[level], "{what}: settled by tables or searched at level {level}: {again:?} is not {first:?}");
         }
     }
 }
@@ -587,6 +619,38 @@ fn count_again(e: &Engine, start: &Rc<Model>) -> u64 {
     let single = e.store.successors.keys().filter(|(cid, a, _)| !e.store.opened.contains_key(&(*cid, *a)) || e.rules.enumerate);
     let single = single.map(|(cid, a, o)| sum(cid, *a, false, &|to, j, me, deep| 1 + if deep && seen(to, j, me).iter().any(|x| x.0 == *o) { seen(to, j, 1 - me).len() } else { 0 }));
     rewards + outlooks + opened + single.sum::<u64>()
+}
+
+/// The trace: one line for the first bounds and one after every round; its regret is never below the true one, no counter falls, the last line holds
+/// the counts of the decision, and a decision without it does the same work.
+#[test]
+fn traces_follow_the_search() {
+    for (name, level, horizon, steps) in [("tiger-joint-v2", 2, 3, 1), ("tiger-joint-v4", 3, 2, 0), ("uav-v1", 2, 2, 1), ("rc-cap7-v3", 2, 7, 1)] {
+        let physics = variants::physics(name).unwrap();
+        for case in cases(name, &physics, level, horizon, steps, 2) {
+            for method in LADDER.iter().chain(&OTHERS[..4]) {
+                let mut exact = Exact::new(physics.clone(), horizon, GAMMA, REFERENCE_BRANCHES, 1_000_000);
+                let (mut plain, m) = engine(&case, method);
+                let q = exact.q_values(&m, horizon).unwrap();
+                let (_, bounds, rounds) = plain.decide(&m, None);
+                let (mut e, m) = engine(&case, method);
+                let mut lines = Vec::new();
+                assert_eq!(e.decide(&m, Some(&mut lines)).1, bounds);
+                assert_eq!((lines.len() as u64, plain.spent, work_json(&plain.work)), (rounds + 1, e.spent, work_json(&e.work)), "{} {method}", case.name);
+                let sum = |line: &J, key: &str| line[key].as_array().map_or_else(|| line[key].as_u64().unwrap(), |x| x.iter().map(|y| y.as_u64().unwrap()).sum());
+                for (k, line) in lines.iter().enumerate() {
+                    let leader = (0..q.len()).find(|&a| physics.action_name(0, a) == line["leader"].as_str().unwrap()).unwrap();
+                    assert!(line["round"].as_u64() == Some(k as u64) && line["regret"].as_f64().unwrap() >= max_first(&q) - q[leader] - 1e-9, "{} {method}: {line}", case.name);
+                    for key in ["rows", "table_products", "models_met", "models_by_tables", "models_searched", "beliefs", "histories", "openings"] {
+                        assert!(k == 0 || sum(&lines[k - 1], key) <= sum(line, key), "{} {method}: {key} falls in round {k}", case.name);
+                    }
+                }
+                let (last, own) = (lines.last().unwrap(), &e.work[level]);
+                assert_eq!((sum(last, "rows"), last["histories"][level - 1].as_u64(), last["openings"][level - 1].as_u64()), (e.spent, Some(own.histories), Some(own.openings)));
+            }
+        }
+        belief::reset();
+    }
 }
 
 /// What reaches the limit is shown as unfinished, by every method.
