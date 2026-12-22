@@ -384,6 +384,11 @@ fn check_planner(case: &Case, e: &Engine, t: &Tree, m: &Rc<Model>, what: &str) {
     assert_eq!(bank.rewards.values().map(|r| r.len()).sum::<usize>(), e.store.rewards.len(), "{what}: rewards");
     // Our planner at this commit makes the observation probabilities of all actions, the timed program those of the actions that it follows.
     assert!(if e.rules.all_outlooks { bank.laws.len() == e.store.outlooks.len() } else { bank.laws.len() >= e.store.outlooks.len() }, "{what}: observation probabilities");
+    if !e.rules.all_outlooks {
+        let own: FxHashSet<u32> = t.nodes.iter().map(|h| h.model.cid).collect();
+        let followed: FxHashSet<(u32, usize)> = t.nodes.iter().flat_map(|h| (0..h.q.len()).filter(|&a| h.opened[a]).map(|a| (h.model.cid, a))).collect();
+        assert!(e.store.outlooks.keys().all(|k| !own.contains(&k.0) || followed.contains(k)), "{what}: observation probabilities of an action that was not followed");
+    }
     for (key, mine) in &e.store.outlooks {
         let law = &bank.laws[key];
         assert!(law.len() == mine.len() && law.iter().zip(mine.iter()).all(|(x, y)| x.0 == y.0 && bits(x.1) == bits(y.1)), "{what}: observation probabilities");
