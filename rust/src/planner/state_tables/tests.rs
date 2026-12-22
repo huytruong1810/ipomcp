@@ -144,8 +144,8 @@ fn compare(physics: &Rc<dyn Physics>, horizon: usize) -> usize {
                         check(best[a], up[a], true);
                         check(repeated[a], low[a], false);
                     }
-                    let same = if known { side.known(r, s) } else { side.below(r, s).iter().chain(side.above(r, s).iter()).copied().collect() };
-                    assert!(same.iter().zip(repeated.iter().chain(best.iter())).all(|(x, y)| x == y));
+                    let same = if known { (side.known(r, s).0.into(), side.known(r, s).1.into()) } else { (side.below(r, s), side.above(r, s)) };
+                    assert_eq!(same, (repeated, best));
                 }
                 let pair = side.pair(r, s);
                 assert_eq!((pair.up.len(), pair.lo.len()), (n * others, n * others));
@@ -212,6 +212,31 @@ fn check_physics(physics: &Rc<dyn Physics>, side: &mut Side, f: &mut Frontier, l
             assert!(average.rows.iter().zip(&theirs).all(|(x, y)| (x.0, x.1) == (y.0, y.1) && near(x.2, y.2)));
             assert_eq!(average.own, (0..side.others).map(|b| side.event(s, a, b).own).sum::<u64>());
         }
+    }
+}
+
+/// Sums of three terms and more: the same number as `fsum`, to the last bit, with terms that cancel, that lie far apart and that are halves of
+/// the last place.
+#[test]
+fn sums_of_fsum() {
+    let mut rng = PyRandom::from_text("state_tables/sums");
+    for round in 0..400_000 {
+        let mut terms: Vec<f64> = (0..3 + rng.choice(8)).map(|_| (rng.random() - 0.5) * [1.0, 1e-9, 1e16, 40.0][rng.choice(if round % 2 == 0 { 1 } else { 4 })]).collect();
+        match round % 5 {
+            1 => terms.iter_mut().for_each(|x| *x = (*x * 8.0).round() / 8.0),
+            2 => {
+                let twin = -terms[rng.choice(terms.len())];
+                terms.push(twin);
+            }
+            3 => {
+                let big = 2f64.powi(rng.choice(60) as i32 - 30);
+                terms = vec![big, big * f64::EPSILON / 2.0, [0.0, 1.0, -1.0][rng.choice(3)] * big * f64::EPSILON * f64::EPSILON];
+            }
+            4 => terms.iter_mut().for_each(|x| *x = [0.0, -0.0, *x][rng.choice(3)]),
+            _ => {}
+        }
+        let (sum, known) = (total(terms.len(), |k| terms[k]), fsum(terms.iter().copied()));
+        assert_eq!(sum.to_bits(), known.to_bits(), "{terms:?}");
     }
 }
 

@@ -281,9 +281,10 @@ impl Minds {
                 }
             }
         } else if x != b {
-            let table = self.side[t.agent].pair(self.horizon, s);
+            let rival = if upper { x } else { b } * others;
+            row.copy_from_slice(&self.side[t.agent].pair(self.horizon, s).up[rival..rival + others]);
             for (k, value) in row.iter_mut().enumerate() {
-                *value = if upper { table.up[x * others + k] - self.returns(t, 0, b, s, k) } else { self.returns(t, 0, x, s, k) - table.up[b * others + k] };
+                *value = if upper { *value - self.returns(t, 0, b, s, k) } else { self.returns(t, 0, x, s, k) - *value };
             }
             self.counts.lookups[t.level] += others as u64;
         }

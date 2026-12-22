@@ -383,8 +383,8 @@ impl Minds {
                 // Its later actions are drawn from the same law, so the tables of that law hold.
                 let known = side.known(node.r, s);
                 for k in 0..own * others {
-                    up[k] += w * known[own + k / others];
-                    lo[k] += w * known[k / others];
+                    up[k] += w * known.1[k / others];
+                    lo[k] += w * known.0[k / others];
                 }
                 continue;
             }
@@ -766,8 +766,8 @@ impl Minds {
         let r = t.nodes[n as usize].r - 1;
         let kid = self.new_node(t, r, vec![(n, a, t.nodes[n as usize].acts[a].kids.len())]);
         let side = &mut self.side[t.agent];
-        let (others, pair) = (side.others, side.pair(r, s));
-        t.nodes[kid as usize].act_lo = argmax((0..side.n).map(|x| worst_of(&pair.lo[x * others..(x + 1) * others]))).unwrap();
+        let others = side.others;
+        t.nodes[kid as usize].act_lo = argmax(side.pair(r, s).lo.chunks_exact(others).map(worst_of)).unwrap();
         let kids = &mut t.nodes[n as usize].acts[a].kids;
         kids.push((o, kid, 1.0));
         kids.len() as u32 - 1

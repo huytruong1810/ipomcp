@@ -164,7 +164,7 @@ impl Floor {
         if !*shared.follows.entry((point, a as u8)).or_insert(p.below[a].is_some()) {
             // The plan of the table: `a` to the end.
             counts.plans[1] += 1;
-            return side.known(p.r, s)[a];
+            return side.known(p.r, s).0[a];
         }
         if let Some(&value) = shared.returns.get(&(point, a as u8, s)) {
             return value;
@@ -183,9 +183,9 @@ impl Floor {
                 }
                 Err(_) => {
                     // The action whose repetition is best for the first state that asks, from then on for all of them.
-                    let known = side.known(p.r - 1, to);
+                    let known = side.known(p.r - 1, to).0;
                     counts.plans[1] += 1;
-                    known[*shared.excluded.entry((point, a as u8, o)).or_insert_with(|| argmax(known[..side.n].iter().copied()).unwrap() as u8) as usize]
+                    known[*shared.excluded.entry((point, a as u8, o)).or_insert_with(|| argmax(known.iter().copied()).unwrap() as u8) as usize]
                 }
             };
         }
@@ -208,7 +208,7 @@ impl Floor {
                 let action = next.map_or_else(|| shared.excluded.get(&(point, a, o)), |next| shared.action.get(&next)).ok_or("a plan goes on where no action was fixed")?;
                 later += w * match next {
                     Some(next) if shared.follows[&(next, *action)] => shared.returns[&(next, *action, to)],
-                    _ => side.known(p.r - 1, to)[*action as usize],
+                    _ => side.known(p.r - 1, to).0[*action as usize],
                 };
             }
             let plan = average.reward + side.gamma * later;

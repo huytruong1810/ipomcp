@@ -230,8 +230,8 @@ impl Floor {
         for &(s, p) in support.iter() {
             let known = side.known(r, s);
             for a in 0..n {
-                lo[a] += p * known[a];
-                up[a] += p * known[n + a];
+                lo[a] += p * known.0[a];
+                up[a] += p * known.1[a];
             }
         }
         if r == 1 {
