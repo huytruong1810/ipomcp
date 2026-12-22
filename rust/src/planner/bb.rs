@@ -515,11 +515,14 @@ impl Engine {
         if let Some(x) = self.store.successors.get(&(m.cid, a, o)) {
             return Ok(x.clone());
         }
-        let impossible = || Error::Unsupported(format!("{} holds an observation impossible", m.frame.repr()));
+        let (physics, me) = (self.physics.clone(), m.frame.agent);
+        let impossible = || {
+            let (agent, level, action) = (["i", "j"][me], m.frame.level, physics.action_name(me, a));
+            Error::Unsupported(format!("a model of agent {agent} at level {level} gives probability 0 to observation {o} after its own action {action}"))
+        };
         if kind == MODEL && !self.rules.late_beliefs && !self.rules.enumerate {
             return self.open(m, a, MODEL)?.iter().find(|x| x.0 == o).map(|x| x.2.clone()).ok_or_else(impossible);
         }
-        let (physics, me) = (self.physics.clone(), m.frame.agent);
         let (mut groups, mut rows) = (Groups::new(), 0);
         for (state, other, mass) in m.belief.clone().unwrap().mass.iter() {
             for &(b, q) in self.law(other)?.iter() {

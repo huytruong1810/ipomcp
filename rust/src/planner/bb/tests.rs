@@ -1123,6 +1123,18 @@ fn a_limit_ends_every_method() {
     assert!(resident_kib() > 1000 && resident_kib() < 100_000_000);
 }
 
+/// From level 3 on an update of j can be undefined, since i's search also follows actions of i that j's model does not expect. The error says which update.
+#[test]
+fn an_undefined_update_is_named() {
+    let physics = variants::physics("rc-cap4-v1").unwrap();
+    let case = Case { name: "rc-cap4-v1 level 3 horizon 5".into(), physics, level: 3, horizon: 5, history: Vec::new() };
+    for method in ["exact", "bb", "bb-early"] {
+        let (mut e, m) = engine(&case, method);
+        let Err(Error::Unsupported(text)) = e.decide(&m, None).0 else { panic!("{method}: an update of j has an answer") };
+        assert_eq!(text, "a model of agent j at level 2 gives probability 0 to observation 50 after its own action N", "{method}");
+    }
+}
+
 /// With the tables of a first decision the same decision comes out the same, with the same work and nothing to make.
 #[test]
 fn a_later_decision_makes_no_tables() {
