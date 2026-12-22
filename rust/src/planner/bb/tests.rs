@@ -154,9 +154,7 @@ fn search(e: &mut Engine, m: &Rc<Model>, mut look: impl FnMut(&Tree)) -> Tree {
     look(&t);
     while !e.ended(&t).unwrap() {
         let before = t.nodes.len();
-        e.visit(&mut t, 0).unwrap();
-        t.rounds += 1;
-        assert!(t.rounds < 1_000_000, "a search without an end");
+        e.round(&mut t).unwrap();
         if e.rules.one_branch && e.rules.late_beliefs {
             assert!(t.nodes.len() <= before + 1, "more than one new history in a round");
         }
@@ -567,6 +565,125 @@ fn tables_bound_values_of_any_sign() {
         belief::reset();
     }
     assert!(broken > 0, "the printed tables should fail for values below zero");
+}
+
+/// The tables by their definitions, written a second time without a store: `low` is the value of one sequence of own actions, `high` of one first
+/// action. `known`: the other agent acts uniformly.
+struct Definition {
+    physics: Rc<dyn Physics>,
+    tables: Tables,
+    /// What is taken off every reward.
+    shift: f64,
+}
+
+impl Definition {
+    fn reward(&self, s: u32, a: usize, b: usize) -> f64 {
+        self.physics.transition(s, [a, b]).iter().map(|t| t.p * t.r[0]).sum()
+    }
+    /// The probabilities of the next states: all of them, the other agent acting `b`.
+    fn next(&self, s: u32, a: usize, b: usize, to: u32) -> f64 {
+        self.physics.transition(s, [a, b]).iter().filter(|t| t.to == to).map(|t| t.p).sum()
+    }
+    fn seen(&self, to: u32, a: usize, b: usize, o: u32) -> f64 {
+        self.physics.observe(to, [a, b], 0).iter().filter(|x| x.0 == o).map(|x| x.1).sum()
+    }
+    fn states(&self, s: u32, a: usize) -> Vec<u32> {
+        let mut out: Vec<u32> = (0..self.physics.n_actions(1)).flat_map(|b| self.physics.transition(s, [a, b]).iter().map(|t| t.to).collect::<Vec<_>>()).collect();
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+    /// The value of zero rewards for `r` more steps after the end, once the shift is taken off.
+    fn ended(&self, r: usize) -> f64 {
+        (0..r).map(|k| -self.shift * GAMMA.powi(k as i32)).sum()
+    }
+    fn others(&self) -> std::ops::Range<usize> {
+        0..self.physics.n_actions(1)
+    }
+    fn low(&self, s: u32, line: &[usize], known: bool) -> f64 {
+        let Some((&a, rest)) = line.split_first() else { return 0.0 };
+        if self.physics.terminal(s) {
+            return if known || self.tables == Tables::Joint { 0.0 } else { self.ended(line.len()) };
+        }
+        let with = |b: usize| self.reward(s, a, b) + GAMMA * self.states(s, a).into_iter().map(|to| self.next(s, a, b, to) * self.low(to, rest, known)).sum::<f64>();
+        if known {
+            return self.others().map(with).sum::<f64>() / self.others().len() as f64;
+        }
+        if self.tables == Tables::Joint {
+            return self.others().map(with).fold(f64::INFINITY, min);
+        }
+        let worst = self.others().map(|b| self.reward(s, a, b)).fold(f64::INFINITY, min) - self.shift;
+        let least = |to| self.others().map(|b| self.next(s, a, b, to)).fold(f64::INFINITY, min);
+        worst + GAMMA * self.states(s, a).into_iter().map(|to| least(to) * self.low(to, rest, known)).sum::<f64>()
+    }
+    fn high(&self, s: u32, a: usize, r: usize, known: bool) -> f64 {
+        if r == 0 {
+            return 0.0;
+        }
+        if self.physics.terminal(s) {
+            return if known || self.tables == Tables::Joint { 0.0 } else { self.ended(r) };
+        }
+        // For each observation the best next action, given the weight of every next state.
+        let later = |weight: &dyn Fn(u32, u32) -> f64| -> f64 {
+            let alive: Vec<u32> = self.states(s, a).into_iter().filter(|&to| !self.physics.terminal(to)).collect();
+            let each = |o: u32, k: usize| alive.iter().map(|&to| weight(to, o) * self.high(to, k, r - 1, known)).sum::<f64>();
+            self.physics.all_observations(0).iter().map(|&o| (0..self.physics.n_actions(0)).map(|k| each(o, k)).fold(f64::NEG_INFINITY, max)).sum()
+        };
+        let both = |b: usize, to: u32, o: u32| self.next(s, a, b, to) * self.seen(to, a, b, o);
+        let n = self.others().len() as f64;
+        if known {
+            let reward = self.others().map(|b| self.reward(s, a, b)).sum::<f64>() / n;
+            return reward + GAMMA * later(&|to, o| self.others().map(|b| both(b, to, o)).sum::<f64>() / n);
+        }
+        if self.tables == Tables::Joint {
+            return self.others().map(|b| self.reward(s, a, b) + GAMMA * later(&|to, o| both(b, to, o))).fold(f64::NEG_INFINITY, max);
+        }
+        let most = |f: &dyn Fn(usize) -> f64| self.others().map(f).fold(f64::NEG_INFINITY, max);
+        let over: f64 = self.states(s, a).into_iter().filter(|&to| self.physics.terminal(to)).map(|to| most(&|b| self.next(s, a, b, to)) * self.ended(r - 1)).sum();
+        most(&|b| self.reward(s, a, b)) - self.shift + GAMMA * (over + later(&|to, o| most(&|b| self.next(s, a, b, to)) * most(&|b| self.seen(to, a, b, o))))
+    }
+}
+
+#[test]
+fn tables_by_their_definitions() {
+    let near = |x: f64, y: f64| (x - y).abs() <= 1e-9 * max(1.0, x.abs());
+    let mut compared = 0;
+    for seed in 200..225 {
+        let physics = random(seed);
+        let n = physics.n_actions(0);
+        let states: Vec<u32> = physics.initial().iter().map(|x| x.0).collect();
+        // Unequal weights; half of the states also hold a part whose other agent is at level 0.
+        let mut mass: Mass = Vec::new();
+        for (k, &s) in states.iter().enumerate() {
+            mass.push(((s, false), (k + 1) as f64));
+            if k % 2 == 0 {
+                mass.push(((s, true), 0.5));
+            }
+        }
+        let total: f64 = mass.iter().map(|x| x.1).sum();
+        mass.iter_mut().for_each(|x| x.1 /= total);
+        for method in ["bb", "bb-repeat", "bb-shifted", "bb-printed"] {
+            let mut e = Engine::new(physics.clone(), 2, 3, Rules::named(method).unwrap(), u64::MAX);
+            let shift = if method == "bb-shifted" { min(0.0, physics.reward_bounds(0).0) } else { 0.0 };
+            let d = Definition { physics: physics.clone(), tables: e.rules.tables, shift };
+            for r in 1..=3 {
+                let back = |known: bool| if known || d.tables == Tables::Joint { 0.0 } else { -d.ended(r) };
+                let (low, high) = (e.lower(0, r, &mass), e.upper(0, r, &mass));
+                for a in 0..n {
+                    let lines: Vec<Vec<usize>> = if method == "bb-repeat" {
+                        vec![vec![a; r]]
+                    } else {
+                        (0..n.pow(r as u32 - 1)).map(|k| (0..r).map(|t| if t == 0 { a } else { k / n.pow(t as u32 - 1) % n }).collect()).collect()
+                    };
+                    let value = |line: &Vec<usize>| mass.iter().map(|&((s, known), w)| w * (d.low(s, line, known) + back(known))).sum::<f64>();
+                    let (x, y) = (lines.iter().map(value).fold(f64::NEG_INFINITY, max), mass.iter().map(|&((s, known), w)| w * (d.high(s, a, r, known) + back(known))).sum::<f64>());
+                    assert!(near(low[a], x) && near(high[a], y), "random-{seed} {method}: action {a} with {r} steps: ({}, {}) is not ({x}, {y})", low[a], high[a]);
+                    compared += 1;
+                }
+            }
+        }
+    }
+    println!("tables compared at {compared} actions");
 }
 
 /// The products of a decision counted a second time, from what it computed and by the definition in words.

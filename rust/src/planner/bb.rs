@@ -555,11 +555,14 @@ impl Engine {
                 (worst, best) = (min(worst, reward), max(best, reward));
                 for t in law.iter() {
                     moves.entry(t.to).or_insert_with(|| vec![0.0; others])[b] += t.p;
-                    if !physics.terminal(t.to) {
-                        for &(o, likelihood) in physics.observe(t.to, joint, agent).iter() {
-                            let most = seen.entry(o).or_default().entry(t.to).or_insert(0.0);
-                            *most = max(*most, likelihood);
-                        }
+                }
+            }
+            // The largest likelihood is taken over all actions of j, whether they lead to this state or not.
+            for &to in moves.keys().filter(|&&s| !physics.terminal(s)) {
+                for b in 0..others {
+                    for &(o, likelihood) in physics.observe(to, joint(agent, a, b), agent).iter() {
+                        let most = seen.entry(o).or_default().entry(to).or_insert(0.0);
+                        *most = max(*most, likelihood);
                     }
                 }
             }
@@ -909,11 +912,22 @@ impl Engine {
         Ok(certain == plausible)
     }
 
+    /// One round from the root. A round that opens nothing and makes no new history would be repeated for ever.
+    fn round(&mut self, t: &mut Tree) -> Result<(), Error> {
+        let level = t.nodes[0].model.frame.level;
+        let before = (t.nodes.len(), self.work[level].openings);
+        self.visit(t, 0)?;
+        t.rounds += 1;
+        if before == (t.nodes.len(), self.work[level].openings) {
+            return Err(Error::Other(format!("round {} changed nothing", t.rounds)));
+        }
+        Ok(())
+    }
+
     fn search(&mut self, m: &Rc<Model>, whole_set: bool) -> Result<Tree, Error> {
         let mut t = self.plant(m, whole_set)?;
         while !self.ended(&t)? {
-            self.visit(&mut t, 0)?;
-            t.rounds += 1;
+            self.round(&mut t)?;
         }
         self.finish(&t);
         Ok(t)
@@ -995,10 +1009,9 @@ impl Engine {
                 Ok(false) => {}
                 Err(e) => break Err(e),
             }
-            if let Err(e) = self.visit(&mut t, 0) {
+            if let Err(e) = self.round(&mut t) {
                 break Err(e);
             }
-            t.rounds += 1;
         };
         if end.is_ok() {
             self.finish(&t);
