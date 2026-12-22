@@ -91,7 +91,7 @@ pub struct Rules {
     /// already tell the set of best actions.
     habits: bool,
     /// A habit that it had until commit 90bdba5: a new history gets the observation probabilities of all its actions. The timed program makes them for
-    /// an action when the search first follows it.
+    /// an action when the search first follows it, and at a root also for every action that the bounds alone have closed (`Engine::score`).
     all_outlooks: bool,
 }
 
@@ -1090,7 +1090,7 @@ impl Engine {
         while !self.ended(&t)? {
             self.round(&mut t)?;
         }
-        self.finish(&t);
+        self.finish(&t)?;
         let q = t.nodes[t.root].q.clone();
         if self.rules.merge {
             self.graphs[m.frame.level] = t;
@@ -1098,8 +1098,31 @@ impl Engine {
         Ok(q)
     }
 
+    /// After a search our planner values the actions of its root once more (`Bank::score_tree`): those that it has followed and, where the value is known,
+    /// those that the bounds have closed. It reads the observation probabilities of each, and with two steps to go also the beliefs after it; what the
+    /// search has not made is made here.
+    fn score(&mut self, t: &Tree) -> Result<(), Error> {
+        let root = &t.nodes[t.root];
+        if !self.rules.habits || self.rules.all_outlooks || root.r == 1 || !root.solved {
+            return Ok(());
+        }
+        let (m, start) = (root.model.clone(), self.start(&root.model, root.r)?);
+        for a in 0..root.q.len() {
+            if root.opened[a] || root.q[a].1 - root.q[a].0 > self.plans[m.frame.agent].epsilon {
+                continue;
+            }
+            if root.r > 2 {
+                self.outlook(&m, a)?;
+            } else if start.q[a].0 != start.q[a].1 {
+                self.two_steps(&m, a)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Books a finished search.
-    fn finish(&mut self, t: &Tree) {
+    fn finish(&mut self, t: &Tree) -> Result<(), Error> {
+        self.score(t)?;
         let root = &t.nodes[t.root];
         let work = &mut self.work[root.model.frame.level];
         work.rounds += t.rounds;
@@ -1110,6 +1133,7 @@ impl Engine {
         } else {
             work.searched += 1;
         }
+        Ok(())
     }
 
     // ------------------------------------------------------------ i's decision
@@ -1193,9 +1217,7 @@ impl Engine {
                 break Err(e);
             }
         };
-        if end.is_ok() {
-            self.finish(&t);
-        }
+        let end = end.and_then(|_| self.finish(&t));
         (end, t.nodes[t.root].q.clone(), t.rounds)
     }
 

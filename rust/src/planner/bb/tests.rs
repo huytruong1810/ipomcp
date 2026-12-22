@@ -94,7 +94,7 @@ fn follow(e: &mut Engine, m: &Rc<Model>, whole_set: bool, mut look: impl FnMut(&
         assert!(t.moved);
         look(&t);
     }
-    e.finish(&t);
+    e.finish(&t).unwrap();
     t
 }
 
@@ -418,9 +418,11 @@ fn check_planner(case: &Case, e: &Engine, t: &Tree, m: &Rc<Model>, what: &str) {
     };
     assert!(right, "{what}: {mine} observation probabilities, our planner has {theirs}");
     if !e.rules.all_outlooks {
+        // Those of the actions that were followed, at the root also of those that the bounds closed.
         let own: FxHashSet<u32> = t.nodes.iter().map(|h| h.model.cid).collect();
-        let followed: FxHashSet<(u32, usize)> = t.nodes.iter().flat_map(|h| (0..h.q.len()).filter(|&a| h.opened[a]).map(|a| (h.model.cid, a))).collect();
-        assert!(e.store.outlooks.keys().all(|k| !own.contains(&k.0) || followed.contains(k)), "{what}: observation probabilities of an action that was not followed");
+        let closed = |k: usize, a: usize| k == t.root && t.nodes[k].solved && t.nodes[k].q[a].1 - t.nodes[k].q[a].0 <= e.plans[0].epsilon;
+        let read: FxHashSet<(u32, usize)> = (0..t.nodes.len()).flat_map(|k| (0..e.plans[0].n).filter(move |&a| t.nodes[k].opened[a] || closed(k, a)).map(move |a| (t.nodes[k].model.cid, a))).collect();
+        assert!(e.store.outlooks.keys().all(|k| !own.contains(&k.0) || read.contains(k)), "{what}: observation probabilities that our planner does not read");
     }
     for (key, mine) in &e.store.outlooks {
         let Some(law) = bank.laws.get(key) else {
@@ -1060,7 +1062,7 @@ fn sequences_counted_a_second_time() {
 }
 
 /// The trace: one line for the first bounds and one after every round; its regret is never below the true one, no counter falls, the last line holds
-/// the counts of the decision, and a decision without it does the same work.
+/// the counts of the decision (`planner-timed` values its root once more after it), and a decision without it does the same work.
 #[test]
 fn traces_follow_the_search() {
     for (name, level, horizon, steps) in [("tiger-joint-v2", 2, 3, 1), ("tiger-joint-v4", 3, 2, 0), ("uav-v1", 2, 2, 1), ("rc-cap7-v3", 2, 7, 1)] {
@@ -1085,7 +1087,8 @@ fn traces_follow_the_search() {
                 }
                 let (last, own) = (lines.last().unwrap(), &e.work[level]);
                 assert_eq!(sum(last, "lookups"), e.work.iter().map(|w| w.lookups).sum::<u64>());
-                assert_eq!((sum(last, "rows"), last["histories"][level - 1].as_u64(), last["openings"][level - 1].as_u64()), (e.spent, Some(own.histories), Some(own.openings)));
+                assert!(sum(last, "rows") == e.spent || *method == "planner-timed" && sum(last, "rows") < e.spent, "{} {method}: products", case.name);
+                assert_eq!((last["histories"][level - 1].as_u64(), last["openings"][level - 1].as_u64()), (Some(own.histories), Some(own.openings)));
             }
         }
         belief::reset();
