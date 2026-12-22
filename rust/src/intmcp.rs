@@ -310,13 +310,12 @@ impl Agent {
         } else {
             adapter.choose(law.iter().map(|t| t.p))
         };
-        let t = law[k];
+        let t = &law[k];
         let mut obs = [NULL_OBS; 2];
         for (agent, o) in obs.iter_mut().enumerate() {
-            let law = physics.observe(t.to, joint, agent);
             if read[agent] {
-                *o = Self::sample_law(adapter, &law);
-            } else if law.len() > 1 {
+                *o = Self::sample_law(adapter, &physics.observe(t.to, joint, agent));
+            } else if t.several(&**physics, joint, agent) {
                 adapter.random();
             }
         }

@@ -365,15 +365,16 @@ impl Rts {
             joint[me] = action;
             joint[other] = other_action;
             let transitions = physics.transition(*state, joint);
-            let following = if transitions.len() == 1 {
-                transitions[0].to
+            let next = if transitions.len() == 1 {
+                &transitions[0]
             } else {
-                transitions[rng.choose(transitions.iter().map(|t| t.p))].to
+                &transitions[rng.choose(transitions.iter().map(|t| t.p))]
             };
+            let following = next.to;
             let terminal = physics.terminal(following);
             // The other agent's own observation is read by nobody; its random number is drawn, so that a seed keeps the observations it samples
             // for i. The other agent's model is not advanced here; the successor belief does that itself (rts.py since dfb169e).
-            if opponent.frame.level > 0 && !terminal && physics.observe(following, joint, other).len() > 1 {
+            if opponent.frame.level > 0 && !terminal && next.several(&*physics, joint, other) {
                 rng.random();
             }
             if terminal {

@@ -1,6 +1,7 @@
 //! Tests of what the clock of a decision covers: what a cold start empties and what it keeps, what IPF + RTS encodes and hashes, where the
 //! clocks are read, and that no row depends on any of it. The counters are filled by lines of the sources that only the test build has.
 
+use std::any::Any;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -8,8 +9,10 @@ use std::rc::Rc;
 use serde_json::{Map, Value as J};
 
 use crate::belief::{self, Belief, Model};
+use crate::domains::Joint;
 use crate::exact::{self, Exact};
-use crate::physics::{make_physics, Physics};
+use crate::physics::{make_physics, Law, Physics, Trans};
+use crate::pyval::V;
 use crate::rts::{self, Rts};
 use crate::run::{seconds_of, Args, Problem, GAMMA};
 
@@ -28,6 +31,9 @@ struct Seen {
     /// The draws by kind, and how often IPF + RTS summed the probabilities of sampled observations.
     draws: HashMap<&'static str, usize>,
     laws: usize,
+    /// By outcome of a transition (its address) and agent: how often it was asked whether the observation has more than one possible value, and
+    /// how often the law was looked up for that.
+    asked: HashMap<(usize, usize), [usize; 2]>,
 }
 
 thread_local! {
@@ -70,6 +76,15 @@ pub fn draws(kind: &str) -> usize {
 pub fn weighed(sampled: &[u32]) {
     assert!(!sampled.is_empty(), "a law that nobody reads");
     SEEN.with_borrow_mut(|seen| seen.laws += 1);
+}
+
+/// Whether AGENT's observation after this outcome has more than one possible value is asked, and its law is looked up for that (`looked_up`) or not.
+pub fn asked(outcome: &Trans, agent: usize, looked_up: bool) {
+    SEEN.with_borrow_mut(|seen| {
+        let times = seen.asked.entry((outcome as *const Trans as usize, agent)).or_default();
+        times[0] += 1;
+        times[1] += looked_up as usize;
+    });
 }
 
 /// Asked by `forget_laws`: whether this thread keeps the model's tables, as the program did before.
@@ -324,6 +339,103 @@ fn of_the_other_agents_observation_only_the_number_is_drawn() {
         let laws = SEEN.with_borrow(|seen| seen.laws);
         assert!(laws > 0);
         assert_eq!(draws("a number alone"), samples * laws);
+    }
+}
+
+/// However often the question is asked, the law behind it is looked up once at most: not at all if the replay of the history asked before the count began.
+fn looked_up_once(name: &str) {
+    let (questions, laws, looked_up) = SEEN.with_borrow(|seen| (seen.asked.values().map(|times| times[0]).sum::<usize>(), seen.asked.len(), seen.asked.values().map(|times| times[1]).sum::<usize>()));
+    println!("{name}: {questions} questions on {laws} laws, {looked_up} looked up, {} numbers alone", draws("a number alone"));
+    assert!(SEEN.with_borrow(|seen| seen.asked.values().all(|times| times[1] <= 1)), "{name}: a law looked up twice");
+    assert!(questions > laws + laws / 2, "{name}: {questions} questions, {laws} laws");
+}
+
+#[test]
+fn a_law_that_only_says_whether_a_number_is_drawn_is_looked_up_once() {
+    let (mut rts, model) = replayed(&made(("tiger-joint", 4, 2, 970001, 2)), 64, 16).unwrap();
+    start_counting();
+    rts.values(&model).unwrap();
+    looked_up_once("IPF + RTS");
+    for problem in [("uav", 2, 3, 993000, 5), ("wumpus3", 2, 2, 993201, 3), ("rc-cap4", 3, 2, 970001, 2)].map(made) {
+        start_counting();
+        row_of(&problem, INTMCP);
+        looked_up_once(&format!("I-NTMCP on {}", problem["domain"]));
+    }
+}
+
+/// The note beside an outcome says what the law says, for each agent, at the first question and later, and also after a cold start, which empties the notes with the tables.
+#[test]
+fn the_note_beside_an_outcome_is_what_the_law_says() {
+    let mut said = [[0; 2]; 2];
+    for (case, problem) in MADE.iter().zip(MADE.map(made)) {
+        let physics = Problem::from_json(problem).unwrap().physics;
+        physics.initial();
+        for round in 0..2 {
+            // The states that are met on the way are looked at too.
+            let mut next = 0;
+            while next < physics.states_known().min(300) as u32 {
+                let s = next;
+                next += 1;
+                for joint in (0..physics.n_actions(0)).flat_map(|a| (0..physics.n_actions(1)).map(move |b| [a, b])) {
+                    for t in physics.transition(s, joint).iter() {
+                        // First one agent, then both: a note of one must not stand for the other.
+                        for agent in [round, 1 - round, round] {
+                            let several = physics.observe(t.to, joint, agent).len() > 1;
+                            start_counting();
+                            assert_eq!(t.several(&*physics, joint, agent), several, "{case:?}, state {s}, {joint:?}, agent {agent}");
+                            said[agent][several as usize] += 1;
+                        }
+                    }
+                }
+            }
+            // The notes go with the tables: the first question after a cold start looks the law up.
+            physics.forget_laws();
+            start_counting();
+            let law = physics.transition(0, [0, 0]);
+            law[0].several(&*physics, [0, 0], 0);
+            law[0].several(&*physics, [0, 0], 0);
+            assert_eq!(SEEN.with_borrow(|seen| seen.asked.values().copied().collect::<Vec<_>>()), [[2, 1]], "{case:?}");
+        }
+    }
+    println!("{said:?}");
+    assert!(said.iter().flatten().all(|&n| n > 100), "{said:?}");
+    assert_eq!(std::mem::size_of::<Trans>(), 32, "the note fits beside the state's number");
+}
+
+/// The first domain's tables with other observations: one possible value for i, two for j. In the five domains the agents never differ in this.
+struct Lopsided(Rc<dyn Physics>);
+
+impl Physics for Lopsided {
+    fn name(&self) -> &str { self.0.name() }
+    fn n_actions(&self, agent: usize) -> usize { self.0.n_actions(agent) }
+    fn action_name(&self, agent: usize, action: usize) -> &'static str { self.0.action_name(agent, action) }
+    fn initial(&self) -> Law { self.0.initial() }
+    fn transition(&self, state: u32, joint: Joint) -> Rc<[Trans]> { self.0.transition(state, joint) }
+    fn observe(&self, _: u32, _: Joint, agent: usize) -> Law { if agent == 0 { [(0, 1.0)].into() } else { [(0, 0.5), (1, 0.5)].into() } }
+    fn terminal(&self, state: u32) -> bool { self.0.terminal(state) }
+    fn reward_bounds(&self, agent: usize) -> (f64, f64) { self.0.reward_bounds(agent) }
+    fn all_observations(&self, agent: usize) -> Rc<[u32]> { self.0.all_observations(agent) }
+    fn obs_value(&self, obs: u32) -> V { self.0.obs_value(obs) }
+    fn obs_id(&self, value: &V) -> u32 { self.0.obs_id(value) }
+    fn state_text(&self, state: u32) -> Rc<(String, String)> { self.0.state_text(state) }
+    fn state_value(&self, state: u32) -> V { self.0.state_value(state) }
+    fn identity(&self) -> &(String, String) { self.0.identity() }
+    fn as_any(&self) -> &dyn Any { self.0.as_any() }
+    fn states_known(&self) -> usize { self.0.states_known() }
+    fn forget_laws(&self) { self.0.forget_laws() }
+    fn laws_stored(&self) -> [usize; 3] { self.0.laws_stored() }
+}
+
+#[test]
+fn the_note_of_one_agent_does_not_stand_for_the_other() {
+    let physics = Lopsided(make_physics(MADE[0].0).unwrap());
+    let state = physics.initial()[0].0;
+    for order in [[0, 1, 0, 1], [1, 0, 1, 0]] {
+        physics.forget_laws();
+        let law = physics.transition(state, [0, 0]);
+        for agent in order {
+            assert_eq!(law[0].several(&physics, [0, 0], agent), agent == 1, "{order:?}");
+        }
     }
 }
 

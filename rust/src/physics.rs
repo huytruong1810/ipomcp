@@ -2,7 +2,7 @@
 //! computed once, on first use, and kept. The planners know integers only.
 
 use std::any::Any;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use rustc_hash::FxHashMap;
@@ -11,11 +11,27 @@ use crate::domains::{self, Joint, Native};
 use crate::pyval::V;
 
 /// One outcome of a transition law: next state, probability, and the reward of each agent (`get_reward(s, a, s', agent)`).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct Trans {
     pub to: u32,
     pub p: f64,
     pub r: [f64; 2],
+    /// By agent: 0 until `several` is asked, then 1 if its next observation has one possible value and 2 if it has more.
+    values: Cell<[u8; 2]>,
+}
+
+impl Trans {
+    /// Whether AGENT's observation after this outcome of JOINT has more than one possible value. Its law is looked up at the first question alone.
+    pub fn several(&self, physics: &dyn Physics, joint: Joint, agent: usize) -> bool {
+        let mut values = self.values.get();
+        #[cfg(test)]
+        crate::tests::asked(self, agent, values[agent] == 0);
+        if values[agent] == 0 {
+            values[agent] = 1 + (physics.observe(self.to, joint, agent).len() > 1) as u8;
+            self.values.set(values);
+        }
+        values[agent] == 2
+    }
 }
 
 pub type Law = Rc<[(u32, f64)]>;
@@ -175,7 +191,7 @@ impl<D: Native + 'static> Physics for Tables<D> {
             .into_iter()
             .map(|(following, p)| {
                 let r = [self.native.reward(&source, joint, &following, 0), self.native.reward(&source, joint, &following, 1)];
-                Trans { to: self.intern(&mut inner, following), p, r }
+                Trans { to: self.intern(&mut inner, following), p, r, values: Cell::default() }
             })
             .collect();
         let joints = self.joints;
