@@ -295,7 +295,8 @@ impl Minds {
         Vec::new()
     }
 
-    /// The kept plans hold what new ones find, up to rounding.
+    /// The kept plans hold what new ones find, up to rounding. A width that is not above 0 is as good as none: with `Config::joint` the upper end of
+    /// an item at one place may lie below its lower end.
     #[cfg(test)]
     pub(super) fn check_plans(&mut self, t: &Tree, plans: &Plans, x: usize, b: Option<usize>) -> Result<(), String> {
         let (mut kept, mut new) = (plans.clone(), Plans::default());
@@ -303,7 +304,7 @@ impl Minds {
         self.renew_plans(t, &mut new, x, b);
         let near = |x: f64, y: f64| (x - y).abs() <= 1e-10 * self.largest[t.agent];
         fn widths<K: Copy + Ord>(keys: &IndexSet<K, FxBuildHasher>, widths: &Widest) -> std::collections::BTreeMap<K, f64> {
-            keys.iter().enumerate().map(|(k, &key)| (key, widths.widths[widths.widths.len() / 2 + k])).filter(|w| w.1 != 0.0).collect()
+            keys.iter().enumerate().map(|(k, &key)| (key, widths.widths[widths.widths.len() / 2 + k])).filter(|w| w.1 > 0.0).collect()
         }
         fn differ<K: Copy + Ord>(x: &std::collections::BTreeMap<K, f64>, y: &std::collections::BTreeMap<K, f64>, near: impl Fn(f64, f64) -> bool) -> Option<K> {
             x.keys().chain(y.keys()).copied().find(|k| !near(x.get(k).copied().unwrap_or(0.0), y.get(k).copied().unwrap_or(0.0)))
