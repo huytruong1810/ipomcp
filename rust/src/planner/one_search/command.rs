@@ -290,6 +290,9 @@ fn search(problem: &Problem, start: &Start, args: &Args) -> Result<Map<String, J
     row.insert("replay_work".into(), J::from(start.work));
     let mut minds = Minds::new(&problem.physics, problem.horizon, GAMMA, config);
     minds.cap = cap(args)?;
+    // The decision finds nothing of the replay, not even the laws of the physics, as the timed program's cold decision (`Bank::forget`).
+    problem.physics.forget_laws();
+    belief::forget_digests();
     let first = decision(&mut minds, problem, &start.model, args, budget)?;
     if args.has("again") {
         let again = decision(&mut minds.later(&problem.physics), problem, &start.model, args, budget)?;

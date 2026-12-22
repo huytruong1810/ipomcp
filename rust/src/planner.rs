@@ -1597,6 +1597,7 @@ pub fn decide(problem: &Problem, args: &Args) -> Result<Map<String, J>, String> 
     if cold {
         planner.bank.forget();
     }
+    let levels = (planner.bank.unresolved.clone(), planner.bank.charged.clone());
     let started = cpu_seconds();
     let (policy, settled, scores, tree) = match planner.decide() {
         Ok(x) => x,
@@ -1604,6 +1605,20 @@ pub fn decide(problem: &Problem, args: &Args) -> Result<Map<String, J>, String> 
     };
     let cpu = cpu_seconds() - started;
     searches.insert("decision".into(), planner.take_searches());
+    if args.has("again") {
+        // The same decision once more, as a later one of the same game finds it: with the laws of the physics and the tables over physical states, and
+        // with nothing else.
+        (planner.bank.unresolved, planner.bank.charged) = levels;
+        planner.bank.clear_caches();
+        let started = cpu_seconds();
+        let later = planner.decide().map_err(|e| e.to_string())?;
+        let cpu = cpu_seconds() - started;
+        let same = later.0 == policy && later.2.values == scores.values && later.2.bounds == scores.bounds;
+        if !same || planner.take_searches() != searches["decision"] {
+            return Err("ValueError: A later decision came out in another way than the first".into());
+        }
+        row.insert("again".into(), serde_json::json!({"cpu_seconds": cpu}));
+    }
     if std::env::var_os("IPOMCP_MEMSTATS").is_some() {
         let b = &planner.bank;
         let f = &b.frontier;

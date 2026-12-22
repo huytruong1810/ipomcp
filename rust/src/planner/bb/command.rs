@@ -13,7 +13,8 @@
 //! - `--again`: after the decision everything is forgotten but the physics and the tables over physical states, and it is made once more, as a later
 //!   decision would be. It has to come out the same, with no product for tables. Its row stands under `again`.
 //! - `--clock`: `cpu_seconds`, the processor time from the first step of the decision to the action that it takes, the making of the tables over
-//!   physical states included; the later decision has a clock of its own. Without the flag no clock is read.
+//!   physical states included; the later decision has a clock of its own. Without the flag no clock is read. A decision finds nothing of the replay, not
+//!   even the laws of the physics (`Physics::forget_laws`); a later one finds these and the tables.
 
 use std::io::Write;
 use std::path::Path;
@@ -129,10 +130,9 @@ pub(super) fn decision(problem: &Problem, method: &str, rules: Rules, how: How, 
     }
     row.insert("support".into(), J::from(belief.mass.len()));
     row.insert("models".into(), J::from(belief.mass.iter().map(|x| x.1.cid).collect::<FxHashSet<u32>>().len()));
-    if how.shared {
-        row.insert("replay".into(), shared);
-    } else if how.cold {
-        row.insert("replay".into(), replay(&mut engine));
+    let own = how.cold.then(|| replay(&mut engine));
+    if let Some(counts) = if how.shared { Some(shared) } else { own } {
+        row.insert("replay".into(), counts);
     }
     let first = outcome(&mut engine, problem, &model, how)?;
     if how.again && first["proven"] == true {

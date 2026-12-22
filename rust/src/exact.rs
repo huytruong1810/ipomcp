@@ -511,6 +511,19 @@ pub fn reference_command(args: &Args) -> Result<Map<String, J>, String> {
     let cpu = ended - started;
     #[cfg(feature = "reference-trace")]
     bank.trace_ended(&domain, args.get("history-from"), cold, started, ended)?;
+    if args.has("again") {
+        // The same decision once more, as a later one of the same game finds it: with the laws of the physics, and with nothing else.
+        bank.filter.clear();
+        bank.q.clear();
+        bank.branches.clear();
+        let started = cpu_seconds();
+        let later = bank.q_values(&agent, horizon).map_err(|e| e.to_string())?;
+        let cpu = cpu_seconds() - started;
+        if later != q {
+            return Err("ValueError: A later decision came out in another way than the first".into());
+        }
+        extra.insert("again".into(), serde_json::json!({"cpu_seconds": cpu}));
+    }
     let b = agent.belief.as_ref().unwrap();
     head.insert("steps".into(), J::from(steps));
     head.insert(
