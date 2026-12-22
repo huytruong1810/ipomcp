@@ -8,6 +8,8 @@
 //!   nor a look-up counts. It is not part of the work and has no limit.
 //! - `models_met`; `models_by_tables`: their best actions are known from the tables at their own belief; `models_searched`: solved, with at least one
 //!   step of a search inside.
+//! - `--replay own|shared`: the sets of best actions behind i's own updates come from the method itself (the default) or, the same for every method,
+//!   from the search of `one_search::replayed`. The belief is the same to the last bit; the work of the replay is in no count of the decision.
 //! - `--again`: after the decision everything is forgotten but the physics and the tables over physical states, and it is made once more, as a later
 //!   decision would be. It has to come out the same, with no product for tables. Its row stands under `again`.
 //! - `--clock`: `cpu_seconds`, the processor time from the first step of the decision to the action that it takes, the making of the tables over
@@ -20,12 +22,13 @@ use std::rc::Rc;
 use rustc_hash::FxHashSet;
 use serde_json::{json, Map, Value as J};
 
+use super::super::one_search::{self, Cap};
 use super::super::{made, plausible_sets, variants};
 use super::{leader, work_json, Engine, Forget, Rules};
 use crate::belief::{self, Error, Model};
 use crate::exact::{build, TIE_TOLERANCE};
 use crate::num::max;
-use crate::run::{cpu_seconds, Args, Problem};
+use crate::run::{cpu_seconds, Args, Problem, GAMMA};
 
 pub fn main(argv: &[String]) -> Result<(), String> {
     let args = Args::parse(argv);
@@ -40,6 +43,11 @@ pub fn main(argv: &[String]) -> Result<(), String> {
         trace: args.has("trace"),
         again: args.has("again"),
         clock: args.has("clock"),
+        shared: match args.str_or("replay", "own") {
+            "own" => false,
+            "shared" => true,
+            other => return Err(format!("--replay is own or shared, not {other:?}")),
+        },
     };
     let mut methods = Vec::new();
     for name in args.str_or("method", "bb").split(',') {
@@ -69,6 +77,7 @@ pub(super) struct How {
     pub trace: bool,
     pub again: bool,
     pub clock: bool,
+    pub shared: bool,
 }
 
 /// i's decision in one problem by one method: the check of the belief, the replay of i's history, the check again, then the decision, cold unless
@@ -91,10 +100,20 @@ pub(super) fn decision(problem: &Problem, method: &str, rules: Rules, how: How, 
     known.refuse(stated)?;
     let mut engine = Engine::new(physics.clone(), problem.level, problem.horizon, rules, how.limit);
     engine.memory = how.memory;
-    let model = match engine.replay(&build(&physics, problem.level), &problem.history) {
+    let mut shared = json!({"by": "one-search"});
+    let replayed = if how.shared {
+        let cap = Cap { products: how.limit, memory_kib: how.memory };
+        one_search::replayed(&physics, problem.level, problem.horizon, GAMMA, &problem.history, cap).map(|(model, counts)| {
+            shared["work"] = J::from(counts.work());
+            model
+        })
+    } else {
+        engine.replay(&build(&physics, problem.level), &problem.history)
+    };
+    let model = match replayed {
         Ok(model) => model,
         Err(Error::Budget(what)) => {
-            row.insert("replay".into(), replay(&mut engine));
+            row.insert("replay".into(), if how.shared { shared } else { replay(&mut engine) });
             row.insert("end".into(), J::from("unfinished in the replay"));
             row.insert("proven".into(), J::Bool(false));
             row.insert("stopped_by".into(), J::from(what));
@@ -110,7 +129,9 @@ pub(super) fn decision(problem: &Problem, method: &str, rules: Rules, how: How, 
     }
     row.insert("support".into(), J::from(belief.mass.len()));
     row.insert("models".into(), J::from(belief.mass.iter().map(|x| x.1.cid).collect::<FxHashSet<u32>>().len()));
-    if how.cold {
+    if how.shared {
+        row.insert("replay".into(), shared);
+    } else if how.cold {
         row.insert("replay".into(), replay(&mut engine));
     }
     let first = outcome(&mut engine, problem, &model, how)?;

@@ -22,7 +22,7 @@ static LONGER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::
 
 /// Whether the planner of this program makes the observation probabilities of an action when it first follows it, as the timed program does. Before,
 /// it made those of all actions. The lines `planner-timed` and `planner` are the two; the one that is this program's planner must agree with it in all.
-const TIMED: bool = false;
+const TIMED: bool = true;
 
 struct Case {
     name: String,
@@ -1211,6 +1211,18 @@ fn listed_beliefs_are_refused() {
         assert!(seconds.as_f64().unwrap() > 0.0);
     }
     assert_eq!(timed, row);
+    // The one replay for every method leads to the same belief and the same decision; its work stands apart.
+    main(&words(format!("{file} --method bb,exact --replay shared --known {free} --out {}", folder.join("shared").display()))).unwrap();
+    let mine = std::fs::read_to_string(folder.join("rows")).unwrap();
+    for (line, own) in std::fs::read_to_string(folder.join("shared")).unwrap().lines().zip(mine.lines()) {
+        let [mut x, mut y] = [line, own].map(|line| serde_json::from_str::<Map<String, J>>(line).unwrap());
+        assert!(x["replay"]["by"] == "one-search" && x["replay"]["work"].as_u64().unwrap() > 0);
+        (x.remove("replay"), y.remove("replay"));
+        assert_eq!(x, y);
+    }
+    let early = main(&words(format!("{file} --method bb --replay shared --limit 0 --known {free} --out {}", folder.join("early").display())));
+    assert!(early.is_ok() && std::fs::read_to_string(folder.join("early")).unwrap().contains("unfinished in the replay"));
+    assert!(run(&file, &format!("{free} --replay other")).unwrap_err().contains("--replay"));
     // One product less than it needs, then less than the replay needs: both leave a row with the counts reached.
     let sum = |row: &J| ["rows", "lookups", "table_making"].iter().map(|key| row[key].as_u64().unwrap()).sum::<u64>();
     let whole: J = serde_json::from_str(std::fs::read_to_string(folder.join("rows")).unwrap().lines().nth(1).unwrap()).unwrap();
@@ -1227,6 +1239,7 @@ fn listed_beliefs_are_refused() {
     // A file that states another digest is refused after its replay, before the decision.
     let renamed = write("renamed.json", &text.replace(&digest, &"1".repeat(64)));
     assert!(run(&renamed, &listed).unwrap_err().contains("KNOWN"));
+    assert!(run(&renamed, &format!("{listed} --replay shared")).unwrap_err().contains("KNOWN"));
     assert!(run(&renamed, &free).unwrap_err().contains("not in the one of the file"));
     assert_eq!(std::fs::read_to_string(folder.join("rows")).unwrap(), rows, "a refused belief left a row");
     assert!(make(&listed, "b").iter().all(|f| f.file_name() != files[0].file_name()), "the maker wrote a listed belief");
