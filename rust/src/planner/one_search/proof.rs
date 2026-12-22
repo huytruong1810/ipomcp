@@ -14,7 +14,7 @@ use indexmap::IndexSet;
 use rustc_hash::{FxBuildHasher, FxHashMap};
 
 use super::tree::{reached, Claim, Tree};
-use super::{bits, Kind, Minds};
+use super::{bits, Kind, Met, Minds};
 use crate::belief::{Error, Model};
 use crate::physics::Physics;
 
@@ -143,12 +143,21 @@ impl Minds {
         let (mut x, mut out) = (self.atoms_of(prior)?[0].1, Vec::new());
         while self.items[x as usize].level > 0 {
             out.push(x);
-            match &self.items[x as usize].kind {
-                Kind::Tree(Some(t)) => x = t.nodes[0].entries[0].item,
-                _ => break,
+            match self.belief_of(x).first() {
+                Some(&y) => x = y,
+                None => break,
             }
         }
         Ok(out)
+    }
+
+    /// The items in the belief of a model of level 2 and above.
+    fn belief_of(&self, x: u32) -> Vec<u32> {
+        match &self.items[x as usize].kind {
+            Kind::Tree(Some(t)) => t.nodes[0].entries.iter().map(|e| e.item).chain(t.past.waiting().map(|late| late.item)).collect(),
+            Kind::Met(Met::Mass { mass, .. }) => mass.iter().map(|x| x.1).collect(),
+            _ => Vec::new(),
+        }
     }
 
     /// Everybody in the file: the models that agent i meets on the way to the decision and in its search, those in their beliefs, and so on
@@ -170,13 +179,17 @@ impl Minds {
                 if level == 1 {
                     continue;
                 }
-                let Kind::Tree(tree) = &mut self.items[x as usize].kind else { panic!("a model with a search over histories") };
-                let mut own = tree.take().expect("a model does not occur inside itself");
-                let settled = self.settle(&mut own);
-                let belief: Vec<u32> = own.nodes[0].entries.iter().map(|e| e.item).chain(own.past.waiting().map(|late| late.item)).collect();
-                let searched = if used { met(&own) } else { Vec::new() };
-                self.items[x as usize].kind = Kind::Tree(Some(own));
-                settled?;
+                let mut searched = Vec::new();
+                if let Kind::Tree(tree) = &mut self.items[x as usize].kind {
+                    let mut own = tree.take().expect("a model does not occur inside itself");
+                    let settled = self.settle(&mut own);
+                    if used {
+                        searched = met(&own);
+                    }
+                    self.items[x as usize].kind = Kind::Tree(Some(own));
+                    settled?;
+                }
+                let belief = self.belief_of(x);
                 // Whoever acts has a belief after it, which rests on what the models in the belief before it do.
                 let item = &self.items[x as usize];
                 let acts = used && item.done && item.next.values().any(|y| cast[level].contains_key(y));
@@ -192,7 +205,7 @@ impl Minds {
         let (may, sure) = (self.items[x as usize].possible, self.sure(x));
         let agent = self.items[x as usize].agent;
         match &mut self.items[x as usize].kind {
-            Kind::Random => Ok(()),
+            Kind::Random | Kind::Met(_) => unreachable!("nothing is told about this model"),
             &mut Kind::Point { point, .. } => loop {
                 // The intervals in the shared graph only shrink. More has to be opened only where another model's solution has settled this one.
                 let (floor, side, counts) = (&mut self.floor[agent], &mut self.side[agent], &mut self.counts);
@@ -244,7 +257,7 @@ impl Minds {
     fn plan_of(&self, w: &mut Writer, x: u32) -> u32 {
         let item = &self.items[x as usize];
         match &item.kind {
-            Kind::Random => unreachable!("nothing is proven about a partner that plays at random"),
+            Kind::Random | Kind::Met(_) => unreachable!("nothing is told about this model"),
             Kind::Point { point, .. } => self.pieces_below(w, item.agent, *point),
             Kind::Tree(tree) => self.pieces_of(w, tree.as_ref().expect("a model does not occur inside itself")),
         }

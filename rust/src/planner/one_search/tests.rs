@@ -208,17 +208,17 @@ impl Judge {
             let item = &minds.items[x as usize];
             let model = match &item.kind {
                 Kind::Random => belief::model(&belief::frame(item.agent, 0, &self.physics), None),
-                Kind::Point { belief, .. } => {
+                Kind::Point { belief, .. } | Kind::Met(Met::Belief(belief)) => {
                     let random = self.items[minds.random[1 - item.agent] as usize].0.clone();
                     let support = minds.floor[item.agent].support(*belief);
                     self.model(item.agent, 1, support.iter().map(|&(s, p)| (s, random.clone(), p)))
                 }
-                Kind::Tree(_) if item.after.is_some() => {
+                Kind::Tree(_) | Kind::Met(_) if item.after.is_some() => {
                     let (before, action, observation) = item.after.unwrap();
                     let before = self.items[before as usize].0.clone();
                     belief::advance(&mut self.exact, &before, action, observation, Some(false)).map_err(|e| e.to_string())?
                 }
-                Kind::Tree(_) => {
+                Kind::Tree(_) | Kind::Met(_) => {
                     let atoms = minds.trees.values().flatten().find(|found| found.0 == x).expect("the atoms of an item").1.clone();
                     self.model(item.agent, item.level, atoms.iter().map(|&(s, m, w)| (s, self.items[m as usize].0.clone(), w)))
                 }
@@ -290,7 +290,7 @@ impl Judge {
         for (k, x) in minds.items.iter().enumerate() {
             match &x.kind {
                 Kind::Tree(Some(inner)) if minds.skew == 0.0 => self.check_tree(inner)?,
-                Kind::Random | Kind::Tree(_) => {}
+                Kind::Random | Kind::Tree(_) | Kind::Met(_) => {}
                 Kind::Point { point, .. } => {
                     let q = self.exact.q_values(&self.items[k].0, minds.horizon).map_err(|e| e.to_string())?;
                     let (lo, up) = minds.floor[x.agent].interval(*point);
@@ -411,6 +411,14 @@ fn examine_with(physics: &Rc<dyn Physics>, horizon: usize, case: &Case, config: 
         return Err("the whole set was asked for".into());
     }
     judge.check_histories(&minds, &tree)?;
+    for level in 1..LEVELS {
+        // Whatever was not looked at may still do everything.
+        let unseen = minds.items.iter().filter(|x| x.level == level && matches!(x.kind, Kind::Met(_)));
+        let (count, untouched) = unseen.fold((0, true), |(k, all), x| (k + 1, all && x.version == 0 && x.possible.count_ones() as usize == minds.side[x.agent].n));
+        if !untouched || count + minds.counts.looked[level] != minds.counts.met[level] || (count > 0 && !config.late) {
+            return Err(format!("level {level}: {count} models were not looked at, {} were, {} were met", minds.counts.looked[level], minds.counts.met[level]));
+        }
+    }
     for agent in 0..2 {
         minds.floor[agent].check_plans(&mut minds.side[agent])?;
     }
@@ -442,6 +450,7 @@ fn settings() -> Vec<Config> {
                 branch: (k + 2 * j) % 4 == 3,
                 single: (2 * k + j) % 4 == 1,
                 settle_first: k == 2 && j == 2,
+                late: (k + j) % 2 == 1 || k == 1,
                 share: k != 2 || j == 0,
                 shared: (k != 2 || j == 0) && (k + j) % 2 == 0,
                 merge: j != k,
@@ -477,9 +486,12 @@ fn examine_all(domain: &str, level: usize, horizon: usize, steps: usize, seeds: 
         // The default on every problem, one of the others in turn, and one of them from the start of the game with the past open.
         let other = &settings[1 + (seed as usize + steps + level) % (settings.len() - 1)];
         let open = Config { open_past: true, ..settings[(seed as usize + 2 * steps + level) % settings.len()].clone() };
-        // And the control in its strongest form.
-        let control = Config { settle_first: true, shared: true, ..Config::default() };
-        for (config, from_start) in [(&settings[0], false), (other, seed % 2 == 0), (&open, true), (&control, false)] {
+        // The control in its strongest form.
+        let control = Config { settle_first: true, shared: true, late: seed % 2 == 0, ..Config::default() };
+        // Models that nobody looks at before there is work to do on them: from i's belief, and with one of the settings and the past open.
+        let late = Config { late: true, ..Config::default() };
+        let open_late = Config { late: !open.late, ..open.clone() };
+        for (config, from_start) in [(&settings[0], false), (other, seed % 2 == 0), (&open, true), (&open_late, true), (&control, false), (&late, seed % 3 == 0)] {
             match examine(&physics, horizon, &case, config, from_start) {
                 Ok(checked) => rounds += checked,
                 Err(text) => wrong.push(format!("{domain} level {level} H {horizon} steps {steps} seed {seed} from start {from_start} {config:?}: {text}")),

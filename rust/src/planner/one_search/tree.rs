@@ -1312,8 +1312,7 @@ impl Minds {
                 for group in sorted_by_item(atoms).chunk_by(|x, y| x.1 == y.1) {
                     mass.push((NOW, group[0].1, group.iter().map(|x| (x.0, x.2)).collect()));
                 }
-                let tree = self.plant_later(agent, level, steps, mass)?;
-                self.later_item(x, (a, o), tree)
+                self.later_item(x, steps, mass)?
             };
             out.push((o, next));
         }
