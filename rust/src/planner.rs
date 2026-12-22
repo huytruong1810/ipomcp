@@ -916,7 +916,11 @@ impl Bank {
             cert.solved = true;
             return Ok(());
         }
-        tree.nodes[node].cert.as_mut().unwrap().law = vec![None; plan.n];
+        let mut law = Vec::with_capacity(plan.n);
+        for a in 0..plan.n {
+            law.push(Some(self.continuation_law(model, a)?));
+        }
+        tree.nodes[node].cert.as_mut().unwrap().law = law;
         self.prune(plan, tree.nodes[node].cert.as_mut().unwrap())?;
         if remaining == 2 {
             let cert = tree.nodes[node].cert.as_ref().unwrap();
