@@ -14,7 +14,7 @@ use indexmap::IndexSet;
 use rustc_hash::{FxBuildHasher, FxHashMap};
 
 use super::super::{bits, Minds, Order};
-use super::{worst_action, Node, Tree, Work};
+use super::{worst_action, Log, Node, Tree, Work};
 use crate::num::{argmax, max};
 
 /// The first of the widest parts of a list of which a few change at a time.
@@ -153,60 +153,6 @@ impl Ranked {
     }
 }
 
-/// A list that only grows. Copies share what they have in common.
-#[derive(Clone, Default)]
-pub struct Log {
-    /// All up to `start`.
-    before: Option<Rc<Log>>,
-    start: usize,
-    own: Vec<u32>,
-}
-
-impl Log {
-    pub fn len(&self) -> usize {
-        self.start + self.own.len()
-    }
-
-    pub fn push(&mut self, x: u32) {
-        self.own.push(x);
-    }
-
-    /// A copy that goes on alone.
-    pub fn fork(&mut self) -> Log {
-        if !self.own.is_empty() {
-            let start = self.len();
-            self.before = Some(Rc::new(std::mem::take(self)));
-            self.start = start;
-        }
-        self.clone()
-    }
-
-    /// What came at place `from` or later, each once.
-    fn since(&self, from: usize) -> Vec<u32> {
-        let (mut log, mut news) = (self, Vec::new());
-        loop {
-            news.extend_from_slice(&log.own[from.saturating_sub(log.start).min(log.own.len())..]);
-            match &log.before {
-                Some(before) if log.start > from => log = before,
-                _ => break,
-            }
-        }
-        news.sort_unstable();
-        news.dedup();
-        news
-    }
-}
-
-impl Drop for Log {
-    /// One part after the other: a long list has many.
-    fn drop(&mut self) {
-        let mut before = self.before.take();
-        while let Some(mut log) = before.and_then(|log| Rc::try_unwrap(log).ok()) {
-            before = log.before.take();
-        }
-    }
-}
-
 /// The widths of the open masses of a history, by entry, and how much of `Node::stirred` they have heard.
 #[derive(Clone, Default)]
 pub struct Widths {
@@ -216,7 +162,7 @@ pub struct Widths {
 
 impl Widths {
     /// Brings them up to date; `open`: how many of the entries are. How many numbers were read.
-    fn hear(&mut self, stirred: &Log, entries: usize, open: usize, width: impl Fn(usize) -> f64) -> usize {
+    fn hear(&mut self, stirred: &Log<u32>, entries: usize, open: usize, width: impl Fn(usize) -> f64) -> usize {
         let news = stirred.since(std::mem::replace(&mut self.heard, stirred.len()));
         match &mut self.widest {
             Some(widest) if 2 * news.len() <= entries => news.into_iter().map(|e| 3 + widest.set(e, width(e as usize))).sum(),
@@ -959,7 +905,7 @@ mod tests {
     #[test]
     fn parts_in_the_order_of_their_widths() {
         let mut rng = PyRandom::from_text("one-search/ranked");
-        let mut all: Vec<(Ranked, Vec<f64>, Log, Vec<u32>)> = vec![Default::default()];
+        let mut all: Vec<(Ranked, Vec<f64>, Log<u32>, Vec<u32>)> = vec![Default::default()];
         for _ in 0..20000 {
             let which = rng.choice(all.len());
             if all.len() < 6 && rng.choice(200) == 0 {

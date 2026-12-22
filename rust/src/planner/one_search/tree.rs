@@ -15,20 +15,24 @@ use std::rc::Rc;
 use rustc_hash::FxHashMap;
 
 use super::sum::Sum;
-use super::{bits, by_item, quantized, same, undecided, verdict, Atom, Item, Kind, Minds, Order, Verdict};
+use super::{bits, undecided, verdict, Atom, Item, Kind, Minds, Order, Verdict};
 use crate::belief::Error;
 use crate::exact::TIE_TOLERANCE;
 use crate::num::{argmax, argmin, max};
 
 mod alone;
 mod joint;
+mod log;
 mod past;
 mod plans;
+mod ways;
 
 pub use alone::{reached, Claim};
 use joint::Flow;
+use log::Log;
 use past::Past;
-use plans::{Log, News, Plans, Widths};
+use plans::{News, Plans, Widths};
+use ways::Whole;
 
 /// The mass of one item at one history.
 #[derive(Clone)]
@@ -61,9 +65,6 @@ struct Return {
     parts: Box<[(u32, u32, f64)]>,
 }
 
-/// What a history is, whatever its scale: the steps to go and (item, state, weight).
-type Key = (usize, Box<[(u32, u32, u64)]>);
-
 /// A way to a history: the history before it, its action, and the place in `Act::kids`.
 type Way = (u32, usize, usize);
 
@@ -92,8 +93,8 @@ pub struct Node {
     pub r: usize,
     /// The ways to this history, one for each observation that leads here.
     pub above: Vec<Way>,
-    /// All mass that has come here: its key, its atoms scaled to total 1, and their total.
-    whole: Option<Box<(Key, Vec<Atom>, f64)>>,
+    /// With `Config::merge`: all mass that has come here.
+    whole: Whole,
     pub entries: Vec<Entry>,
     /// The entry of an item.
     at: FxHashMap<u32, u32>,
@@ -114,7 +115,7 @@ pub struct Node {
     settled: Vec<u32>,
     ready: Vec<u32>,
     /// Once the history has been in a plan: the entries whose part has changed since, and by the action there the widths of the open masses.
-    stirred: Option<Log>,
+    stirred: Option<Log<u32>>,
     /// The history that this one is a copy of, how long its list of changes was then, and `Tree::laid` at that time.
     copied: Option<(u32, usize, u32)>,
     widths: Vec<(usize, Widths)>,
@@ -143,7 +144,7 @@ impl Node {
         Node {
             r,
             above,
-            whole: None,
+            whole: Whole::default(),
             entries: Vec::new(),
             at: FxHashMap::default(),
             held: None,
@@ -234,8 +235,8 @@ pub struct Tree {
     /// By own action at the root: counts the changes of the lower policy that begins with it.
     below: Vec<u32>,
     pub nodes: Vec<Node>,
-    /// With `Config::merge`: the histories by what they are.
-    index: FxHashMap<Key, u32>,
+    /// With `Config::merge`: the histories by the steps to go and by the share of `Whole::print` in the total.
+    index: BTreeSet<(usize, u64, u32)>,
     /// The names given to policies so far.
     policies: u32,
     /// The work of the last round, if it was on items alone, and how many changes of items there were before it: as long as no item has
@@ -342,7 +343,7 @@ impl Minds {
             arrived: 0.0,
             below: vec![0; n],
             nodes: Vec::new(),
-            index: FxHashMap::default(),
+            index: BTreeSet::new(),
             policies: 0,
             again: None,
             places: FxHashMap::default(),
@@ -365,14 +366,14 @@ impl Minds {
         t
     }
 
-    /// How much a search holds: histories, entries, atoms of their masses, atoms of the keys, returns of the lower policy.
+    /// How much a search holds: histories, entries, atoms of their masses, atoms that have come, returns of the lower policy.
     pub fn sizes(t: &Tree) -> [usize; 5] {
         let sum = |f: &dyn Fn(&Node) -> usize| t.nodes.iter().map(f).sum();
         [
             t.nodes.len(),
             sum(&|n| n.entries.len()),
             sum(&|n| n.entries.iter().map(|e| e.mass.len()).sum()),
-            sum(&|n| n.whole.as_ref().map_or(0, |w| w.1.len())),
+            sum(&|n| n.whole.came.len()),
             sum(&|n| n.worst.len() + n.acts.iter().map(|a| a.returns.values().map(|x| 1 + x.parts.len()).sum::<usize>()).sum::<usize>()),
         ]
     }
@@ -441,8 +442,7 @@ impl Minds {
         match there {
             Some(e) => {
                 let entry = &mut node.entries[e as usize];
-                // `deliver` has just gathered all mass there.
-                self.counts.reads[t.level] += if n > 0 && self.config.merge { 0 } else { entry.mass.len() as u64 };
+                self.counts.reads[t.level] += entry.mass.len() as u64;
                 entry.mass = merged(std::mem::take(&mut entry.mass), mass);
                 if !entry.flows.is_empty() {
                     // The mass is another one now.
@@ -577,29 +577,7 @@ impl Minds {
                 continue;
             }
             self.allowed()?;
-            let entry = &t.nodes[n as usize].entries[e];
-            let item = &self.items[entry.item as usize];
-            let (item, possible, level) = (entry.item, item.possible, item.level);
-            let q = 1.0 / possible.count_ones() as f64;
-            for k in 0..entry.mass.len() {
-                let (s, w) = t.nodes[n as usize].entries[e].mass[k];
-                for b in bits(possible) {
-                    let event = self.side[t.agent].event(s, a, b);
-                    self.counts.rows[t.level] += if level == 0 { event.own } else { event.both };
-                    reward += w * q * event.reward;
-                    for x in event.next.iter() {
-                        let x_w = w * q * x.p;
-                        if level == 0 {
-                            flat.extend(x.own.iter().map(|&(o, p)| (o, item, x.to, x_w * p)));
-                            continue;
-                        }
-                        for &(o_other, p_other) in x.other.iter() {
-                            let next = self.advance(item, b, o_other)?;
-                            flat.extend(x.own.iter().map(|&(o, p)| (o, next, x.to, x_w * p * p_other)));
-                        }
-                    }
-                }
-            }
+            self.onward(t, (n, e, a), &mut flat, &mut reward)?;
             moved.push(e);
         }
         flat.sort_by_key(|x| (x.0, x.1, x.2));
@@ -620,22 +598,20 @@ impl Minds {
         self.counts.reads[t.level] += read as u64;
         t.news.gained.push(n);
         t.news.turned.push(n);
+        // Many rows make few atoms.
+        let mut arriving: Vec<(u32, Vec<Atom>)> = Vec::new();
         for behind in flat.chunk_by(|x, y| x.0 == y.0) {
-            let mut arriving: Vec<(u32, Vec<(u32, f64)>)> = Vec::new();
-            for group in behind.chunk_by(|x, y| x.1 == y.1) {
-                let mut mass: Vec<(u32, f64)> = Vec::with_capacity(group.len());
-                for &(_, _, s, w) in group {
-                    match mass.last_mut() {
-                        Some(last) if last.0 == s => last.1 += w,
-                        _ => mass.push((s, w)),
-                    }
+            let mut atoms: Vec<Atom> = Vec::new();
+            for &(_, m, s, w) in behind {
+                match atoms.last_mut() {
+                    Some(last) if (last.0, last.1) == (s, m) => last.2 += w,
+                    _ => atoms.push((s, m, w)),
                 }
-                // Many rows make few states: the room of the rows is given back.
-                mass.shrink_to_fit();
-                arriving.push((group[0].1, mass));
             }
-            self.deliver(t, n, a, behind[0].0, arriving)?;
+            arriving.push((behind[0].0, atoms));
         }
+        drop(flat);
+        self.deliver(t, n, a, arriving)?;
         let node = &mut t.nodes[n as usize];
         node.acts[a].reward += reward;
         if !std::mem::replace(&mut node.acts[a].opened, true) {
@@ -648,122 +624,31 @@ impl Minds {
         Ok(())
     }
 
-    /// New mass, by item, comes to the history behind own action `a` at history `n` and observation `o`. If all mass there is then that of a
-    /// history known already, up to a factor, the way leads to that one from now on.
-    fn deliver(&mut self, t: &mut Tree, n: u32, a: usize, o: u32, mut arriving: Vec<(u32, Vec<(u32, f64)>)>) -> Result<(), Error> {
-        let way = t.nodes[n as usize].acts[a].kids.iter().position(|k| k.0 == o);
-        let (old, factor) = way.map_or((None, 1.0), |k| (Some(t.nodes[n as usize].acts[a].kids[k].1), t.nodes[n as usize].acts[a].kids[k].2));
-        arriving.iter_mut().flat_map(|x| x.1.iter_mut()).for_each(|x| x.1 /= factor);
-        let mut whole = None;
-        if self.config.merge {
-            // All mass there is gathered again; what arrives was counted with its products.
-            self.counts.reads[t.level] += old.map_or(0, |kid| t.nodes[kid as usize].entries.iter().map(|e| e.mass.len() as u64).sum());
-            let mut atoms: Vec<Atom> = arriving.iter().flat_map(|(item, mass)| mass.iter().map(|&(s, w)| (s, *item, w))).collect();
-            atoms.extend(old.iter().flat_map(|&kid| t.nodes[kid as usize].entries.iter()).flat_map(|e| e.mass.iter().map(|&(s, w)| (s, e.item, w))));
-            let total: f64 = atoms.iter().map(|x| x.2).sum();
-            let flat = by_item(atoms).0;
-            let key: Key = (t.nodes[n as usize].r - 1, flat.iter().map(|&(s, m, w)| (m, s, quantized(w))).collect());
-            if let Some(&known) = t.index.get(&key) {
-                let there = t.nodes[known as usize].whole.as_ref().expect("a history in the index");
-                if same(&there.1, &flat) {
-                    let new = (o, known, factor * total / there.2);
-                    let kids = &mut t.nodes[n as usize].acts[a].kids;
-                    let k = way.unwrap_or(kids.len());
-                    match way {
-                        Some(k) => kids[k] = new,
-                        None => kids.push(new),
+    /// The settled mass of entry `e` of history `n` one step on under own action `a`: (own observation, item, state, weight) for what goes on; its
+    /// expected reward is added.
+    fn onward(&mut self, t: &Tree, (n, e, a): (u32, usize, usize), flat: &mut Vec<(u32, u32, u32, f64)>, reward: &mut f64) -> Result<(), Error> {
+        let entry = &t.nodes[n as usize].entries[e];
+        let Item { possible, level, .. } = self.items[entry.item as usize];
+        let q = 1.0 / possible.count_ones() as f64;
+        for &(s, w) in &entry.mass {
+            for b in bits(possible) {
+                let event = self.side[t.agent].event(s, a, b);
+                self.counts.rows[t.level] += if level == 0 { event.own } else { event.both };
+                *reward += w * q * event.reward;
+                for x in event.next.iter() {
+                    let x_w = w * q * x.p;
+                    if level == 0 {
+                        flat.extend(x.own.iter().map(|&(o, p)| (o, entry.item, x.to, x_w * p)));
+                        continue;
                     }
-                    if old != Some(known) {
-                        t.nodes[known as usize].above.push((n, a, k));
-                        if let Some(old) = old {
-                            self.leave(t, old, (n, a, k));
-                        }
-                        // Another policy than before is used there.
-                        t.policies += 1;
-                        let node = &mut t.nodes[n as usize];
-                        node.acts[a].changed = t.policies;
-                        node.renew |= 1 << a;
-                        node.moved |= 1 << a;
+                    for &(o_other, p_other) in x.other.iter() {
+                        let next = self.advance(entry.item, b, o_other)?;
+                        flat.extend(x.own.iter().map(|&(o, p)| (o, next, x.to, x_w * p * p_other)));
                     }
-                    return Ok(());
                 }
             }
-            whole = Some(Box::new((key, flat, total)));
-        }
-        let kid = match old {
-            // The mass comes by one of several ways: this one leads to a history of its own from now on.
-            Some(kid) if t.nodes[kid as usize].above.len() > 1 => self.split(t, kid, (n, a, way.unwrap())),
-            Some(kid) => kid,
-            None => {
-                let kid = self.new_node(t, t.nodes[n as usize].r - 1, vec![(n, a, t.nodes[n as usize].acts[a].kids.len())]);
-                t.nodes[n as usize].acts[a].kids.push((o, kid, 1.0));
-                kid
-            }
-        };
-        self.counts.nodes[t.level] += (t.nodes[kid as usize].entries.is_empty() || old.is_some_and(|x| x != kid)) as u64;
-        for (item, mass) in arriving {
-            self.arrive(t, kid, item, mass)?;
-        }
-        if let Some(whole) = whole {
-            Self::forget(t, kid);
-            t.index.entry(whole.0.clone()).or_insert(kid);
-            t.nodes[kid as usize].whole = Some(whole);
         }
         Ok(())
-    }
-
-    /// A copy of history `n` for the way `from`.
-    fn split(&mut self, t: &mut Tree, n: u32, from: Way) -> u32 {
-        let (copy, laid) = (t.nodes.len() as u32, t.laid);
-        // The two share the list of the changes so far.
-        let stirred = t.nodes[n as usize].stirred.as_mut().map(Log::fork);
-        let mut node = t.nodes[n as usize].clone();
-        (node.above, node.whole, node.dirty, node.held) = (vec![from], None, 0, None);
-        (node.copied, node.stirred) = (stirred.as_ref().map(|stirred| (n, stirred.len(), laid)), stirred);
-        for (a, act) in node.acts.iter().enumerate() {
-            act.kids.iter().enumerate().for_each(|(k, x)| t.nodes[x.1 as usize].above.push((copy, a, k)));
-        }
-        for entry in &node.entries {
-            if let Some(place) = t.places.get_mut(&entry.item) {
-                place.histories.push(copy);
-            }
-        }
-        // The masses themselves have just been gathered.
-        self.counts.reads[t.level] += (node.entries.len() + node.worst.len()) as u64;
-        self.counts.reads[t.level] += node.widths.iter().map(|widths| widths.1.own()).sum::<usize>() as u64;
-        self.counts.reads[t.level] += node.acts.iter().map(|act| act.kids.len() + act.returns.values().map(|x| x.parts.len()).sum::<usize>()).sum::<usize>() as u64;
-        t.nodes.push(node);
-        t.nodes[from.0 as usize].acts[from.1].kids[from.2].1 = copy;
-        self.leave(t, n, from);
-        copy
-    }
-
-    /// One way to history `n` is gone. Without any the history is gone as well, and so are the ways that go on from it.
-    fn leave(&mut self, t: &mut Tree, n: u32, from: Way) {
-        t.news.turned.push(n);
-        let above = &mut t.nodes[n as usize].above;
-        above.swap_remove(above.iter().position(|x| *x == from).expect("a way to this history"));
-        if !above.is_empty() {
-            return;
-        }
-        Self::forget(t, n);
-        // Nothing of it is kept but its place in the list: a search leaves more histories than it holds.
-        let gone = Node { copied: t.nodes[n as usize].copied, ..Node::new(t.nodes[n as usize].r, 0, false, Vec::new(), 0) };
-        let node = std::mem::replace(&mut t.nodes[n as usize], gone);
-        self.counts.reads[t.level] += node.acts.iter().map(|act| act.kids.len()).sum::<usize>() as u64;
-        t.news.stirred += node.entries.len() - node.ready.len();
-        for (a, act) in node.acts.iter().enumerate() {
-            act.kids.iter().enumerate().for_each(|(k, x)| self.leave(t, x.1, (n, a, k)));
-        }
-    }
-
-    /// Takes a history out of the index.
-    fn forget(t: &mut Tree, n: u32) {
-        if let Some(whole) = t.nodes[n as usize].whole.take()
-            && t.index.get(&whole.0) == Some(&n)
-        {
-            t.index.remove(&whole.0);
-        }
     }
 
     /// From state `s` at history `n`, the other playing `b` now: the return of the lower policy that begins with `a`, against the worst
@@ -1557,6 +1442,7 @@ impl Minds {
         }
         t.past.check()?;
         self.check_rows(t)?;
+        self.check_ways(t)?;
         let mut copy = t.clone();
         for (&(x, b), plans) in t.plans.iter().filter(|_| !Self::waits(t)) {
             self.check_plans(&mut copy, plans, x, b)?;

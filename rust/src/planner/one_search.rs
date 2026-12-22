@@ -507,7 +507,7 @@ impl Minds {
         let key: Box<[(u32, u32, u64)]> = flat.iter().map(|&(s, m, w)| (s, m, quantized(w))).collect();
         if let Some(found) = self.trees.get(&(agent, level, key.clone())) {
             for (item, atoms) in found {
-                if same(atoms, &flat) {
+                if distance(atoms, &flat, (1.0, 1.0)) <= SAME {
                     return Ok(*item);
                 }
             }
@@ -648,9 +648,12 @@ impl Minds {
     }
 }
 
-/// Whether two lists of merged atoms of total 1 are the same belief.
-fn same(x: &[Atom], y: &[Atom]) -> bool {
-    x.len() == y.len() && x.iter().zip(y).all(|(x, y)| (x.0, x.1) == (y.0, y.1)) && x.iter().zip(y).map(|(x, y)| (x.2 - y.2).abs()).sum::<f64>() <= SAME
+/// The sum of the absolute differences between two lists of merged atoms after these divisions; infinite if they do not name the same ones.
+fn distance(x: &[Atom], y: &[Atom], by: (f64, f64)) -> f64 {
+    if x.len() != y.len() || x.iter().zip(y).any(|(x, y)| (x.0, x.1) != (y.0, y.1)) {
+        return f64::INFINITY;
+    }
+    x.iter().zip(y).map(|(x, y)| (x.2 / by.0 - y.2 / by.1).abs()).sum()
 }
 
 /// Atoms merged, scaled to total 1 and sorted by (item, state); the same as one mass over states for each item.
