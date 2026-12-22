@@ -241,13 +241,24 @@ impl Judge {
         Ok(())
     }
 
-    /// The intervals of every history of the decision's own search and of every search inside a model.
+    /// The intervals of every history of the decision's own search and of every search inside a model, and those of every level-1 model.
     fn check_histories(&mut self, minds: &Minds, t: &Tree) -> Result<(), String> {
         self.learn_items(minds)?;
         self.check_tree(t)?;
-        for x in &minds.items {
-            if let Kind::Tree(Some(inner)) = &x.kind {
-                self.check_tree(inner)?;
+        for (k, x) in minds.items.iter().enumerate() {
+            match &x.kind {
+                Kind::Random | Kind::Tree(None) => {}
+                Kind::Tree(Some(inner)) => self.check_tree(inner)?,
+                Kind::Point { point, .. } => {
+                    let q = self.exact.q_values(&self.items[k].0, minds.horizon).map_err(|e| e.to_string())?;
+                    let (lo, up) = minds.floor[x.agent].interval(*point);
+                    for (a, q) in q.iter().enumerate() {
+                        let eps = EPS * max(1.0, q.abs());
+                        if lo[a] > q + eps || up[a] < q - eps {
+                            return Err(format!("model {k}, action {a}: [{}, {}] does not hold {q}", lo[a], up[a]));
+                        }
+                    }
+                }
             }
         }
         Ok(())
@@ -319,6 +330,7 @@ fn settings() -> Vec<Config> {
                 single: (2 * k + j) % 4 == 1,
                 settle_first: k == 2 && j == 2,
                 share: k != 2 || j == 0,
+                shared: (k != 2 || j == 0) && (k + j) % 2 == 0,
                 merge: j != k,
                 reuse: j == 1,
                 proven: (k + j) % 3 == 1,
@@ -346,7 +358,9 @@ fn examine_all(domain: &str, level: usize, horizon: usize, steps: usize, seeds: 
         // The default on every problem, one of the others in turn, and one of them from the start of the game with the past open.
         let other = &settings[1 + (seed as usize + steps + level) % (settings.len() - 1)];
         let open = Config { open_past: true, ..settings[(seed as usize + 2 * steps + level) % settings.len()].clone() };
-        for (config, from_start) in [(&settings[0], false), (other, seed % 2 == 0), (&open, true)] {
+        // And the control in its strongest form.
+        let control = Config { settle_first: true, shared: true, ..Config::default() };
+        for (config, from_start) in [(&settings[0], false), (other, seed % 2 == 0), (&open, true), (&control, false)] {
             match examine(&physics, horizon, &case, config, from_start) {
                 Ok(checked) => rounds += checked,
                 Err(text) => wrong.push(format!("{domain} level {level} H {horizon} steps {steps} seed {seed} from start {from_start} {config:?}: {text}")),

@@ -1,0 +1,192 @@
+//! `Config::shared`: what the solved models of level 1 say about the others of the same agent.
+//!
+//! The other agent of a level-1 model is random, so all these models are beliefs of one decision problem with the same steps to go. A model
+//! that is not settled by the tables asks every model solved so far, the one that settled another last first, until its set is known:
+//!
+//! - The plan found for a solved model, followed from belief b, returns the sum over s of b(s) times its return from state s. A plan is one
+//!   rule for all states: it sees own actions and observations alone. After an observation that the solved belief excludes it repeats one
+//!   action, the same for all states.
+//! - For a solved belief v let r be the minimum over all states s of v of b(s) / v(s), 0 if b lacks one of them. Then b is r v and a rest,
+//!   and the value of a first action, which is convex in the belief, is at most table . b + r (its upper value at v - table . v). Every
+//!   solved belief counts alone, from the table over states: b >= r v and b >= r' v' do not give b >= r v + r' v'.
+//!
+//! A solved model is kept with every first action closed. The making of the plans' returns and the asking are part of the work.
+
+use std::rc::Rc;
+
+use rustc_hash::FxHashMap;
+
+use super::super::side::Side;
+use super::super::{bits, Config, Counts, Verdict};
+use super::Floor;
+use crate::num::{argmax, min};
+
+#[derive(Default)]
+pub struct Shared {
+    solved: Vec<Solved>,
+    /// The one that settled another model last first.
+    order: Vec<u32>,
+    /// By the point of a model that is not settled: its values by the table over states, and how many solved models it has asked.
+    open: FxHashMap<u32, (Rc<[f64]>, usize)>,
+    /// What the plans do, fixed when it is asked for first, since the graph goes on changing: the action at a point; whether an action goes
+    /// on through the points below it or is repeated to the end; and the action that is repeated after an excluded observation.
+    action: FxHashMap<u32, u8>,
+    follows: FxHashMap<(u32, u8), bool>,
+    excluded: FxHashMap<(u32, u8, u32), u8>,
+    /// The return from a state after (point, action).
+    returns: FxHashMap<(u32, u8, u32), f64>,
+}
+
+struct Solved {
+    point: u32,
+    belief: Rc<[(u32, f64)]>,
+    /// By first action: the upper value less that of the table, never above 0.
+    less: Box<[f64]>,
+    /// By first action and state: the return of the plan, NaN where nobody has asked.
+    plans: Vec<Vec<f64>>,
+}
+
+impl Shared {
+    /// A new model and its upper values by the table over states.
+    pub fn begin(&mut self, point: u32, table: &[f64]) {
+        self.open.insert(point, (table.into(), 0));
+    }
+}
+
+impl Floor {
+    /// How many solved models are kept.
+    pub fn solved(&self) -> usize {
+        self.shared.as_ref().map_or(0, |x| x.solved.len())
+    }
+
+    /// Asks the solved models that this one has not asked yet. None if there are none.
+    pub fn ask(&mut self, side: &mut Side, counts: &mut Counts, point: u32, rounding: f64) -> Option<Verdict> {
+        let mut shared = self.shared.take()?;
+        let known = shared.solved.len();
+        let v = shared.open.get(&point).filter(|x| x.1 < known).cloned().map(|(table, asked)| {
+            let ask: Vec<u32> = if asked == 0 { shared.order.clone() } else { (asked as u32..known as u32).collect() };
+            let mut v = self.verdict(point, rounding);
+            for k in ask {
+                v = self.compare(&mut shared, side, counts, point, rounding, &table, k);
+                if v.possible == v.certain {
+                    let at = shared.order.iter().position(|&x| x == k).unwrap();
+                    shared.order[..=at].rotate_right(1);
+                    break;
+                }
+            }
+            if v.possible == v.certain {
+                shared.open.remove(&point);
+            } else {
+                shared.open.get_mut(&point).unwrap().1 = known;
+            }
+            v
+        });
+        self.shared = Some(shared);
+        v
+    }
+
+    /// What solved model `k` says about the model at `point`, whose upper values by the table over states are `table`.
+    #[allow(clippy::too_many_arguments)]
+    fn compare(&mut self, shared: &mut Shared, side: &mut Side, counts: &mut Counts, point: u32, rounding: f64, table: &[f64], k: u32) -> Verdict {
+        let belief = self.support(self.points[point as usize].belief);
+        let mut v = self.verdict(point, rounding);
+        let solved = &shared.solved[k as usize];
+        let mut ratio = f64::INFINITY;
+        for &(s, p) in solved.belief.iter() {
+            counts.asked[1] += 1;
+            ratio = min(ratio, belief.binary_search_by_key(&s, |x| x.0).map_or(0.0, |at| belief[at].1 / p));
+            if ratio == 0.0 {
+                break;
+            }
+        }
+        if ratio > 0.0 {
+            for y in bits(v.possible) {
+                self.points[point as usize].learn(y, f64::NEG_INFINITY, table[y] + ratio * solved.less[y]);
+                counts.asked[1] += 1;
+            }
+            v = self.verdict(point, rounding);
+        }
+        for y in bits(v.possible) {
+            if v.possible == v.certain {
+                break;
+            }
+            let mut value = 0.0;
+            for &(s, w) in belief.iter() {
+                value += w * self.return_from(shared, side, counts, k, y, s);
+            }
+            counts.asked[1] += belief.len() as u64;
+            self.points[point as usize].learn(y, value, f64::INFINITY);
+            v = self.verdict(point, rounding);
+        }
+        v
+    }
+
+    /// A model that a search of its own has settled: every first action is closed, and the others can ask it from now on.
+    pub fn keep(&mut self, side: &mut Side, counts: &mut Counts, config: &Config, narrow: f64, point: u32) {
+        for a in 0..side.n {
+            while self.step(side, counts, config, narrow, point, a) {}
+        }
+        let p = &self.points[point as usize];
+        let shared = self.shared.as_mut().expect("the solved models");
+        let table = shared.open.remove(&point).expect("a model that was open").0;
+        for a in 0..side.n {
+            shared.follows.insert((point, a as u8), p.below[a].is_some());
+        }
+        let less = p.up.iter().zip(table.iter()).map(|(up, table)| min(0.0, up - table)).collect();
+        shared.order.insert(0, shared.solved.len() as u32);
+        shared.solved.push(Solved { point, belief: self.beliefs[p.belief as usize].support.clone(), less, plans: vec![Vec::new(); side.n] });
+    }
+
+    /// The return from state `s` of the plan of solved model `k` that begins with `a`.
+    #[allow(clippy::too_many_arguments)]
+    fn return_from(&self, shared: &mut Shared, side: &mut Side, counts: &mut Counts, k: u32, a: usize, s: u32) -> f64 {
+        let solved = &shared.solved[k as usize];
+        if let Some(value) = solved.plans[a].get(s as usize).filter(|x| !x.is_nan()) {
+            return *value;
+        }
+        let value = self.follow(shared, side, counts, solved.point, a, s);
+        let plan = &mut shared.solved[k as usize].plans[a];
+        if plan.len() <= s as usize {
+            plan.resize(s as usize + 1, f64::NAN);
+        }
+        plan[s as usize] = value;
+        value
+    }
+
+    /// The same from any point of a plan.
+    #[allow(clippy::too_many_arguments)]
+    fn follow(&self, shared: &mut Shared, side: &mut Side, counts: &mut Counts, point: u32, a: usize, s: u32) -> f64 {
+        let p = &self.points[point as usize];
+        if !*shared.follows.entry((point, a as u8)).or_insert(p.below[a].is_some()) {
+            // The plan of the table: `a` to the end.
+            counts.plans[1] += 1;
+            return side.known(p.r, s)[a];
+        }
+        if let Some(&value) = shared.returns.get(&(point, a as u8, s)) {
+            return value;
+        }
+        let opening = self.beliefs[p.belief as usize].opened[a].as_ref().expect("a known update");
+        let average = side.average(s, a);
+        counts.plans[1] += average.own;
+        let mut later = 0.0;
+        for &(o, to, w) in average.rows.iter() {
+            later += w * match opening.by_observation.binary_search_by_key(&o, |x| x.0) {
+                Ok(k) => {
+                    let next = self.at[&(opening.by_observation[k].1, p.r - 1)];
+                    let best = argmax(self.points[next as usize].lo.iter().copied()).unwrap();
+                    let action = *shared.action.entry(next).or_insert(best as u8);
+                    self.follow(shared, side, counts, next, action as usize, to)
+                }
+                Err(_) => {
+                    // The action whose repetition is best for the first state that asks, from then on for all of them.
+                    let known = side.known(p.r - 1, to);
+                    counts.plans[1] += 1;
+                    known[*shared.excluded.entry((point, a as u8, o)).or_insert_with(|| argmax(known[..side.n].iter().copied()).unwrap() as u8) as usize]
+                }
+            };
+        }
+        let value = average.reward + side.gamma * later;
+        shared.returns.insert((point, a as u8, s), value);
+        value
+    }
+}

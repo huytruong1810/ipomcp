@@ -105,6 +105,8 @@ pub struct Config {
     pub share: bool,
     /// Histories of one search with the same steps to go and the same mass up to a factor, waiting mass included, are one history.
     pub merge: bool,
+    /// Models of level 1 that a search of their own has settled tell the others of the same agent what they know (`floor/shared.rs`).
+    pub shared: bool,
     /// In that graph an update that is known is applied at every point of its belief, whether a search goes there or not.
     pub reuse: bool,
     /// An open item is charged with the actions already proven best among those that it plays.
@@ -131,6 +133,7 @@ impl Default for Config {
             single: false,
             settle_first: false,
             share: true,
+            shared: false,
             merge: true,
             reuse: false,
             proven: false,
@@ -157,6 +160,10 @@ pub struct Counts {
     pub vectors: [u64; LEVELS],
     /// Products of a mass at one physical state with an entry of a table or of a policy vector.
     pub lookups: [u64; LEVELS],
+    /// With `Config::shared`: the products behind the returns of the plans that solved models keep, and the products and ratios by which
+    /// other models ask them.
+    pub plans: [u64; LEVELS],
+    pub asked: [u64; LEVELS],
     /// Numbers read to bring intervals and margins up to date and to find the next step.
     pub reads: [u64; LEVELS],
     /// Actions opened at a history, histories with mass, rounds.
@@ -174,12 +181,12 @@ pub struct Counts {
 impl Counts {
     /// Openings, updates and policy vectors.
     pub fn products(&self) -> u64 {
-        self.rows.iter().chain(&self.updates).chain(&self.vectors).sum()
+        self.rows.iter().chain(&self.updates).chain(&self.vectors).chain(&self.plans).sum()
     }
 
     /// The products and the look-ups: the measure of the work, which `--budget` limits.
     pub fn work(&self) -> u64 {
-        self.products() + self.lookups.iter().sum::<u64>()
+        self.products() + self.lookups.iter().chain(&self.asked).sum::<u64>()
     }
 }
 
@@ -284,7 +291,7 @@ impl Minds {
             trees: FxHashMap::default(),
             random: [0; 2],
             side: [Side::new(physics, 0, gamma, horizon), Side::new(physics, 1, gamma, horizon)],
-            floor: [Floor::new(config.share && config.reuse), Floor::new(config.share && config.reuse)],
+            floor: [Floor::new(&config), Floor::new(&config)],
             config,
             counts: Counts::default(),
             cap: Cap::NONE,
@@ -392,7 +399,22 @@ impl Minds {
         let item = self.add(agent, 1, v, Kind::Point { belief, point });
         self.points[agent].insert(belief, item);
         self.roots[agent].insert(point, item);
+        self.ask(item);
         item
+    }
+
+    /// With `shared`: what the solved models that this one has not asked yet say about it. True if its set of possible actions has changed.
+    fn ask(&mut self, x: u32) -> bool {
+        let item = &self.items[x as usize];
+        let (agent, version) = (item.agent, item.version);
+        let Kind::Point { point, .. } = item.kind else { return false };
+        if !self.config.shared || item.done {
+            return false;
+        }
+        if let Some(v) = self.floor[agent].ask(&mut self.side[agent], &mut self.counts, point, self.rounding[agent]) {
+            self.learn(x, v);
+        }
+        self.items[x as usize].version != version
     }
 
     /// The model of level 2 or above with these atoms, in any order and scale.
@@ -422,6 +444,9 @@ impl Minds {
     /// One step inside an item. Its set of possible actions can only shrink. `threat`: the action that would hurt the plan above most.
     pub fn narrow(&mut self, x: u32, threat: Option<usize>) -> Result<(), Error> {
         self.allowed()?;
+        if self.ask(x) {
+            return Ok(());
+        }
         let item = &mut self.items[x as usize];
         assert!(!item.done, "A settled item needs no work");
         let (agent, level) = (item.agent, item.level);
@@ -448,6 +473,11 @@ impl Minds {
             self.counts.worked[level] += 1;
         }
         self.learn(x, v);
+        if self.config.shared
+            && let Item { done: true, kind: Kind::Point { point, .. }, .. } = self.items[x as usize]
+        {
+            self.floor[agent].keep(&mut self.side[agent], &mut self.counts, &self.config, self.narrow[agent], point);
+        }
         self.hear(agent);
         Ok(())
     }
@@ -555,7 +585,7 @@ impl Minds {
     /// The leader, and how much it can lose at most against the best action.
     pub fn standing(&self, t: &Tree) -> (usize, f64) {
         let n = self.side[t.agent].n;
-        let least = self.reach(t).0;
+        let least = t.reached.0;
         let regret = |x: usize| {
             if t.verdict.certain >> x & 1 == 1 { 0.0 } else { (0..n).filter(|&b| b != x).fold(0.0, |m, b| max(m, -t.margin[x * n + b])) / least }
         };

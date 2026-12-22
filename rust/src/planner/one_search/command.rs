@@ -5,14 +5,15 @@
 //! - `--trace`: one line for the state before the first round and after every round, so that one run holds the whole curve.
 //! - `--again`: afterwards everything but the physics and the tables over physical states is forgotten, and the same decision is made once
 //!   more, as a later decision with the same tables would be. It has to come out the same, with no product for tables.
-//! - `--top pair|upper|both`, `--inside RULE,...` (levels 1, 2, ...; also `threat`), `--half`, `--own-first`, `--branch`, `--settle`, `--no-share`, `--no-merge`, `--reuse`,
-//!   `--proven`, `--single`, `--joint`, `--open-past`, `--set`: see `Config`.
+//! - `--top pair|upper|both`, `--inside RULE,...` (levels 1, 2, ...; also `threat`), `--half`, `--own-first`, `--branch`, `--settle`, `--no-share`, `--shared`, `--no-merge`,
+//!   `--reuse`, `--proven`, `--single`, `--joint`, `--open-past`, `--set`: see `Config`.
 //! - `--from-start`: the search begins at the start of the game and also does the work of agent i's own updates; `past_products` and
 //!   `past_work` are the parts done before the first round of the decision.
 //! - `--limit N`, `--memory-kib N`: give the decision up, anywhere inside a search, when the work and the making of the tables together reach N
 //!   products, or the process this size. The row then says `proven: false` and holds the counts and the certified regret reached.
 //! - `--replay search|exact|both`: the sets of best actions behind agent i's own updates come from this search (the default) or from the exact
 //!   solver; with `both` the two beliefs must be the same to the last bit. This work is in no count of the decision.
+//! - `--sizes`: what the searches hold at the end, and the memory of the process then and at its largest.
 //! - `--known FILE`: the beliefs that must not be run; the command refuses them. Only `--registered` lifts this.
 //! - `--clock`: CPU seconds in the row and in the trace. Without it no clock is read.
 
@@ -93,7 +94,10 @@ fn config(args: &Args) -> Result<Config, String> {
     (c.half, c.own_first, c.branch, c.set) = (args.has("half"), args.has("own-first"), args.has("branch"), args.has("set"));
     (c.share, c.reuse, c.proven, c.single) = (!args.has("no-share"), args.has("reuse"), args.has("proven"), args.has("single"));
     (c.settle_first, c.merge) = (args.has("settle"), !args.has("no-merge"));
-    (c.joint, c.open_past) = (args.has("joint"), args.has("open-past"));
+    (c.joint, c.open_past, c.shared) = (args.has("joint"), args.has("open-past"), args.has("shared"));
+    if c.shared && !c.share {
+        return Err("--shared needs the shared graph of level-1 beliefs".into());
+    }
     Ok(c)
 }
 
@@ -140,7 +144,7 @@ impl Minds {
         let models = self.items.iter().filter(|x| x.level + 1 == t.level && x.agent != t.agent && !x.done);
         let (open, free) = models.fold((0, 0), |(open, free), x| (open + 1, free + (x.possible == all) as u64));
         let mut by_step = vec![[0.0; 2]; self.horizon];
-        let (leader, whole) = (self.standing(t).0, self.reach(t).1);
+        let (leader, whole) = (self.standing(t).0, t.reached.1);
         for (n, _, weight) in Self::plan(t, leader, false, 1.0) {
             let node = &t.nodes[n as usize];
             for entry in &node.entries {
@@ -182,6 +186,9 @@ pub fn main(argv: &[String]) -> Result<(), String> {
                 let args = words.map_or_else(|| Args::parse(argv), |words| Args::parse(&words));
                 let row = start.as_ref().map_err(String::clone).and_then(|(start, problem)| search(problem, start, &args));
                 let mut row = row.unwrap_or_else(|error| Map::from_iter([("error".to_string(), J::from(error))]));
+                if args.has("sizes") {
+                    row.insert("peak_kib".into(), J::from(peak_kib()));
+                }
                 row.insert("problem".into(), J::from(stem.clone()));
                 row.insert("setting".into(), J::from(setting));
                 writeln!(out, "{}", J::Object(row)).and_then(|_| out.flush()).map_err(|e| e.to_string())?;
@@ -246,6 +253,12 @@ impl Start {
     }
 }
 
+/// The largest size that the process has had.
+fn peak_kib() -> u64 {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    status.lines().find_map(|line| line.strip_prefix("VmHWM:")?.split_whitespace().next()?.parse().ok()).unwrap_or(0)
+}
+
 /// `--limit` and `--memory-kib`.
 fn cap(args: &Args) -> Result<Cap, String> {
     let one = |flag: &str| Ok::<u64, String>(numbers(args, flag)?.pop().unwrap_or(u64::MAX));
@@ -260,7 +273,7 @@ fn search(problem: &Problem, start: &Start, args: &Args) -> Result<Map<String, J
     row.insert(
         "options".into(),
         json!({"top": name(config.top), "inside": inside, "half": config.half, "own_first": config.own_first, "branch": config.branch,
-               "settle": config.settle_first, "share": config.share, "merge": config.merge, "reuse": config.reuse, "proven": config.proven,
+               "settle": config.settle_first, "share": config.share, "shared": config.shared, "merge": config.merge, "reuse": config.reuse, "proven": config.proven,
                "single": config.single, "joint": config.joint, "open_past": config.open_past, "set": config.set}),
     );
     row.insert("replay".into(), J::from(start.replay.as_str()));
@@ -293,6 +306,7 @@ fn decision(minds: &mut Minds, problem: &Problem, model: &Model, args: &Args, bu
     marks.sort_unstable();
     let started = if clock { cpu_seconds() } else { 0.0 };
     let tables = minds.table_products();
+    let held = if args.has("sizes") { super::resident_kib() } else { 0 };
     let action = |a: usize| problem.physics.action_name(0, a);
     let names = |set: u32| J::from(bits(set).map(action).collect::<Vec<_>>());
     let tree = if from_start { minds.root_since(&exact::build(&problem.physics, problem.level), &problem.history) } else { minds.root_of(model) };
@@ -321,7 +335,7 @@ fn decision(minds: &mut Minds, problem: &Problem, model: &Model, args: &Args, bu
             reached += 1;
         }
     });
-    // Given up at the cap: what was proven before the last step stays proven, and the state is not used any more.
+    // Given up at the cap: what was proven before the last step stays proven.
     let end = match finished {
         Ok(true) if tree.verdict.certain == tree.verdict.possible => "set".to_string(),
         Ok(true) => "decision".to_string(),
@@ -330,17 +344,32 @@ fn decision(minds: &mut Minds, problem: &Problem, model: &Model, args: &Args, bu
         Err(e) => return Err(e.to_string()),
     };
     let mut row = state(minds, &tree);
-    row.insert("proven".into(), J::Bool(!end.starts_with("unfinished")));
+    let proven = !end.starts_with("unfinished");
+    row.insert("proven".into(), J::Bool(proven));
     row.insert("end".into(), J::from(end));
     row.insert("best_actions".into(), names(tree.verdict.certain));
     row.insert("possible_actions".into(), names(tree.verdict.possible));
     row.insert("loss".into(), loss(&*problem.physics, &[(minds.standing(&tree).0, 1.0)], &problem.q));
     let made = minds.table_products();
     row.insert("table_products".into(), J::from([0, 1].map(|k| made[k] - tables[k]).to_vec()));
-    row.insert("open_at_the_end".into(), minds.left_open(&tree));
+    if minds.config.shared {
+        // A part of the work with a column of its own.
+        let kept = [0, 1].map(|k| minds.floor[k].solved());
+        row.insert("sharing".into(), json!({"models_kept": kept, "products": minds.counts.plans[1], "lookups": minds.counts.asked[1]}));
+    }
+    // A search that was given up may have stopped in the middle of a step: then only what was proven before it is told, the leader, its regret
+    // and the two sets above.
+    row.insert("open_at_the_end".into(), if proven { minds.left_open(&tree) } else { J::Null });
     if from_start {
         row.insert("past_products".into(), J::from(past.0));
         row.insert("past_work".into(), J::from(past.1));
+    }
+    if args.has("sizes") {
+        let trees = minds.items.iter().filter_map(|x| if let super::Kind::Tree(Some(t)) = &x.kind { Some(Minds::sizes(t)) } else { None });
+        let trees = trees.fold([0; 5], |sum, x| [0, 1, 2, 3, 4].map(|k| sum[k] + x[k]));
+        row.insert("sizes".into(), json!({"own": Minds::sizes(&tree), "models_above_1": trees, "level_1": [minds.floor[0].sizes(), minds.floor[1].sizes()], "items": minds.items.len()}));
+        row.insert("resident_kib_before".into(), J::from(held));
+        row.insert("resident_kib".into(), J::from(super::resident_kib()));
     }
     if tracing {
         row.insert("trace".into(), J::Array(trace));

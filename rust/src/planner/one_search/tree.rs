@@ -112,6 +112,8 @@ pub struct Tree {
     pub past: Vec<(usize, u32)>,
     /// The mass that has come to the root; 1 for a search without a past.
     pub arrived: f64,
+    /// `Minds::reach` as `Minds::settle` left it last: it holds also when a search is given up in the middle of a step.
+    pub reached: (f64, f64),
     /// `Minds::ahead` by (steps since, own actions x and b, state, whether the upper end), with the policy that the row belongs to.
     ahead: FxHashMap<(usize, usize, usize, u32, bool), (u32, Rc<[f64]>)>,
     /// By own action at the root: counts the changes of the lower policy that begins with it.
@@ -242,6 +244,7 @@ fn merged(x: Vec<(u32, f64)>, y: Vec<(u32, f64)>) -> Vec<(u32, f64)> {
             _ => out.push((s, w)),
         }
     }
+    out.shrink_to_fit();
     out
 }
 
@@ -274,6 +277,7 @@ impl Minds {
             level,
             past,
             arrived: 0.0,
+            reached: (0.0, 0.0),
             ahead: FxHashMap::default(),
             below: vec![0; n],
             now: 1,
@@ -476,10 +480,25 @@ impl Minds {
 
     /// The smallest and the largest probability of what the agent has seen in the past.
     pub fn reach(&self, t: &Tree) -> (f64, f64) {
+        if t.past.is_empty() {
+            return (t.arrived, t.arrived);
+        }
         t.nodes[0].entries.iter().filter(|e| e.since > NOW && e.passed == 0).fold((t.arrived, t.arrived), |(lo, up), e| {
             let item = &self.items[e.item as usize];
             (lo + extremes(|k| e.lo[k], item).0, up + extremes(|k| e.up[k], item).1)
         })
+    }
+
+    /// How much a search holds: histories, entries, atoms of their masses, atoms of the keys, returns of the lower policy.
+    pub fn sizes(t: &Tree) -> [usize; 5] {
+        let sum = |f: &dyn Fn(&Node) -> usize| t.nodes.iter().map(f).sum();
+        [
+            t.nodes.len(),
+            sum(&|n| n.entries.len()),
+            sum(&|n| n.entries.iter().map(|e| e.mass.len()).sum()),
+            sum(&|n| n.whole.as_ref().map_or(0, |w| w.1.len())),
+            sum(&|n| n.worst.len() + n.acts.iter().map(|a| a.returns.values().map(|p| 1 + p.len()).sum::<usize>()).sum::<usize>()),
+        ]
     }
 
     // ------------------------------------------------------------ the tree
@@ -671,6 +690,8 @@ impl Minds {
                         _ => mass.push((s, w)),
                     }
                 }
+                // Many rows make few states: the room of the rows is given back.
+                mass.shrink_to_fit();
                 arriving.push((group[0].1, mass));
             }
             self.deliver(t, n, a, behind[0].0, arriving)?;
@@ -773,8 +794,8 @@ impl Minds {
         }
         Self::forget(t, n);
         let node = &mut t.nodes[n as usize];
-        node.entries.clear();
-        node.at.clear();
+        // Nothing of it is kept, the room of its lists neither: a search leaves more histories than it holds.
+        (node.entries, node.at, node.worst) = Default::default();
         (node.gone, node.open, node.ends) = Default::default();
         let acts: Vec<Act> = node.acts.iter_mut().map(std::mem::take).collect();
         for (a, act) in acts.iter().enumerate() {
@@ -866,6 +887,7 @@ impl Minds {
     /// Brings every interval, the root's margins and the verdict up to date.
     pub fn settle(&mut self, t: &mut Tree) -> Result<(), Error> {
         self.drain(t)?;
+        t.reached = self.reach(t);
         if t.epoch != self.epoch {
             t.epoch = self.epoch;
             let all = (1 << self.side[t.agent].n) - 1;

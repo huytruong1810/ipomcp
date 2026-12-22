@@ -11,6 +11,10 @@ use super::{bits, quantized, undecided, Config, Counts, Order, Verdict, SAME};
 use crate::belief::Error;
 use crate::num::argmax;
 
+mod shared;
+
+use shared::Shared;
+
 /// What one own action does at a belief, whatever the number of steps to go.
 struct Opening {
     reward: f64,
@@ -46,6 +50,16 @@ impl Point {
     fn best(&self) -> usize {
         argmax(self.up.iter().copied()).unwrap()
     }
+    /// Two more bounds on the value of action `a`. Both intervals hold the value: keep what is known, but never let rounding cross the ends.
+    fn learn(&mut self, a: usize, lo: f64, up: f64) {
+        let mut lo = if lo > self.lo[a] { lo } else { self.lo[a] };
+        let mut up = if up < self.up[a] { up } else { self.up[a] };
+        if lo > up {
+            let middle = 0.5 * (lo + up);
+            (lo, up) = (middle, middle);
+        }
+        (self.lo[a], self.up[a]) = (lo, up);
+    }
     /// The interval of the value, and the widest single open action in the plan of the largest upper value.
     fn summary(&self) -> (f64, f64, f64) {
         (self.lo[argmax(self.lo.iter().copied()).unwrap()], self.up[self.best()], self.wide[self.best()])
@@ -61,11 +75,14 @@ pub struct Floor {
     changed: Vec<u32>,
     /// `Config::reuse`.
     reuse: bool,
+    /// With `Config::shared`.
+    shared: Option<Box<Shared>>,
 }
 
 impl Floor {
-    pub fn new(reuse: bool) -> Floor {
-        Floor { beliefs: Vec::new(), index: FxHashMap::default(), points: Vec::new(), at: FxHashMap::default(), changed: Vec::new(), reuse }
+    pub fn new(config: &Config) -> Floor {
+        let (reuse, shared) = (config.share && config.reuse, config.shared.then(Box::default));
+        Floor { beliefs: Vec::new(), index: FxHashMap::default(), points: Vec::new(), at: FxHashMap::default(), changed: Vec::new(), reuse, shared }
     }
 
     fn fresh(&mut self, support: Vec<(u32, f64)>, n: usize) -> u32 {
@@ -170,6 +187,10 @@ impl Floor {
         counts.nodes[1] += 1;
         let id = self.points.len() as u32;
         let wide = lo.iter().zip(&up).map(|(l, u)| u - l).collect();
+        if let Some(shared) = self.shared.as_mut().filter(|_| r == side.horizon()) {
+            // A model: from now on it can ask the solved ones.
+            shared.begin(id, &up);
+        }
         self.points.push(Point { belief, r, lo: lo.into(), up: up.into(), wide, below: vec![None; n].into_boxed_slice(), above: Vec::new() });
         self.at.insert((belief, r), id);
         if self.reuse && r > 1 {
@@ -215,6 +236,20 @@ impl Floor {
         super::verdict(p.lo.len(), |x, b| p.lo[x] - p.up[b], lo, up, rounding)
     }
 
+    /// The lower and the upper value of every action.
+    #[cfg(test)]
+    pub fn interval(&self, point: u32) -> (&[f64], &[f64]) {
+        (&self.points[point as usize].lo, &self.points[point as usize].up)
+    }
+
+    /// How much is held: beliefs, their atoms, updates, points, points opened.
+    pub fn sizes(&self) -> [usize; 5] {
+        let atoms = self.beliefs.iter().map(|b| b.support.len()).sum();
+        let updates = self.beliefs.iter().flat_map(|b| b.opened.iter()).filter(|o| o.is_some()).count();
+        let opened = self.points.iter().flat_map(|p| p.below.iter()).filter(|b| b.is_some()).count();
+        [self.beliefs.len(), atoms, updates, self.points.len(), opened]
+    }
+
     /// The roots of models whose intervals changed since this was asked last.
     pub fn news(&mut self) -> Vec<u32> {
         std::mem::take(&mut self.changed)
@@ -234,14 +269,8 @@ impl Floor {
         }
         counts.reads[1] += 2 * below.len() as u64;
         let p = &mut self.points[point as usize];
-        // Both intervals hold the value: keep what is known, but never let rounding cross the ends.
-        lo = if lo > p.lo[a] { lo } else { p.lo[a] };
-        up = if up < p.up[a] { up } else { p.up[a] };
-        if lo > up {
-            let middle = 0.5 * (lo + up);
-            (lo, up) = (middle, middle);
-        }
-        (p.lo[a], p.up[a], p.wide[a]) = (lo, up, wide);
+        p.learn(a, lo, up);
+        p.wide[a] = wide;
     }
 
     /// Carries a change of the interval of `point` to everything above it.
