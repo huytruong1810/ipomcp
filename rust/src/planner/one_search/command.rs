@@ -6,7 +6,7 @@
 //! - `--again`: afterwards everything but the physics and the tables over physical states is forgotten, and the same decision is made once
 //!   more, as a later decision with the same tables would be. It has to come out the same, with no product for tables.
 //! - `--top pair|upper|both`, `--inside RULE,...` (levels 1, 2, ...; also `threat`), `--half`, `--own-first`, `--branch`, `--settle`, `--eager`, `--no-share`, `--shared`, `--no-merge`,
-//!   `--reuse`, `--proven`, `--single`, `--joint`, `--open-past`, `--set`: see `Config`.
+//!   `--reuse`, `--proven`, `--single`, `--joint`, `--open-past`, `--look-back`, `--set`: see `Config`.
 //! - `--from-start`: the search begins at the start of the game and also does the work of agent i's own updates; `past_products` and
 //!   `past_work` are the parts done before the first round of the decision.
 //! - `--limit N`, `--memory-kib N`: give the decision up, anywhere inside a search, when the work and the making of the tables together reach N
@@ -94,7 +94,7 @@ fn config(args: &Args) -> Result<Config, String> {
     }
     (c.half, c.own_first, c.branch, c.set) = (args.has("half"), args.has("own-first"), args.has("branch"), args.has("set"));
     (c.share, c.reuse, c.proven, c.single) = (!args.has("no-share"), args.has("reuse"), args.has("proven"), args.has("single"));
-    (c.settle_first, c.merge, c.eager) = (args.has("settle"), !args.has("no-merge"), args.has("eager"));
+    (c.settle_first, c.merge, c.eager, c.look_back) = (args.has("settle"), !args.has("no-merge"), args.has("eager"), args.has("look-back"));
     (c.joint, c.open_past, c.shared) = (args.has("joint"), args.has("open-past"), args.has("shared"));
     if c.shared && !c.share {
         return Err("--shared needs the shared graph of level-1 beliefs".into());
@@ -283,7 +283,7 @@ fn search(problem: &Problem, start: &Start, args: &Args) -> Result<Map<String, J
     row.insert(
         "options".into(),
         json!({"top": name(config.top), "inside": inside, "half": config.half, "own_first": config.own_first, "branch": config.branch,
-               "settle": config.settle_first, "eager": config.eager, "share": config.share, "shared": config.shared, "merge": config.merge, "reuse": config.reuse, "proven": config.proven,
+               "settle": config.settle_first, "eager": config.eager, "look_back": config.look_back, "share": config.share, "shared": config.shared, "merge": config.merge, "reuse": config.reuse, "proven": config.proven,
                "single": config.single, "joint": config.joint, "open_past": config.open_past, "set": config.set}),
     );
     row.insert("replay".into(), J::from(start.replay.as_str()));

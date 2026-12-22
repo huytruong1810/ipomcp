@@ -451,6 +451,7 @@ fn settings() -> Vec<Config> {
                 single: (2 * k + j) % 4 == 1,
                 settle_first: k == 2 && j == 2,
                 eager: (k + j) % 2 == 0 && k != 1,
+                look_back: j != 1,
                 share: k != 2 || j == 0,
                 shared: (k != 2 || j == 0) && (k + j) % 2 == 0,
                 merge: j != k,
@@ -485,12 +486,12 @@ fn examine_all(domain: &str, level: usize, horizon: usize, steps: usize, seeds: 
         problems += 1;
         // The default on every problem, one of the others in turn, and one of them from the start of the game with the past open.
         let other = &settings[1 + (seed as usize + steps + level) % (settings.len() - 1)];
-        let open = Config { open_past: true, ..settings[(seed as usize + 2 * steps + level) % settings.len()].clone() };
+        let open = Config { open_past: true, look_back: seed % 2 == 0, ..settings[(seed as usize + 2 * steps + level) % settings.len()].clone() };
         // The control in its strongest form.
         let control = Config { settle_first: true, shared: true, eager: seed % 2 == 0, ..Config::default() };
-        // Models that are looked at when they are met: from i's belief, and what the setting with the open past does not do in this.
+        // Models that are looked at when they are met: from i's belief, and one of the other two ways of the setting with the open past.
         let eager = Config { eager: true, ..Config::default() };
-        let other_look = Config { eager: !open.eager, ..open.clone() };
+        let other_look = if open.eager { Config { eager: false, ..open.clone() } } else { Config { look_back: !open.look_back, ..open.clone() } };
         for (config, from_start) in [(&settings[0], false), (other, seed % 2 == 0), (&open, true), (&other_look, true), (&control, false), (&eager, seed % 3 == 0)] {
             match examine(&physics, horizon, &case, config, from_start) {
                 Ok(checked) => rounds += checked,
