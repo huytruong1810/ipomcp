@@ -242,6 +242,8 @@ impl Frontier {
 
     /// The upper table with r >= 1 steps to go. No step follows the last one: what follows it counts 0.
     fn qbar(&mut self, physics: &dyn Physics, gamma: f64, r: usize, state: u32, known: bool) -> Rc<[f64]> {
+        #[cfg(test)]
+        crate::tests::row_asked();
         let n = physics.n_actions(self.agent);
         if let Some(q) = self.qbar.get(&(r, state, known)) {
             return q.clone();
@@ -257,15 +259,9 @@ impl Frontier {
                 let kernel = self.kernel_with_successors(physics, state, action, other_action);
                 let mut groups = Vec::with_capacity(kernel.successors().observations.len());
                 for (_, rows) in kernel.successors().groups() {
-                    let mut per_action = Vec::with_capacity(n);
-                    for k in 0..n {
-                        let mut terms = Vec::with_capacity(rows.len());
-                        for &(s, w) in rows {
-                            terms.push(w * self.qbar(physics, gamma, r - 1, s, known)[k]);
-                        }
-                        per_action.push(fsum(terms));
-                    }
-                    groups.push(pmax(per_action));
+                    // A successor's row holds the values of all actions: it is looked up once.
+                    let rows: Vec<(f64, Rc<[f64]>)> = rows.iter().map(|&(s, w)| (w, self.qbar(physics, gamma, r - 1, s, known))).collect();
+                    groups.push(pmax((0..n).map(|k| fsum(rows.iter().map(|(w, row)| w * row[k])))));
                 }
                 best = max(best, kernel.reward + gamma * fsum(groups));
             }
@@ -278,6 +274,8 @@ impl Frontier {
 
     /// The lower table with r >= 1 steps to go, as the upper one.
     fn alpha_lo(&mut self, physics: &dyn Physics, gamma: f64, r: usize, state: u32, known: bool) -> Rc<[f64]> {
+        #[cfg(test)]
+        crate::tests::row_asked();
         let n = physics.n_actions(self.agent);
         if let Some(q) = self.alpha.get(&(r, state, known)) {
             return q.clone();
@@ -627,23 +625,11 @@ impl Bank {
                     if fsum(posterior.iter().map(|p| p.1)) <= 0.0 {
                         continue;
                     }
-                    let mut hi_k = Vec::with_capacity(n);
-                    let mut lo_k = Vec::with_capacity(n);
-                    for k in 0..n {
-                        let mut terms = Vec::with_capacity(posterior.len());
-                        for &((s, known), p) in &posterior {
-                            terms.push(p * f.qbar(&*physics, gamma, r - 1, s, known)[k]);
-                        }
-                        hi_k.push(fsum(terms));
-                    }
-                    for k in 0..n {
-                        let mut terms = Vec::with_capacity(posterior.len());
-                        for &((s, known), p) in &posterior {
-                            terms.push(p * f.alpha_lo(&*physics, gamma, r - 1, s, known)[k]);
-                        }
-                        lo_k.push(fsum(terms));
-                    }
-                    rows.push((o, pmax(lo_k), pmax(hi_k)));
+                    // A state's row holds the values of all actions: it is looked up once in each table.
+                    let upper: Vec<Rc<[f64]>> = posterior.iter().map(|&((s, known), _)| f.qbar(&*physics, gamma, r - 1, s, known)).collect();
+                    let lower: Vec<Rc<[f64]>> = posterior.iter().map(|&((s, known), _)| f.alpha_lo(&*physics, gamma, r - 1, s, known)).collect();
+                    let best = |table: &[Rc<[f64]>]| pmax((0..n).map(|k| fsum(posterior.iter().zip(table).map(|(&(_, p), row)| p * row[k]))));
+                    rows.push((o, best(&lower), best(&upper)));
                 }
                 q_lo.push(rewards[action] + gamma * fsum(rows.iter().map(|b| b.1)));
                 q_hi.push(rewards[action] + gamma * fsum(rows.iter().map(|b| b.2)));
@@ -1711,6 +1697,7 @@ pub fn decide(problem: &Problem, args: &Args) -> Result<Map<String, J>, String> 
 mod tests {
     use super::*;
     use crate::physics::make_physics;
+    use crate::tests::{rows_asked, start_counting};
 
     /// The bounds as the program formed them before: every kernel with its successors, a zero for each of them after the last step, and a
     /// successor's row looked up anew for every action. Nothing but the rows is kept.
@@ -1780,13 +1767,53 @@ mod tests {
             self.rows.insert((upper, r, state, known), row.clone());
             row
         }
+
+        /// `node_bounds` of a belief: per action q_lo, q_hi and the branches by observation; and how many successors all branches have together.
+        /// `None` where a search of the other agent's model loses its belief.
+        #[allow(clippy::type_complexity)]
+        fn node(&mut self, bank: &mut Bank, model: &Rc<Model>, r: usize) -> Option<(Vec<(f64, f64, BTreeMap<u32, (f64, f64)>)>, usize)> {
+            let rewards = bank.expected_rewards(model).ok()?;
+            let n = rewards.len();
+            let mut weights: IndexMap<(u32, usize), Vec<f64>> = IndexMap::new();
+            for (state, opponent, mass) in model.belief.as_ref().unwrap().mass.iter().filter(|a| !self.physics.terminal(a.0)) {
+                if opponent.frame.level == 0 {
+                    weights.entry((*state, LEVEL0)).or_default().push(*mass);
+                    continue;
+                }
+                for &(other_action, probability) in belief::action_distribution(bank, opponent).ok()?.iter() {
+                    weights.entry((*state, other_action)).or_default().push(mass * probability);
+                }
+            }
+            let (mut out, mut successors) = (Vec::new(), 0);
+            for (action, reward) in rewards.iter().enumerate() {
+                let mut mu: IndexMap<u32, IndexMap<(u32, bool), Vec<f64>>> = IndexMap::new();
+                for (&(state, other_action), weight) in &weights {
+                    let weight = fsum(weight.iter().copied());
+                    for (o, rows) in self.kernel(state, action, other_action).2 {
+                        for (s, mass) in rows {
+                            mu.entry(o).or_default().entry((s, other_action == LEVEL0)).or_default().push(weight * mass);
+                        }
+                    }
+                }
+                let mut branches = BTreeMap::new();
+                for (o, posterior) in mu {
+                    let posterior: Vec<((u32, bool), f64)> = posterior.into_iter().map(|(s, terms)| (s, fsum(terms))).collect();
+                    let mut best = |upper| pmax((0..n).map(|k| fsum(posterior.iter().map(|&((s, known), p)| p * self.row(upper, r - 1, s, known)[k]).collect::<Vec<_>>())).collect::<Vec<_>>());
+                    branches.insert(o, (best(false), best(true)));
+                    successors += posterior.len();
+                }
+                let sum = |upper: bool| reward + GAMMA * fsum(branches.values().map(|b| if upper { b.1 } else { b.0 }));
+                out.push((sum(false), sum(true), branches.clone()));
+            }
+            Some((out, successors))
+        }
     }
 
     fn bits(row: &[f64]) -> Vec<u64> {
         row.iter().map(|x| x.to_bits()).collect()
     }
 
-    const DOMAINS: [(&str, usize); 5] = [("tiger-joint", 4), ("uav", 3), ("wumpus3", 2), ("rc-cap4", 3), ("pe-r2-c35", 3)];
+    const DOMAINS: [&str; 5] = ["tiger-joint", "uav", "wumpus3", "rc-cap4", "pe-r2-c35"];
 
     /// The states that an agent can meet within two steps, at most COUNT of them.
     fn some_states(physics: &dyn Physics, count: usize) -> Vec<u32> {
@@ -1807,11 +1834,68 @@ mod tests {
         states
     }
 
+    /// The tables and the bounds of a belief are those of before, and each row that they are made of is looked up once, not once for every action.
+    #[test]
+    fn a_row_is_looked_up_once_for_all_actions() {
+        for domain in DOMAINS {
+            belief::reset();
+            let physics = make_physics(domain).unwrap();
+            let states = some_states(&*physics, 12);
+            let (mut rows, mut beliefs) = (0, 0);
+            for (level, particles) in [(1, 0), (2, 16), (3, 16)] {
+                let mut planner = Planner::new(physics.clone(), level, 3, 100, 40, particles, 5, false).unwrap();
+                let (model, bank) = (planner.model.clone(), &mut planner.bank);
+                // The tables, for either agent.
+                for agent in 0..2 {
+                    let mut before = Before { physics: physics.clone(), agent, rows: FxHashMap::default() };
+                    let f = &mut bank.frontier[agent];
+                    for (r, &s, known) in (2..4).flat_map(|r| states.iter().flat_map(move |s| [(r, s, false), (r, s, true)])) {
+                        let laws = f.laws(&*physics, known);
+                        let successors: usize = (0..physics.n_actions(agent)).flat_map(|a| laws.iter().map(move |&b| (a, b))).map(|(a, b)| before.kernel(s, a, b).2.values().map(Vec::len).sum::<usize>()).sum();
+                        start_counting();
+                        let upper = f.qbar(&*physics, GAMMA, r, s, known);
+                        // With two steps to go, none of these rows is stored yet, and the rows below look nothing up.
+                        assert!(r > 2 || rows_asked() == 1 + successors, "{domain}, agent {agent}, state {s}, {known}: {} rows looked up, {successors} successors", rows_asked());
+                        assert_eq!(bits(&upper), bits(&before.row(true, r, s, known)), "{domain}, agent {agent}, state {s}, {known}, r = {r}");
+                        assert_eq!(bits(&f.alpha_lo(&*physics, GAMMA, r, s, known)), bits(&before.row(false, r, s, known)), "{domain}, agent {agent}, state {s}, {known}, r = {r}");
+                        rows += 2;
+                    }
+                }
+                // The bounds of i's first belief and of those after one step.
+                let mut before = Before { physics: physics.clone(), agent: 0, rows: FxHashMap::default() };
+                let mut models = vec![model.clone()];
+                for (action, &o) in physics.all_observations(0).iter().enumerate().map(|(k, o)| (k % physics.n_actions(0), o)).take(40) {
+                    models.extend(bank.successor(&model, action, o).ok());
+                }
+                for model in models.iter().filter(|m| m.belief.as_ref().unwrap().mass.iter().all(|a| !physics.terminal(a.0))) {
+                    for r in 2..4 {
+                        // First, since it asks for the policies of the other agent's models, whose searches look rows up too.
+                        let Some((expected, successors)) = before.node(bank, model, r) else { continue };
+                        bank.frontier[0].nodes.clear();
+                        start_counting();
+                        let nb = bank.node_bounds(model, r).unwrap();
+                        if r == 2 {
+                            assert_eq!(rows_asked(), 2 * successors, "{domain}, level {level}: rows looked up");
+                        }
+                        for (action, (lo, hi, branches)) in expected.into_iter().enumerate() {
+                            assert_eq!([nb.q_lo[action], nb.q_hi[action]].map(f64::to_bits), [lo, hi].map(f64::to_bits), "{domain}, level {level}, r = {r}, action {action}");
+                            let found: BTreeMap<u32, (f64, f64)> = nb.branches[action].iter().map(|&(o, lo, hi)| (o, (lo, hi))).collect();
+                            assert_eq!(found, branches, "{domain}, level {level}, r = {r}, action {action}");
+                        }
+                        beliefs += 1;
+                    }
+                }
+            }
+            println!("{domain}: {rows} rows and the bounds of {beliefs} beliefs are those of before");
+            assert!(beliefs >= 6, "{domain}: {beliefs}");
+        }
+    }
+
     /// Both tables with one step to go hold the rewards that the whole kernels give, no kernel has made its successors for them, and a kernel whose
     /// R-bar was read first gives the same successors as a whole one.
     #[test]
     fn the_last_step_of_the_bounds_reads_the_reward_alone() {
-        for (domain, _) in DOMAINS {
+        for domain in DOMAINS {
             belief::reset();
             let physics = make_physics(domain).unwrap();
             let states = some_states(&*physics, 40);

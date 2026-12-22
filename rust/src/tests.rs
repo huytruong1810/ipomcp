@@ -38,6 +38,8 @@ struct Seen {
     /// action, the observation) the addresses of the models that the rows hold.
     rows: usize,
     nested: HashMap<(u32, usize, u32), HashSet<usize>>,
+    /// How often a row of the bounds' tables was asked for.
+    bounds: usize,
 }
 
 thread_local! {
@@ -102,6 +104,15 @@ pub fn nested(key: (u32, usize, u32), model: &Rc<Model>) {
 /// The rows, the nested updates behind them, and the model objects that the rows held.
 pub fn nested_models() -> (usize, usize, usize) {
     SEEN.with_borrow(|seen| (seen.rows, seen.nested.len(), seen.nested.values().map(HashSet::len).sum()))
+}
+
+/// A row of the bounds' tables is asked for, stored already or not.
+pub fn row_asked() {
+    SEEN.with_borrow_mut(|seen| seen.bounds += 1);
+}
+
+pub fn rows_asked() -> usize {
+    SEEN.with_borrow(|seen| seen.bounds)
 }
 
 /// Asked by `forget_laws`: whether this thread keeps the model's tables, as the program did before.
