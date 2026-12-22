@@ -609,6 +609,34 @@ fn two_forms_of_the_verdict() {
     assert!(kinds.iter().all(|&k| k > 10_000), "{kinds:?}");
 }
 
+/// Every nested belief is read once. At the start of a game every atom holds the same model, and in the smallest Wumpus domain each of the three
+/// levels has 2,048 atoms: read for each atom above, they would be 2,048 to the third power before the first product, where no limit looks.
+#[test]
+fn a_nested_belief_is_read_once() {
+    fn atoms(model: &Model, seen: &mut HashSet<u32>) -> usize {
+        match &model.belief {
+            Some(belief) if seen.insert(model.cid) => belief.mass.len() + belief.mass.iter().map(|x| atoms(&x.1, seen)).sum::<usize>(),
+            _ => 0,
+        }
+    }
+    let mut from_the_start = Vec::new();
+    // Small ones first: a program that reads more often fails at them and does not come to the large one.
+    for (domain, horizon, steps) in [("tiger-joint-v1", 2, 2), ("uav-v1", 1, 1), ("tiger-joint-v1", 3, 0), ("uav-v1", 2, 0), ("wumpus3-v1", 1, 0), ("wumpus3-v1", 2, 0)] {
+        belief::reset();
+        let physics = variants::physics(domain).unwrap();
+        let model = if steps == 0 { build(&physics, 3) } else { (0..).find_map(|seed| played(&physics, 3, horizon, steps, seed)).unwrap().model };
+        let mut minds = Minds::new(&physics, horizon, GAMMA, Config::default());
+        minds.cap = Cap { products: 20_000_000, memory_kib: u64::MAX };
+        let mut tree = minds.root_of(&model).unwrap();
+        assert_eq!(minds.atoms_read, atoms(&model, &mut Default::default()), "{domain}, {steps} steps");
+        assert!(minds.run(&mut tree, u64::MAX, |_, _| ()).unwrap(), "{domain} is proven within the limit");
+        if steps == 0 {
+            from_the_start.push((minds.atoms_read, minds.counts.work()));
+        }
+    }
+    assert!(from_the_start == [(6, 84), (24, 8536), (6144, 71680), (6144, 546876)], "{from_the_start:?}");
+}
+
 /// From i's exact belief: the counts as they are without the order of the work in an open past (`Minds::past_first`), those with `Config::eager`
 /// from before the late look was the default. (Work, rounds, histories, models worked on) by problem.
 #[test]

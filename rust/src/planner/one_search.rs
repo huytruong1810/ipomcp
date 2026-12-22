@@ -270,6 +270,9 @@ pub struct Minds {
     points: [FxHashMap<u32, u32>; 2],
     trees: FxHashMap<(usize, usize, Box<[(u32, u32, u64)]>), Vec<(u32, Rc<[Atom]>)>>,
     random: [u32; 2],
+    /// The item of every nested belief that was read, by the content id of its model. The ids hold until `belief::reset`, which comes only
+    /// between two decisions.
+    read: FxHashMap<u32, u32>,
     side: [Side; 2],
     floor: [Floor; 2],
     pub counts: Counts,
@@ -282,6 +285,9 @@ pub struct Minds {
     /// ends are moved up and upper ends down.
     #[cfg(test)]
     pub skew: f64,
+    /// For the checks: how many atoms of nested beliefs were read.
+    #[cfg(test)]
+    pub atoms_read: usize,
     /// By agent: what rounding can explain in a margin, and the width up to which a part is left alone while there is a wider one.
     rounding: [f64; 2],
     narrow: [f64; 2],
@@ -309,6 +315,7 @@ impl Minds {
             points: Default::default(),
             trees: FxHashMap::default(),
             random: [0; 2],
+            read: FxHashMap::default(),
             side: [Side::new(physics, 0, gamma, horizon), Side::new(physics, 1, gamma, horizon)],
             floor: [Floor::new(&config), Floor::new(&config)],
             config,
@@ -318,6 +325,8 @@ impl Minds {
             changes: Vec::new(),
             #[cfg(test)]
             skew: 0.0,
+            #[cfg(test)]
+            atoms_read: 0,
             rounding,
             narrow: rounding.map(|x| max(TIE_TOLERANCE * 1e-3, x)),
             largest: largest.map(|x| max(1.0, x)),
@@ -362,25 +371,35 @@ impl Minds {
         self.items.len() as u32 - 1
     }
 
-    /// The item of a nested belief as the exact filter gives it.
+    /// The item of a nested belief as the exact filter gives it. Each is read once, however many atoms of the beliefs above hold it: at the
+    /// start all of them hold the same one, and reading it for each would take the product of the sizes of all levels.
     pub fn item_of(&mut self, model: &Model) -> Result<u32, Error> {
+        if let Some(&item) = self.read.get(&model.cid) {
+            return Ok(item);
+        }
         let (agent, level) = (model.frame.agent, model.frame.level);
-        match level {
-            0 => Ok(self.random[agent]),
+        let item = match level {
+            0 => self.random[agent],
             1 => {
                 let mut support: Vec<(u32, f64)> = model.belief.as_ref().unwrap().mass.iter().map(|(s, _, w)| (*s, *w)).collect();
+                #[cfg(test)]
+                (self.atoms_read += support.len());
                 support.sort_unstable_by_key(|x| x.0);
-                Ok(self.point_item(agent, support))
+                self.point_item(agent, support)
             }
             _ => {
                 let atoms = self.atoms_of(model)?;
-                self.tree_item(agent, level, atoms)
+                self.tree_item(agent, level, atoms)?
             }
-        }
+        };
+        self.read.insert(model.cid, item);
+        Ok(item)
     }
 
     fn atoms_of(&mut self, model: &Model) -> Result<Vec<Atom>, Error> {
         let belief = model.belief.clone().unwrap();
+        #[cfg(test)]
+        (self.atoms_read += belief.mass.len());
         belief.mass.iter().map(|(s, m, w)| Ok((*s, self.item_of(m)?, *w))).collect()
     }
 
