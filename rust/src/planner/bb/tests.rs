@@ -532,7 +532,10 @@ fn two_thousand_problems() {
                         let (mut e, m) = engine(&case, "exact");
                         e.limit = 150_000;
                         let small = e.decide(&m, None).0.is_ok();
-                        let done = check(&case, &[&LADDER[..], &OTHERS[..]].concat(), small);
+                        // On the larger ones without the variants that only repeat the work of another method.
+                        let repeats = |name: &str| name.ends_with("-apart") || name == "hsvi-sequences" || name == "bb-early-free";
+                        let methods: Vec<&str> = LADDER.iter().chain(&OTHERS).copied().filter(|name| small || !repeats(name)).collect();
+                        let done = check(&case, &methods, small);
                         *(if done { &mut checked } else { &mut left_out }).entry((domain, level)).or_insert(0) += 1;
                     }
                     belief::reset();
