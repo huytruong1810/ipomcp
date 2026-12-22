@@ -93,6 +93,48 @@ impl Engine {
         assert!(known.cid == m.cid || merge, "two beliefs under one number");
     }
 
+    /// What goes by a list of states is made a second time here from the atoms one by one. The reward: equal in every bit, for as many products.
+    pub(super) fn pays(&mut self, m: Id, a: usize, x: f64, products: u64) {
+        let (right, rows) = self.paid(m, a).unwrap();
+        assert_eq!((x.to_bits(), products), (right.to_bits(), rows), "another reward than that of the atoms");
+        self.lists.used[0] += 1;
+    }
+
+    /// The products of an opening.
+    pub(super) fn poured(&mut self, m: Id, a: usize, laid: &Move) -> Scratch {
+        let (mut x, me) = (Scratch::default(), self.agent(m));
+        self.pour(&mut x, m, a, None).unwrap();
+        assert_eq!(x.split(&self.steps[me].seen, self.levels[m.level].observations), laid.products, "products behind the observations");
+        assert_eq!(x.seen, laid.afters.iter().map(|x| x.seen).collect::<Vec<_>>(), "observations that can occur");
+        x
+    }
+
+    /// The probability of an observation, the belief after it, and the list of states of that belief.
+    pub(super) fn follows(&mut self, x: &mut Scratch, o: u32, (next, p, atoms): (Id, f64, &[Atom])) {
+        let right = x.belief(o, false).unwrap();
+        assert!(p.to_bits() == right.to_bits() && atoms.len() == x.atoms.len(), "another probability, or other states behind an observation");
+        assert!(atoms.iter().zip(&x.atoms).all(|(x, y)| (x.state, x.other, x.mass.to_bits()) == (y.state, y.other, y.mass.to_bits())), "another belief than that of the atoms");
+        self.compare(next.level, next.k, x, o, false);
+        let mind = self.mind(next);
+        assert!(mind.list == NONE || self.lists.states(mind.list).iter().eq(mind.atoms.iter().map(|x| &x.state)), "another list of states");
+        self.lists.used[1] += 1;
+    }
+
+    /// The bounds by the tables, with their look-ups.
+    pub(super) fn looked_up(&mut self, m: Id, r: usize, bounds: &Bounds, looks: u64) {
+        let mass: Mass = self.mind(m).atoms.iter().map(|x| (x.state, x.mass)).collect();
+        let before = (self.work[m.level].clone(), self.looks, self.table_making());
+        let limit = std::mem::replace(&mut self.limit, u64::MAX);
+        let right = self.by_tables(m.level, r, true, &mass).unwrap();
+        self.limit = limit;
+        assert_eq!((looks, before.2), (self.looks - before.1, self.table_making()), "look-ups");
+        assert_eq!(before.0.bookkeeping, self.work[m.level].bookkeeping, "numbers read");
+        (self.work[m.level], self.looks) = (before.0, before.1);
+        let bits = |x: &Bounds| x.map(|x| (x.0.to_bits(), x.1.to_bits()));
+        assert_eq!(bits(bounds), bits(&right), "other bounds than those of the atoms");
+        self.lists.used[2] += 1;
+    }
+
     /// Reads the children of `a` once more where the search did not, without counting it: none may have moved unnoticed.
     pub(super) fn stands(&mut self, t: &Tree, k: usize, a: usize) {
         let (h, level) = (&t.nodes[k], t.nodes[k].model.level);
@@ -669,6 +711,66 @@ fn a_few_of_runner_chaser_and_pursuit_evasion() {
         ("pe-r2-v1", 2, 4, 2, 2),
         ("pe-r56-v2", 1, 5, 3, 2),
     ]);
+}
+
+/// The lists of states are used; our planner and the exact solver do without. That the numbers are those of the atoms one by one is checked at every use.
+/// A later decision keeps the layouts, as it keeps the tables; a cold one begins without.
+#[test]
+fn lists_of_states_are_used() {
+    for (name, level, horizon) in [("tiger-joint-v1", 2, 3), ("uav-v1", 2, 2), ("pe-r2-v1", 2, 4)] {
+        for case in cases(name, &variants::physics(name).unwrap(), level, horizon, 2, 1) {
+            for (method, used) in [("bb-early", [true; 3]), ("bb", [true, true, false]), ("hsvi-early", [true, true, false]), ("planner-timed", [false; 3]), ("exact", [false; 3])] {
+                let (mut e, m) = engine(&case, method);
+                e.decide(&m, None).0.unwrap();
+                assert_eq!(e.lists.used.map(|n| n > 0), used, "{} {method}: {:?}", case.name, e.lists.used);
+                let before = e.lists.used;
+                e.restart(Forget::Beliefs);
+                assert_eq!(e.lists.used, before);
+                e.restart(Forget::Everything);
+                assert_eq!(e.lists.used, [0; 3]);
+            }
+        }
+        belief::reset();
+    }
+}
+
+/// A state whose probability is too small for a number drops out of a belief, and an observation that only it explains has none: whichever way the belief
+/// is formed.
+#[test]
+fn a_belief_may_lose_a_state() {
+    let physics = &variants::physics("pe-r2-v1").unwrap();
+    // Some states after four steps, in pairs: some differ in the own cell, some in the other player's.
+    let next = |state: u32| (0..16).flat_map(move |k| physics.transition(state, [k / 4, k % 4]).iter().map(|t| t.to).collect::<Vec<_>>());
+    let step = |states: BTreeSet<u32>| -> BTreeSet<u32> { states.into_iter().flat_map(&next).collect() };
+    let some: Vec<u32> = (0..4).fold(BTreeSet::from([physics.initial()[0].0]), |states, _| step(states)).into_iter().step_by(5).take(12).collect();
+    let pairs = some.iter().flat_map(|&x| some.iter().filter(move |&&y| y > x).map(move |&y| [x, y]));
+    type Afters = Vec<(u32, u64, Vec<(u32, u64)>)>;
+    let after = |states: [u32; 2], before: Option<f64>, last: f64, a: usize| {
+        let mut e = Engine::new(physics.clone(), 1, 2, Rules::named("bb-early").unwrap(), u64::MAX);
+        let mut open = |x: f64| -> Result<Afters, String> {
+            let atoms = [1.0 - x, x].iter().zip(&states).map(|(&mass, &state)| Atom { state, other: 0, mass }).collect::<Vec<_>>();
+            let m = Id { level: 1, k: e.levels[1].one(&atoms, true) };
+            let list = e.open(m, a, HISTORY).map_err(|e| format!("{e:?}"))?;
+            let level = &e.levels[1];
+            let atoms = |k: u32| level.minds[k as usize].atoms.iter().map(|x| (x.state, x.mass.to_bits())).collect();
+            Ok(level.afters[list.range()].iter().map(|x| (x.seen, x.p.to_bits(), atoms(x.next))).collect())
+        };
+        let _ = before.map(&mut open);
+        (open(last), e.lists.used[1])
+    };
+    let (mut fewer, mut none) = (0, 0);
+    for states in pairs {
+        for (a, tiny) in (0..physics.n_actions(0)).flat_map(|a| [5e-324, 1e-320, 1e-300].map(|x| (a, x))) {
+            let ((right, by_list), (x, _)) = (after(states, None, tiny, a), after(states, Some(0.25), tiny, a));
+            assert_eq!((&x, by_list), (&right, 0), "action {a}, probability {tiny}");
+            let size = |x: &Afters| x.iter().map(|x| x.2.len()).sum::<usize>();
+            match x {
+                Ok(x) => fewer += (size(&x) < size(&after(states, None, 0.5, a).0.unwrap())) as usize,
+                Err(_) => none += 1,
+            }
+        }
+    }
+    assert!(fewer > 0 && none > 0, "{fewer} beliefs lost a state, {none} observations have no belief");
 }
 
 /// Two thousand problems over the five domains at levels 1 to 3 and horizons 1 to the study's. PART=k/n takes every n-th of them.

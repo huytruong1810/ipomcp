@@ -36,12 +36,14 @@ use crate::physics::Physics;
 use crate::run::{greedy_policy, GAMMA};
 
 mod command;
+mod lists;
 mod minds;
 mod published;
 #[cfg(test)]
 mod tests;
 
 pub use command::main;
+use lists::{Lists, Move, Room};
 use minds::{bits, same, sum, After, Atom, Id, Level, Mind, Run, Scratch, Steps, Sums, MOST, NONE};
 use published::Published;
 
@@ -354,8 +356,9 @@ pub struct Engine {
     levels: Vec<Level>,
     starts: Vec<FxHashMap<(u32, u32), Rc<Start>>>,
     values: Vec<FxHashMap<(u32, u32), [f64; MOST]>>,
-    /// By agent the laws of the physics in lists.
+    /// By agent the laws of the physics in lists, and what follows from them for the lists of states of the lowest level.
     steps: [Steps; 2],
+    lists: Lists,
     /// Our planner's bank, for its tolerances and, with its habits, its tables over physical states.
     base: Bank,
     plans: [Plan; 2],
@@ -370,6 +373,7 @@ pub struct Engine {
     tables_before: u64,
     /// Room that is used again: by level for new beliefs, for sums, for the lines of the tables.
     scratch: Vec<Scratch>,
+    room: Room,
     sums: Sums,
     terms: Vec<f64>,
     plain: Vec<f64>,
@@ -409,6 +413,7 @@ impl Engine {
             starts: vec![FxHashMap::default(); level + 1],
             values: vec![FxHashMap::default(); level + 1],
             steps: Self::steps(&physics, level),
+            lists: Lists::default(),
             plans: [plan(0), plan(1)],
             base,
             side: [0, 1].map(|agent| Side::new(&physics, agent, GAMMA, horizon)),
@@ -418,6 +423,7 @@ impl Engine {
             graphs: (0..=level).map(|_| Tree::default()).collect(),
             tables_before: 0,
             scratch: (0..=level).map(|_| Scratch::default()).collect(),
+            room: Room::default(),
             sums: Sums::default(),
             terms: Vec::new(),
             plain: Vec::new(),
@@ -559,12 +565,51 @@ impl Engine {
         Ok(law)
     }
 
+    /// Whether the beliefs of a level go by their lists of states. Our planner and the exact solver are left as they are.
+    fn listed(&self, level: usize) -> bool {
+        level == 1 && !self.rules.habits && !self.rules.enumerate
+    }
+
+    /// The list of states of a model at the lowest level.
+    fn list(&mut self, m: Id) -> u32 {
+        let mind = &mut self.levels[m.level].minds[m.k as usize];
+        if mind.list == NONE {
+            mind.list = self.lists.of(&mind.atoms);
+        }
+        mind.list
+    }
+
+    /// The probability of each action of an agent at level 0.
+    fn at_random(&self) -> f64 {
+        share(self.levels[0].minds[0].law)
+    }
+
     /// The expected reward of `a` at `m`.
     fn reward(&mut self, m: Id, a: usize) -> Result<f64, Error> {
         let known = self.mind(m).rewards[a];
         if !known.is_nan() {
             return Ok(known);
         }
+        if self.listed(m.level) {
+            let (list, me) = (self.list(m), self.agent(m));
+            if let Some(pay) = self.lists.pay(list, a, &mut self.steps[me]) {
+                self.count(m.level, REWARD, pay.products)?;
+                let share = self.at_random();
+                let x = pay.value(&self.levels[m.level].minds[m.k as usize].atoms, share, &mut self.room);
+                #[cfg(test)]
+                self.pays(m, a, x, pay.products);
+                self.mind_mut(m).rewards[a] = x;
+                return Ok(x);
+            }
+        }
+        let (x, rows) = self.paid(m, a)?;
+        self.count(m.level, REWARD, rows)?;
+        self.mind_mut(m).rewards[a] = x;
+        Ok(x)
+    }
+
+    /// The same from the atoms one by one, with the number of products.
+    fn paid(&mut self, m: Id, a: usize) -> Result<(f64, u64), Error> {
         let (me, atoms) = (self.agent(m), self.mind(m).atoms.clone());
         // First what the other agent does: finding it out may need the same room.
         for atom in atoms.iter() {
@@ -580,10 +625,7 @@ impl Engine {
                 self.terms.extend(self.steps[me].pays(atom.state, a, b).iter().map(|x| weight * x.0 * x.1));
             }
         }
-        self.count(m.level, REWARD, rows)?;
-        let x = sum(&self.terms);
-        self.mind_mut(m).rewards[a] = x;
-        Ok(x)
+        Ok((sum(&self.terms), rows))
     }
 
     /// The observations after `a` at `m` while the episode goes on, with their probabilities (`Bank::continuation_law`).
@@ -723,6 +765,12 @@ impl Engine {
             return Ok(known);
         }
         let (level, me) = (m.level, self.agent(m));
+        if self.listed(level) {
+            let list = self.list(m);
+            if let Some(laid) = self.lists.after(list, a, &mut self.steps[me]) {
+                return self.open_listed(m, a, kind, &laid);
+            }
+        }
         let mut x = std::mem::take(&mut self.scratch[level]);
         self.pour(&mut x, m, a, None)?;
         let rows = x.split(&self.steps[me].seen, self.levels[level].observations);
@@ -738,6 +786,44 @@ impl Engine {
             self.levels[level].afters.push(After { seen, next, p });
         }
         self.scratch[level] = x;
+        let list = Run::new(from, self.levels[level].afters.len());
+        self.mind_mut(m).opened[a] = list;
+        Ok(list)
+    }
+
+    /// The same at the lowest level by what is laid out for the list of states of `m`.
+    fn open_listed(&mut self, m: Id, a: usize, kind: usize, laid: &Move) -> Result<Run, Error> {
+        let (level, merge) = (m.level, self.rules.merge);
+        self.count(level, kind, laid.products)?;
+        let mut room = std::mem::take(&mut self.room);
+        laid.weigh(&self.mind(m).atoms, self.at_random(), &mut room);
+        #[cfg(test)]
+        let mut one_by_one = self.poured(m, a, laid);
+        let from = self.levels[level].afters.len();
+        for after in &laid.afters {
+            let (next, p) = if let Some(p) = laid.belief(after, self.lists.states(after.list), &mut room) {
+                let new = self.levels[level].minds.len();
+                let next = self.levels[level].one(&room.atoms, merge);
+                if next as usize == new {
+                    self.levels[level].minds[new].list = after.list;
+                    self.lists.one_more(after.list);
+                }
+                #[cfg(test)]
+                self.follows(&mut one_by_one, after.seen, (Id { level, k: next }, p, &room.atoms));
+                (next, p)
+            } else {
+                let mut x = std::mem::take(&mut self.scratch[level]);
+                self.pour(&mut x, m, a, None)?;
+                x.split(&self.steps[self.agent(m)].seen, self.levels[level].observations);
+                let p = x.belief(after.seen, false)?;
+                let next = self.keep(level, &x, after.seen, false);
+                self.scratch[level] = x;
+                (next, p)
+            };
+            self.formed(Id { level, k: next }, kind);
+            self.levels[level].afters.push(After { seen: after.seen, next, p });
+        }
+        self.room = room;
         let list = Run::new(from, self.levels[level].afters.len());
         self.mind_mut(m).opened[a] = list;
         Ok(list)
@@ -878,6 +964,45 @@ impl Engine {
         }
     }
 
+    /// The first bounds of a history by the tables from the first step on: j's models are not asked for anything.
+    fn outside(&mut self, m: Id, r: usize) -> Result<Bounds, Error> {
+        let (level, me, n) = (m.level, self.agent(m), self.levels[m.level].n);
+        if self.listed(level) && !self.rules.sequences {
+            let list = self.list(m);
+            if let Some(lines) = self.lists.lines(list, r, &mut self.side[me], n) {
+                return self.by_lines(m, r, &lines);
+            }
+        }
+        let (atoms, known) = (self.mind(m).atoms.clone(), level == 1);
+        let mut mass: Mass = Vec::with_capacity(atoms.len());
+        if known {
+            mass.extend(atoms.iter().map(|x| (x.state, x.mass)));
+        } else {
+            self.sums.clear(atoms.len());
+            atoms.iter().for_each(|x| self.sums.add(x.state as u64, x.mass));
+            self.sums.each(|state, w| mass.push((state as u32, w)));
+        }
+        self.by_tables(level, r, known, &mass)
+    }
+
+    /// `by_tables` at the lowest level, by the lines that are laid out for the list of states of `m`.
+    fn by_lines(&mut self, m: Id, r: usize, lines: &[f64]) -> Result<Bounds, Error> {
+        let (level, n, atoms) = (m.level, self.levels[m.level].n, &self.levels[m.level].minds[m.k as usize].atoms);
+        let ((low, high), same) = (lines.split_at(n * atoms.len()), r == 1);
+        let mut bounds = [(0.0, 0.0); MOST];
+        for (a, bound) in bounds[..n].iter_mut().enumerate() {
+            let line = a * atoms.len()..(a + 1) * atoms.len();
+            *bound = self.room.bounds(atoms, &low[line.clone()], (!same).then(|| &high[line]));
+        }
+        let looks = (low.len() + if same { 0 } else { high.len() }) as u64;
+        #[cfg(test)]
+        self.looked_up(m, r, &bounds, looks);
+        self.work[level].lookups += looks;
+        self.looks += looks;
+        self.check()?;
+        Ok(bounds)
+    }
+
     /// The first bounds of a history (Algorithm 2), once for each belief and number of steps.
     fn start(&mut self, m: Id, r: usize) -> Result<Rc<Start>, Error> {
         if let Some(x) = self.starts[m.level].get(&(m.k, r as u32)) {
@@ -885,18 +1010,8 @@ impl Engine {
         }
         let (agent, level, n, atoms) = (self.agent(m), m.level, self.levels[m.level].n, self.mind(m).atoms.clone());
         let known = level == 1;
-        let mut sums = std::mem::take(&mut self.sums);
         let start = if !self.rules.modeled_step {
-            // Tables from the first step on: j's models are not asked for anything.
-            let mut mass: Mass = Vec::with_capacity(atoms.len());
-            if known {
-                mass.extend(atoms.iter().map(|x| (x.state, x.mass)));
-            } else {
-                sums.clear(atoms.len());
-                atoms.iter().for_each(|x| sums.add(x.state as u64, x.mass));
-                sums.each(|state, w| mass.push((state as u32, w)));
-            }
-            Start { q: self.by_tables(level, r, known, &mass)?, branches: vec![] }
+            Start { q: self.outside(m, r)?, branches: vec![] }
         } else if r == 1 {
             let mut q = [(0.0, 0.0); MOST];
             for (a, q) in q[..n].iter_mut().enumerate() {
@@ -906,6 +1021,7 @@ impl Engine {
             Start { q, branches: vec![] }
         } else {
             // `Bank::node_bounds`: j's modeled actions now, the tables afterwards, the best line of the tables for each observation.
+            let mut sums = std::mem::take(&mut self.sums);
             let mut parts: Vec<((u32, usize), f64)> = Vec::new();
             if known {
                 parts.extend(atoms.iter().map(|x| ((x.state, LEVEL0), x.mass)));
@@ -958,14 +1074,11 @@ impl Engine {
                 *q = (reward + self.gamma * fsum(each.iter().map(|b| b.1)), reward + self.gamma * fsum(each.iter().map(|b| b.2)));
                 branches.push(each);
             }
+            self.sums = sums;
             Start { q, branches }
         };
-        self.sums = sums;
         let start = Rc::new(start);
-        // Where equal histories are one, their first bounds are asked for once, unless they hold bounds for observations.
-        if cfg!(test) || !self.rules.merge || self.rules.modeled_step {
-            self.starts[level].insert((m.k, r as u32), start.clone());
-        }
+        self.starts[level].insert((m.k, r as u32), start.clone());
         Ok(start)
     }
 
@@ -991,7 +1104,15 @@ impl Engine {
             }
         }
         self.meet(m);
-        let q = self.start(m, r)?.q;
+        let q = if self.rules.merge && !self.rules.modeled_step {
+            // Asked for once, since equal histories are one.
+            let q = self.outside(m, r)?;
+            #[cfg(test)]
+            self.starts[m.level].insert((m.k, r as u32), Rc::new(Start { q, branches: vec![] }));
+            q
+        } else {
+            self.start(m, r)?.q
+        };
         self.work[m.level].histories += 1;
         let mut h = History::new(m, r, within, q);
         if self.rules.modeled_step && r == 1 {
@@ -1470,6 +1591,7 @@ impl Engine {
         self.sums = Sums::default();
         if forget == Forget::Everything {
             self.steps = Self::steps(&self.physics, top);
+            self.lists = Lists::default();
             self.side = [0, 1].map(|agent| Side::new(&self.physics, agent, self.gamma, self.horizon));
             self.published = Self::published(&self.physics, self.rules);
             self.averaged = Default::default();

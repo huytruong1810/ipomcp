@@ -86,6 +86,8 @@ pub struct Mind {
     pub noted: bool,
     /// The next model with the same hash.
     alike: u32,
+    /// At the lowest level the number of its list of states in `Lists`, once somebody has asked.
+    pub list: u32,
     /// By own action, as far as asked for: the expected reward (else not a number), the lists in `Level::outlooks` and in `Level::afters`, and the
     /// block in `Level::nexts`.
     pub rewards: [f64; MOST],
@@ -141,6 +143,7 @@ impl Level {
             met: false,
             noted: false,
             alike: NONE,
+            list: NONE,
             rewards: [f64::NAN; MOST],
             outlook: [Run::NONE; MOST],
             opened: [Run::NONE; MOST],
@@ -232,7 +235,7 @@ pub struct Steps {
     physics: Rc<dyn Physics>,
     me: usize,
     n: usize,
-    others: usize,
+    pub others: usize,
     /// Whether a belief of this agent holds models that observe.
     deep: bool,
     after: Vec<Run>,
