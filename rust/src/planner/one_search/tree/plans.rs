@@ -210,6 +210,10 @@ impl Minds {
     fn width_in(&self, t: &Tree, plans: &Plans, x: u32, a: usize, b: Option<usize>) -> (f64, usize, usize) {
         let (own, others) = (self.side[t.agent].n, self.side[t.agent].others);
         let Some(place) = t.places.get(&x) else { return (0.0, 0, 1) };
+        if self.config.needed && self.is_stranger(x) {
+            // `too_strange` and `strangest` tell when its turn has come.
+            return (0.0, 0, 1);
+        }
         let item = &self.items[x as usize];
         // The histories that both know, by number. The shorter list is gone through: a model that waits at many histories has few of them in a plan.
         let entry = |n: u32| t.nodes[n as usize].at.get(&x).map(|&e| (n, e as usize));
@@ -275,6 +279,12 @@ impl Minds {
                     None => continue,
                 }
             }
+            if self.config.needed
+                && !Self::waits(t)
+                && let Some(work) = self.too_strange(t, x, b, narrow)
+            {
+                return vec![work];
+            }
             let mut plans = t.plans.remove(&(x, b)).unwrap_or_default();
             self.renew_plans(t, &mut plans, x, b);
             let settled = plans.settled.first().filter(|w| w.1 > narrow).map(|(k, width)| (Work::Own(plans.waits[k].0, plans.waits[k].1), width));
@@ -290,6 +300,11 @@ impl Minds {
             t.plans.insert((x, b), plans);
             if !work.is_empty() {
                 return work;
+            }
+            if self.config.needed
+                && let Some(work) = self.strangest(t, x, b, narrow)
+            {
+                return vec![work];
             }
         }
         Vec::new()

@@ -17,6 +17,7 @@ use crate::num::{max, min};
 use crate::physics::Physics;
 
 mod command;
+mod depth;
 mod floor;
 mod proof;
 mod replay;
@@ -26,12 +27,13 @@ mod tests;
 mod tree;
 
 pub use command::{decide, main};
+pub use depth::{decide as decide_depths, Way};
 pub use replay::replayed;
 use floor::Floor;
-use tree::{Tree, NOW};
+use tree::{Depths, Tree, NOW};
 
-/// Levels 0 to 4.
-pub const LEVELS: usize = 5;
+/// Levels 0 to 31. Agent i's own search, when it stands above every finite level, is counted at the last one.
+pub const LEVELS: usize = 32;
 
 /// The actions in a set.
 pub fn bits(mut set: u32) -> impl Iterator<Item = usize> {
@@ -121,6 +123,11 @@ pub struct Config {
     /// A step that is over may keep items that are not settled, for agent i from the start of the game and for models of level 2 and above
     /// from the prior; else everything met there is settled first.
     pub open_past: bool,
+    /// For a belief over all levels (`tree/tail.rs`): the next level is opened only when the levels opened so far can no longer decide between the
+    /// leader and its rival; else as soon as the stranger is the widest open part.
+    pub needed: bool,
+    /// A model that sees what it holds impossible acts at random from then on; else the decision ends with an error.
+    pub refuted: bool,
 }
 
 impl Default for Config {
@@ -144,6 +151,8 @@ impl Default for Config {
             proven: false,
             joint: false,
             open_past: false,
+            needed: false,
+            refuted: false,
         }
     }
 }
@@ -229,6 +238,8 @@ pub struct Item {
     /// Counts the changes of the three fields above.
     pub version: u32,
     worked: bool,
+    /// How many steps of work it got.
+    pub steps: u32,
     /// The model before the last step and that step, for a model whose search has a past.
     pub after: Option<(u32, usize, u32)>,
     kind: Kind,
@@ -239,6 +250,8 @@ pub struct Item {
 enum Kind {
     /// A level-0 model: every action with the same probability, always.
     Random,
+    /// All levels of the other agent from one on, as far as nobody has looked at them: anything, now and later (`tree/tail.rs`).
+    Stranger,
     /// A level-1 model: a point of the shared graph.
     Point { belief: u32, point: u32 },
     /// A model of level 2 and above: a search of its own over its histories. None while that search runs.
@@ -278,6 +291,10 @@ pub struct Minds {
     floor: [Floor; 2],
     pub counts: Counts,
     pub cap: Cap,
+    /// With a belief over all levels of the other agent: what the strangers in agent i's search stand for.
+    pub depths: Option<Box<Depths>>,
+    /// How often a model saw what it holds impossible (`Config::refuted`).
+    pub refuted: u64,
     /// Steps since the start, for the looks at the memory and at the tables, which cost something themselves.
     steps: u64,
     /// The items in the order in which they changed, once for each change.
@@ -322,6 +339,8 @@ impl Minds {
             config,
             counts: Counts::default(),
             cap: Cap::NONE,
+            depths: None,
+            refuted: 0,
             steps: 0,
             changes: Vec::new(),
             #[cfg(test)]
@@ -368,7 +387,7 @@ impl Minds {
         self.counts.looked[level] += !matches!(kind, Kind::Met(_)) as u64;
         self.counts.by_tables[level] += done as u64;
         let certain = if self.config.proven { v.certain } else { 0 };
-        self.items.push(Item { agent, level, possible: v.possible, certain, done, version: 0, worked: false, after: None, kind, next: FxHashMap::default() });
+        self.items.push(Item { agent, level, possible: v.possible, certain, done, version: 0, worked: false, steps: 0, after: None, kind, next: FxHashMap::default() });
         self.items.len() as u32 - 1
     }
 
@@ -537,6 +556,7 @@ impl Minds {
     /// One step inside an item. Its set of possible actions can only shrink. `threat`: the action that would hurt the plan above most.
     pub fn narrow(&mut self, x: u32, threat: Option<usize>) -> Result<(), Error> {
         self.allowed()?;
+        self.items[x as usize].steps += 1;
         if self.see(x)? || self.look(x) || self.ask(x) {
             return Ok(());
         }
@@ -546,6 +566,7 @@ impl Minds {
         let rounds = self.counts.rounds[level];
         let v = match &mut item.kind {
             Kind::Random => unreachable!("a level-0 model is settled"),
+            Kind::Stranger => unreachable!("no work inside a stranger"),
             Kind::Met(_) => unreachable!("this model was looked at a moment ago"),
             Kind::Point { point, .. } => {
                 let point = *point;
@@ -620,7 +641,7 @@ impl Minds {
 
     /// The mass of an item comes to a history.
     fn meet(&mut self, x: u32) -> Result<(), Error> {
-        if self.config.settle_first { self.close(x) } else { Ok(()) }
+        if self.config.settle_first && !self.is_stranger(x) { self.close(x) } else { Ok(()) }
     }
 
     /// The item after its own action and private observation.
@@ -632,6 +653,7 @@ impl Minds {
         let (agent, level) = (self.items[x as usize].agent, self.items[x as usize].level);
         let after: Vec<(u32, u32)> = match &self.items[x as usize].kind {
             Kind::Random => return Ok(x),
+            Kind::Stranger => unreachable!("a stranger is never settled"),
             &Kind::Point { belief, .. } => {
                 let after = self.floor[agent].after(&mut self.side[agent], &mut self.counts, self.config.share, belief, action, observation);
                 after.into_iter().map(|(o, belief)| (o, self.point_item_at(agent, belief))).collect()
@@ -642,9 +664,17 @@ impl Minds {
         for (o, next) in after {
             self.items[x as usize].next.insert((action, o), next);
         }
+        if self.config.refuted && !self.items[x as usize].next.contains_key(&(action, observation)) {
+            self.refuted += 1;
+            self.items[x as usize].next.insert((action, observation), self.random[agent]);
+        }
         self.items[x as usize].next.get(&(action, observation)).copied().ok_or_else(|| {
             Error::Unsupported(format!("A model of level {level} meets an observation that it holds impossible after action {action}"))
         })
+    }
+
+    pub fn is_stranger(&self, x: u32) -> bool {
+        matches!(self.items[x as usize].kind, Kind::Stranger)
     }
 }
 

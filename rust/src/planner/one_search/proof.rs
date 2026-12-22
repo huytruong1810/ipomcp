@@ -205,7 +205,7 @@ impl Minds {
         let (may, sure) = (self.items[x as usize].possible, self.sure(x));
         let agent = self.items[x as usize].agent;
         match &mut self.items[x as usize].kind {
-            Kind::Random | Kind::Met(_) => unreachable!("nothing is told about this model"),
+            Kind::Random | Kind::Stranger | Kind::Met(_) => unreachable!("nothing is told about this model"),
             &mut Kind::Point { point, .. } => loop {
                 // The intervals in the shared graph only shrink. More has to be opened only where another model's solution has settled this one.
                 let (floor, side, counts) = (&mut self.floor[agent], &mut self.side[agent], &mut self.counts);
@@ -257,7 +257,7 @@ impl Minds {
     fn plan_of(&self, w: &mut Writer, x: u32) -> u32 {
         let item = &self.items[x as usize];
         match &item.kind {
-            Kind::Random | Kind::Met(_) => unreachable!("nothing is told about this model"),
+            Kind::Random | Kind::Stranger | Kind::Met(_) => unreachable!("nothing is told about this model"),
             Kind::Point { point, .. } => self.pieces_below(w, item.agent, *point),
             Kind::Tree(tree) => self.pieces_of(w, tree.as_ref().expect("a model does not occur inside itself")),
         }

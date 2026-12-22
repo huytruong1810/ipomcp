@@ -380,6 +380,9 @@ pub struct FilterState {
     pub compress: Option<(usize, i64)>,
     /// `compression == "head-tail"`: the tail's draws (`particles // 4`); None for stratified compression.
     pub head_tail: Option<usize>,
+    /// A nested model that sees what it holds impossible acts at random from then on, and how often that happened; else it is an error, as in Python.
+    pub refuted: bool,
+    pub refutations: u64,
     /// `_losses`: per compressed belief (content id), the largest mass a head-tail compression replaced to form it.
     losses: std::cell::RefCell<FxHashMap<u32, f64>>,
     updates: FxHashMap<UpdateKey, Posterior>,
@@ -530,6 +533,16 @@ pub fn advance<C: Ctx + ?Sized>(c: &mut C, model: &Rc<Model>, action: usize, obs
     Ok(next)
 }
 
+/// The same for a model inside a belief: with `FilterState::refuted` one that holds the observation impossible acts at random from then on.
+pub fn after<C: Ctx + ?Sized>(c: &mut C, model: &Rc<Model>, action: usize, observation: u32, terminal: Option<bool>) -> Result<Rc<Model>, Error> {
+    let next = advance(c, model, action, observation, terminal);
+    if !matches!(next, Err(Error::Unsupported(_))) || !c.filter().refuted {
+        return next;
+    }
+    c.filter().refutations += 1;
+    Ok(self::model(&frame(model.frame.agent, 0, &model.frame.physics), None))
+}
+
 /// `FiniteInteractiveFilter._update`
 fn enumerate<C: Ctx + ?Sized>(c: &mut C, model: &Rc<Model>, action: usize, observation: u32, terminal: Option<bool>) -> Result<Posterior, Error> {
     let frame = model.frame.clone();
@@ -575,7 +588,7 @@ fn enumerate<C: Ctx + ?Sized>(c: &mut C, model: &Rc<Model>, action: usize, obser
                 }
                 let private_obs = physics.observe(following, joint, other);
                 for &(private, private_mass) in private_obs.iter() {
-                    let advanced = match advance(c, opponent, other_action, private, Some(ended)) {
+                    let advanced = match after(c, opponent, other_action, private, Some(ended)) {
                         Ok(m) => m,
                         Err(Error::Unsupported(_)) => {
                             return Err(Error::Unsupported(format!(

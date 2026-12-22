@@ -24,11 +24,13 @@ mod alone;
 mod joint;
 mod past;
 mod plans;
+mod tail;
 
 pub use alone::{reached, Claim};
 use joint::Flow;
 use past::Past;
 use plans::{News, Plans};
+pub use tail::Depths;
 
 /// The mass of one item at one history.
 #[derive(Clone)]
@@ -1254,6 +1256,7 @@ impl Minds {
             match part {
                 Work::Flow(n, e, a) => self.flow(t, n, e, a),
                 Work::Own(n, a) => self.push(t, n, a)?,
+                Work::Item(x, _) if self.is_stranger(x) => self.open_level(t, x)?,
                 // One of them may have settled another.
                 Work::Item(x, threat) if !self.items[x as usize].done => self.narrow(x, Some(threat))?,
                 Work::Item(..) => {}

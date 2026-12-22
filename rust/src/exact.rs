@@ -212,7 +212,7 @@ pub fn branches<C: Ctx + ?Sized>(c: &mut C, physics: &dyn Physics, model: &Rc<Mo
                     let private = physics.observe(t.to, joint, other);
                     let mut out = Vec::with_capacity(private.len());
                     for &(o, p) in private.iter() {
-                        out.push((belief::advance(c, opponent, other_action, o, Some(false))?, p));
+                        out.push((belief::after(c, opponent, other_action, o, Some(false))?, p));
                     }
                     out
                 };

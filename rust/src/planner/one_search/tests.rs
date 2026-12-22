@@ -208,6 +208,7 @@ impl Judge {
             let item = &minds.items[x as usize];
             let model = match &item.kind {
                 Kind::Random => belief::model(&belief::frame(item.agent, 0, &self.physics), None),
+                Kind::Stranger => unreachable!("no stranger in these problems"),
                 Kind::Point { belief, .. } | Kind::Met(Met::Belief(belief)) => {
                     let random = self.items[minds.random[1 - item.agent] as usize].0.clone();
                     let support = minds.floor[item.agent].support(*belief);
@@ -290,7 +291,7 @@ impl Judge {
         for (k, x) in minds.items.iter().enumerate() {
             match &x.kind {
                 Kind::Tree(Some(inner)) if minds.skew == 0.0 => self.check_tree(inner)?,
-                Kind::Random | Kind::Tree(_) | Kind::Met(_) => {}
+                Kind::Random | Kind::Stranger | Kind::Tree(_) | Kind::Met(_) => {}
                 Kind::Point { point, .. } => {
                     let q = self.exact.q_values(&self.items[k].0, minds.horizon).map_err(|e| e.to_string())?;
                     let (lo, up) = minds.floor[x.agent].interval(*point);

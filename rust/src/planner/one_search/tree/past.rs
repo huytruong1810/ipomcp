@@ -82,6 +82,17 @@ impl Past {
         self.waiting().next().map(|late| late.item)
     }
 
+    /// `Late::ends` of the mass of an item that waits `since` steps ago.
+    pub fn ends_of(&self, item: u32, since: usize) -> [f64; 4] {
+        self.at.get(&(since, item)).and_then(|&k| self.late(k)).map_or([0.0; 4], |late| late.ends)
+    }
+
+    /// Its width in the difference of the two own actions that were weighed last.
+    pub fn width_of(&self, item: u32, since: usize) -> f64 {
+        let ends = self.ends_of(item, since);
+        ends[3] - ends[2]
+    }
+
     /// Something has changed for these own actions at the root.
     pub fn touch(&mut self, actions: u32) {
         self.now += 1;
@@ -176,7 +187,7 @@ impl Minds {
         for &(s, w) in &mass {
             for (row, upper) in [(&mut late.up, true), (&mut late.lo, false)] {
                 // Mass that is settled before anybody asks how likely the past is needs no better bounds than 0 and 1.
-                if self.config.open_past && !done {
+                if (self.config.open_past || self.is_stranger(item)) && !done {
                     let chance = self.ahead(t, since, 0, 0, s, upper);
                     row.iter_mut().zip(chance.iter()).for_each(|(v, p)| *v += w * p);
                     self.counts.lookups[t.level] += others as u64;
@@ -207,6 +218,26 @@ impl Minds {
         self.counts.reads[t.level] += (4 * others + t.past.measure(k, [chance.0, chance.1, part.0, part.1]) + t.past.add_up()) as u64;
         #[cfg(test)]
         t.past.sums.iter_mut().zip([1.0, -1.0, 1.0, -1.0]).for_each(|(sum, sign)| *sum += sign * self.skew * self.largest[t.agent]);
+    }
+
+    /// The mass that a stranger has left at a step of the past.
+    pub(super) fn thin_late(&mut self, t: &mut Tree, since: usize, item: u32, mass: Vec<(u32, f64)>) {
+        let others = self.side[t.agent].others;
+        let k = t.past.at[&(since, item)];
+        let mut late = t.past.late[k as usize].take().expect("mass that waits");
+        for (row, upper) in [(&mut late.up, true), (&mut late.lo, false)] {
+            row.fill(0.0);
+            for &(s, w) in &mass {
+                let chance = self.ahead(t, since, 0, 0, s, upper);
+                row.iter_mut().zip(chance.iter()).for_each(|(v, p)| *v += w * p);
+                self.counts.lookups[t.level] += others as u64;
+            }
+        }
+        late.mass = mass;
+        t.past.late[k as usize] = Some(late);
+        t.past.new.iter_mut().for_each(|new| new.push(k));
+        self.measure(t, k);
+        Self::mark(t, 0, (1 << self.side[t.agent].n) - 1);
     }
 
     /// The mass of a settled item goes on by one step.
