@@ -8,7 +8,7 @@
 //!
 //! `DENSITY_CHECK="DOMAIN CORNERS HORIZON STEPS SEEDS;..."` (SEEDS as FIRST-LAST) runs other problems with `cargo test ... more_densities`.
 
-use super::super::cells::{Corner, Simplex};
+use super::super::cells::{vertex, Given, Simplex};
 use super::super::density::{anywhere, begin, config, decide, families, mixture, play, Family, Problem, LOSS};
 use super::*;
 
@@ -85,7 +85,7 @@ fn problem_of(domain: &str, corners: usize, horizon: usize, steps: usize, seed: 
 /// The parts of the corners in a point of the simplex, by its place; None if the simplex is flat.
 fn parts_at(simplex: &Simplex, place: &[f64]) -> Option<Vec<f64>> {
     let k = simplex.corners.len();
-    let mut m: Vec<Vec<f64>> = (0..k).map(|d| simplex.corners.iter().map(|c| c.place[1 + d]).chain([place[1 + d]]).collect()).collect();
+    let mut m: Vec<Vec<f64>> = (0..k).map(|d| simplex.corners.iter().map(|c| c.place[d]).chain([place[d]]).collect()).collect();
     for c in 0..k {
         let pivot = (c..k).max_by(|&x, &y| m[x][c].abs().total_cmp(&m[y][c].abs())).unwrap();
         m.swap(c, pivot);
@@ -104,7 +104,7 @@ fn parts_at(simplex: &Simplex, place: &[f64]) -> Option<Vec<f64>> {
 
 fn spanned(simplex: &Simplex) -> f64 {
     let k = simplex.corners.len();
-    let mut m: Vec<Vec<f64>> = simplex.corners.iter().map(|c| c.place[1..].to_vec()).collect();
+    let mut m: Vec<Vec<f64>> = simplex.corners.iter().map(|c| c.place.to_vec()).collect();
     let mut out = 1.0;
     for c in 0..k {
         let pivot = (c..k).max_by(|&x, &y| m[x][c].abs().total_cmp(&m[y][c].abs())).unwrap();
@@ -146,13 +146,10 @@ fn check_volumes(minds: &Minds) -> Result<(), String> {
 
 /// One model of the density through its cells. The number of cells it was seen in.
 fn follow(minds: &mut Minds, others: &mut Others, problem: &Problem, rng: &mut PyRandom) -> Result<u64, String> {
-    let f = rng.choice(problem.families.len());
-    let family = &problem.families[f];
-    let k = family.corners.len();
-    let x = anywhere(rng, k);
-    let place: Vec<f64> = std::iter::once(f as f64).chain(x.iter().copied()).collect();
-    let mut model = others.model(&mixture(&family.corners, &x));
-    let mut item = whole(minds, f, family)?;
+    let family = &problem.families[rng.choice(problem.families.len())];
+    let place = anywhere(rng, family.corners.len());
+    let mut model = others.model(&mixture(&family.corners, &place));
+    let mut item = whole(minds, family)?;
     let mut seen = 0;
     // A model whose belief does not change any more comes after itself.
     while seen < 8 {
@@ -230,35 +227,32 @@ fn within(minds: &Minds, item: u32, place: &[f64]) -> bool {
 /// volume of the cells that stay open, too small to be cut.
 fn all_ends(problem: &Problem) -> Result<(Vec<Vec<f64>>, f64), String> {
     let mut minds = Minds::new(&problem.physics, problem.horizon, GAMMA, config(true));
-    let mut ends = vec![vec![0.0, 1.0]; problem.families.len()];
-    let mut todo: Vec<(u32, usize)> = Vec::new();
-    for (f, family) in problem.families.iter().enumerate() {
-        todo.push((whole(&mut minds, f, family)?, problem.history.len() + problem.horizon));
-    }
-    let (mut seen, mut open): (FxHashMap<u32, usize>, f64) = (FxHashMap::default(), 0.0);
-    while let Some((x, left)) = todo.pop() {
-        if left == 0 || seen.get(&x).is_some_and(|&l| l >= left) {
-            continue;
-        }
-        seen.insert(x, left);
-        minds.close(x).map_err(|e| e.to_string())?;
-        if let Some(parts) = minds.items[x as usize].parts.clone() {
-            todo.extend(parts.iter().map(|p| (p.0, left)));
-            continue;
-        }
-        if let Kind::Cell(id) = minds.items[x as usize].kind {
-            if !minds.items[x as usize].done {
-                open += minds.cells[1].simplices(id).iter().map(|s| s.volume).sum::<f64>();
+    let (mut ends, mut open) = (vec![vec![0.0, 1.0]; problem.families.len()], 0.0);
+    for (family, ends) in problem.families.iter().zip(&mut ends) {
+        let mut todo = vec![(whole(&mut minds, family)?, problem.history.len() + problem.horizon)];
+        let mut seen: FxHashMap<u32, usize> = FxHashMap::default();
+        while let Some((x, left)) = todo.pop() {
+            if left == 0 || seen.get(&x).is_some_and(|&l| l >= left) {
+                continue;
             }
-            for corner in minds.cells[1].simplices(id).iter().flat_map(|s| &s.corners) {
-                ends[corner.place[0].round() as usize].push(corner.place[2]);
+            seen.insert(x, left);
+            minds.close(x).map_err(|e| e.to_string())?;
+            if let Some(parts) = minds.items[x as usize].parts.clone() {
+                todo.extend(parts.iter().map(|p| (p.0, left)));
+                continue;
             }
-        }
-        if minds.items[x as usize].done {
-            for a in bits(minds.items[x as usize].possible) {
-                // This makes all that can come after `a`; no observation has this name.
-                let _ = minds.advance(x, a, u32::MAX);
-                todo.extend(minds.items[x as usize].next.iter().filter(|x| x.0.0 == a).map(|x| (*x.1, left - 1)));
+            if let Kind::Cell(id) = minds.items[x as usize].kind {
+                if !minds.items[x as usize].done {
+                    open += minds.cells[1].simplices(id).iter().map(|s| s.volume).sum::<f64>();
+                }
+                ends.extend(minds.cells[1].simplices(id).iter().flat_map(|s| s.corners.iter().map(|c| c.place[1])));
+            }
+            if minds.items[x as usize].done {
+                for a in bits(minds.items[x as usize].possible) {
+                    // This makes all that can come after `a`; no observation has this name.
+                    let _ = minds.advance(x, a, u32::MAX);
+                    todo.extend(minds.items[x as usize].next.iter().filter(|x| x.0.0 == a).map(|x| (*x.1, left - 1)));
+                }
             }
         }
     }
@@ -267,15 +261,10 @@ fn all_ends(problem: &Problem) -> Result<(Vec<Vec<f64>>, f64), String> {
 }
 
 /// The item of all models of a family.
-fn whole(minds: &mut Minds, f: usize, family: &Family) -> Result<u32, String> {
+fn whole(minds: &mut Minds, family: &Family) -> Result<u32, String> {
     let (n, k) = (minds.side[1].n, family.corners.len());
-    let corners = family.corners.iter().enumerate().map(|(c, b)| Corner {
-        belief: minds.floor[1].model(b.clone(), n),
-        weight: 1.0,
-        place: std::iter::once(f as f64).chain((0..k).map(|x| (x == c) as u8 as f64)).collect(),
-    });
-    let corners = corners.collect();
-    minds.region(1, corners, 1.0).map_err(|e| e.to_string())
+    let given: Given = family.corners.iter().map(|b| (minds.floor[1].model(b.clone(), n), 1.0)).collect();
+    minds.region(1, given, vec![((0..k).map(|c| vertex(k, c)).collect(), 1.0)]).map_err(|e| e.to_string())
 }
 
 /// The exact values of the own actions at the decision and the probability of what the agent has seen, from one model for each piece of the

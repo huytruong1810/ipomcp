@@ -21,7 +21,7 @@ use std::rc::Rc;
 use rustc_hash::FxHashMap;
 use serde_json::{json, Map, Value as J};
 
-use super::cells::Corner;
+use super::cells::{vertex, Given};
 use super::{bits, by_item, Atom, Cap, Config, Kind, Minds, Tree};
 use crate::belief::Error;
 use crate::num::{argmin, max};
@@ -261,16 +261,8 @@ pub fn begin(minds: &mut Minds, problem: &Problem, points: Option<usize>) -> Res
                 }
             }
             None => {
-                let corners = family
-                    .corners
-                    .iter()
-                    .enumerate()
-                    .map(|(c, belief)| {
-                        let place = std::iter::once(f as f64).chain((0..k).map(|x| (x == c) as u8 as f64)).collect();
-                        Corner { belief: minds.floor[1].model(belief.clone(), n), weight: 1.0, place }
-                    })
-                    .collect();
-                let item = minds.region(1, corners, 1.0)?;
+                let given: Given = family.corners.iter().map(|belief| (minds.floor[1].model(belief.clone(), n), 1.0)).collect();
+                let item = minds.region(1, given, vec![((0..k).map(|c| vertex(k, c)).collect(), 1.0)])?;
                 atoms.extend(family.prior.iter().map(|&(s, w)| (s, item, w)));
             }
         }

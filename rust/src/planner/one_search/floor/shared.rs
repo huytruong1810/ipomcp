@@ -145,20 +145,19 @@ impl Floor {
         shared.solved.push(Solved { point, belief: self.beliefs[p.belief as usize].support.clone(), less, plans: vec![Vec::new(); side.n] });
     }
 
-    /// For a cell: the problem at a belief is solved for every first action, unless it has been.
-    pub fn solve(&mut self, side: &mut Side, counts: &mut Counts, config: &Config, narrow: f64, belief: u32) {
+    /// For a cell: the problem at a belief is solved for every first action; false if it has been before.
+    pub fn solve(&mut self, side: &mut Side, counts: &mut Counts, config: &Config, narrow: f64, belief: u32) -> bool {
         let point = self.point(side, counts, belief, side.horizon());
-        if self.shared.as_ref().expect("the solved models").solved.iter().all(|x| x.point != point) {
+        let new = self.shared.as_ref().expect("the solved models").solved.iter().all(|x| x.point != point);
+        if new {
             self.keep(side, counts, config, narrow, point);
         }
+        new
     }
 
-    /// For a cell: what solved model `k` says about another belief. Lowers the upper values `up`, where `table` are those of the table over
-    /// states, and adds what its plans return there, by first action.
-    #[allow(clippy::too_many_arguments)]
-    pub fn tell(&mut self, side: &mut Side, counts: &mut Counts, k: usize, belief: &[(u32, f64)], table: &[f64], up: &mut [f64], returns: &mut Vec<f64>) {
-        let mut shared = self.shared.take().expect("the solved models");
-        let solved = &shared.solved[k];
+    /// For a cell: solved model `k` lowers the upper values `up` at another belief, where `table` are those of the table over states.
+    pub fn tell(&self, counts: &mut Counts, k: usize, belief: &[(u32, f64)], table: &[f64], up: &mut [f64]) {
+        let solved = &self.shared.as_ref().expect("the solved models").solved[k];
         let mut ratio = f64::INFINITY;
         for &(s, p) in solved.belief.iter() {
             counts.asked[1] += 1;
@@ -171,8 +170,13 @@ impl Floor {
             for (y, value) in up.iter_mut().enumerate() {
                 *value = min(*value, table[y] + ratio * solved.less[y]);
             }
-            counts.asked[1] += side.n as u64;
+            counts.asked[1] += up.len() as u64;
         }
+    }
+
+    /// For a cell: adds what the plans of solved model `k` return at another belief, by first action.
+    pub fn tell_plans(&mut self, side: &mut Side, counts: &mut Counts, k: usize, belief: &[(u32, f64)], returns: &mut Vec<f64>) {
+        let mut shared = self.shared.take().expect("the solved models");
         for y in 0..side.n {
             let value = belief.iter().map(|&(s, w)| w * self.return_from(&mut shared, side, counts, k as u32, y, s)).sum();
             counts.asked[1] += belief.len() as u64;
