@@ -80,6 +80,14 @@ pub struct Node {
     /// All mass that has come here: its key, its atoms scaled to total 1, and their total.
     whole: Option<Box<(Key, Vec<Atom>, f64)>>,
     pub entries: Vec<Entry>,
+    /// By entry, kept up to date by `Minds::refresh`: the own actions that it is no part of here (those through which it has gone on, all
+    /// for mass of the past); whether its item is open; the ends of its part in the value of each own action, `[2 * n * e + a]` the lower
+    /// ones and `[2 * n * e + n + a]` the upper ones; and at the root, for an open item, the lower ends of its part in the difference of
+    /// the own actions x and b, `[n * n * e + n * x + b]`.
+    gone: Vec<u32>,
+    open: Vec<bool>,
+    ends: Vec<f64>,
+    gaps: Vec<f64>,
     at: FxHashMap<u32, u32>,
     pub acts: Vec<Act>,
     pub lo: Vec<f64>,
@@ -118,6 +126,9 @@ pub struct Tree {
     index: FxHashMap<Key, u32>,
     /// The names given to policies so far.
     policies: u32,
+    /// The work of the last round, if it was on items alone, and `Minds::epoch` before it: as long as no item has changed, nothing has for
+    /// this search, and it goes on with the same work.
+    again: Option<(u64, Vec<Work>)>,
     /// The items that are not settled yet: the version of each that the bounds use, and the histories where it waits.
     places: IndexMap<u32, (u32, Vec<u32>)>,
     /// The histories to bring up to date, by their depth: the deepest first.
@@ -141,22 +152,46 @@ pub enum Work {
     Flow(u32, usize, usize),
 }
 
-/// What is open in a plan, with its width.
+/// What is open in the present plans.
 #[derive(Default)]
-struct Open {
-    /// Settled mass that waits, by (history, action).
+pub struct Open {
+    /// Settled mass that waits, by (history, action): its width.
     own: IndexMap<(u32, usize), f64>,
-    /// (width, the action of the item that would hurt most at its widest place, the width there).
-    items: IndexMap<u32, (f64, usize, f64)>,
+    /// The items that are not settled, in the order in which they were met.
+    items: Vec<OpenItem>,
+    /// By item: its place in `items` plus 1, or 0.
+    at: Vec<u32>,
     looks: u64,
 }
 
+struct OpenItem {
+    item: u32,
+    /// The sum of its widths in the plans.
+    width: f64,
+    /// Its widest place: the width, the history, the entry, the action, and whether that is in the plan of the rival.
+    widest: (f64, u32, usize, usize, bool),
+}
+
 impl Open {
-    fn item(&mut self, x: u32, width: f64, threat: usize) {
-        let found = self.items.entry(x).or_insert((0.0, threat, 0.0));
-        found.0 += width;
-        if width > found.2 {
-            (found.1, found.2) = (threat, width);
+    fn clear(&mut self) {
+        self.own.clear();
+        for x in self.items.drain(..) {
+            self.at[x.item as usize] = 0;
+        }
+    }
+    fn item(&mut self, x: u32, width: f64, (n, e, a, rival): (u32, usize, usize, bool)) {
+        if self.at.len() <= x as usize {
+            self.at.resize(x as usize + 1, 0);
+        }
+        let at = &mut self.at[x as usize];
+        if *at == 0 {
+            self.items.push(OpenItem { item: x, width: 0.0, widest: (0.0, n, e, a, rival) });
+            *at = self.items.len() as u32;
+        }
+        let found = &mut self.items[*at as usize - 1];
+        found.width += width;
+        if width > found.widest.0 {
+            found.widest = (width, n, e, a, rival);
         }
     }
 }
@@ -247,6 +282,7 @@ impl Minds {
             nodes: Vec::new(),
             index: FxHashMap::default(),
             policies: 0,
+            again: None,
             places: IndexMap::new(),
             heap: BinaryHeap::new(),
             epoch: self.epoch,
@@ -293,7 +329,7 @@ impl Minds {
         match entry {
             Some(e) => t.nodes[0].entries[e] = new,
             None => {
-                t.nodes[0].entries.push(new);
+                self.enter(t, 0, new);
                 t.places.entry(item).or_insert_with(|| (version, Vec::new())).1.push(0);
             }
         }
@@ -389,7 +425,7 @@ impl Minds {
         let old: Vec<(usize, usize)> = pairs.into_iter().filter(|&(x, b)| x != b && t.fresh[x * n + b] < t.touched[x].max(t.touched[b])).collect();
         for &(x, b) in &old {
             self.weigh(t, x, b, false);
-            self.margin(t, x, b);
+            self.margins(t, &[(x, b)]);
             t.fresh[x * n + b] = t.now;
         }
         if !old.is_empty() {
@@ -456,6 +492,10 @@ impl Minds {
             above,
             whole: None,
             entries: Vec::new(),
+            gone: Vec::new(),
+            open: Vec::new(),
+            ends: Vec::new(),
+            gaps: Vec::new(),
             at: FxHashMap::default(),
             acts: (0..n).map(|_| Act::default()).collect(),
             lo: vec![0.0; n],
@@ -516,10 +556,11 @@ impl Minds {
                 }
                 entry.up.iter_mut().zip(&up).for_each(|(v, d)| *v += d);
                 entry.lo.iter_mut().zip(&lo).for_each(|(v, d)| *v += d);
+                self.refresh(t, n, e as usize, (1 << own) - 1);
             }
             None => {
                 node.at.insert(item, node.entries.len() as u32);
-                node.entries.push(Entry { item, since: NOW, mass, passed: 0, up: up.into(), lo: lo.into(), flows: Vec::new(), alone: Box::default() });
+                self.enter(t, n, Entry { item, since: NOW, mass, passed: 0, up: up.into(), lo: lo.into(), flows: Vec::new(), alone: Box::default() });
                 if !done {
                     t.places.entry(item).or_insert_with(|| (version, Vec::new())).1.push(n);
                 }
@@ -530,6 +571,53 @@ impl Minds {
         t.nodes[n as usize].renew |= opened;
         Self::mark(t, n, (1 << own) - 1);
         Ok(())
+    }
+
+    /// A new entry of a history.
+    fn enter(&mut self, t: &mut Tree, n: u32, entry: Entry) {
+        let own = self.side[t.agent].n;
+        let node = &mut t.nodes[n as usize];
+        let now = entry.since == NOW;
+        node.entries.push(entry);
+        node.gone.push(if now { 0 } else { u32::MAX });
+        node.open.push(false);
+        node.ends.resize(2 * own * node.entries.len(), 0.0);
+        if n == 0 {
+            node.gaps.resize(own * own * node.entries.len(), 0.0);
+        }
+        if now {
+            self.refresh(t, n, t.nodes[n as usize].entries.len() - 1, (1 << own) - 1);
+        }
+    }
+
+    /// The bounds of an entry or its item have changed: its part in the values of these own actions, and in their differences at the root.
+    fn refresh(&mut self, t: &mut Tree, n: u32, e: usize, actions: u32) {
+        let (own, others) = (self.side[t.agent].n, self.side[t.agent].others);
+        let node = &mut t.nodes[n as usize];
+        let entry = &node.entries[e];
+        let item = &self.items[entry.item as usize];
+        node.open[e] = !item.done;
+        let ends = &mut node.ends[2 * own * e..2 * own * (e + 1)];
+        for a in bits(actions) {
+            let (l, u) = (&entry.lo[a * others..(a + 1) * others], &entry.up[a * others..(a + 1) * others]);
+            (ends[a], ends[own + a]) = if item.done { (mean(l, item.possible), mean(u, item.possible)) } else { (extremes(|k| l[k], item).0, extremes(|k| u[k], item).1) };
+        }
+        self.counts.looks[t.level] += (2 * others) as u64 * actions.count_ones() as u64;
+        if n > 0 || item.done {
+            return;
+        }
+        // An item that is not settled plays by one law, the same whatever the agent does, so it is charged with the worst of its possible
+        // actions for the difference, not for each value alone.
+        let gaps = &mut node.gaps[own * own * e..own * own * (e + 1)];
+        for x in 0..own {
+            for b in 0..own {
+                if x != b && (actions >> x | actions >> b) & 1 == 1 {
+                    let (l, u) = (&entry.lo[x * others..(x + 1) * others], &entry.up[b * others..(b + 1) * others]);
+                    gaps[x * own + b] = extremes(|k| l[k] - u[k], item).0;
+                    self.counts.looks[t.level] += 2 * others as u64;
+                }
+            }
+        }
     }
 
     /// The settled mass that waits at history `n` goes on through own action `a`.
@@ -567,6 +655,7 @@ impl Minds {
                 }
             }
             t.nodes[n as usize].entries[e].passed |= 1 << a;
+            t.nodes[n as usize].gone[e] |= 1 << a;
         }
         flat.sort_by_key(|x| (x.0, x.1, x.2));
         for behind in flat.chunk_by(|x, y| x.0 == y.0) {
@@ -683,6 +772,7 @@ impl Minds {
         let node = &mut t.nodes[n as usize];
         node.entries.clear();
         node.at.clear();
+        (node.gone, node.open, node.ends) = Default::default();
         let acts: Vec<Act> = node.acts.iter_mut().map(std::mem::take).collect();
         for (a, act) in acts.iter().enumerate() {
             act.kids.iter().for_each(|x| Self::leave(t, x.1, (n, a)));
@@ -793,6 +883,9 @@ impl Minds {
                     place.1.clone()
                 };
                 for n in places {
+                    if let Some(&e) = t.nodes[n as usize].at.get(&x) {
+                        self.refresh(t, n, e as usize, all);
+                    }
                     Self::mark(t, n, all);
                 }
             }
@@ -839,7 +932,10 @@ impl Minds {
             t.now += 1;
             bits(changed).for_each(|a| t.touched[a] = t.now);
             if !Self::waits(t) {
-                self.margins(t, changed);
+                let n = self.side[t.agent].n;
+                let pairs: Vec<(usize, usize)> = (0..n * n).map(|k| (k / n, k % n)).filter(|&(x, b)| x != b && (changed >> x | changed >> b) & 1 == 1).collect();
+                self.margins(t, &pairs);
+                self.conclude(t);
             }
         }
         Ok(())
@@ -864,6 +960,7 @@ impl Minds {
             }
             self.counts.glances[t.level] += mass.len() as u64 * possible.count_ones() as u64;
             t.nodes[n as usize].entries[e].mass = mass;
+            self.refresh(t, n, e, 1 << a);
         }
     }
 
@@ -979,6 +1076,7 @@ impl Minds {
             for b in 0..others {
                 entry.up[a * others + b] = if better { together[i * others + b] } else { entry.alone[a * others + b] };
             }
+            self.refresh(t, n, e, 1 << a);
         }
     }
 
@@ -987,88 +1085,83 @@ impl Minds {
         if self.config.joint {
             self.together(t, n, a);
         }
-        let (gamma, others) = (self.gamma, self.side[t.agent].others);
+        let (gamma, own) = (self.gamma, self.side[t.agent].n);
         let act = &t.nodes[n as usize].acts[a];
         let mut went = (act.reward, act.reward);
-        let (mut waiting, mut wide, mut looks) = (0.0, None, act.kids.len());
         for &(_, kid, factor) in &act.kids {
             let kid = &t.nodes[kid as usize];
             went.0 += gamma * factor * kid.lo[kid.act_lo];
             went.1 += gamma * factor * kid.up[kid.act_up];
+        }
+        self.counts.looks[t.level] += (2 * act.kids.len() + 2 * t.nodes[n as usize].entries.len()) as u64;
+        let node = &mut t.nodes[n as usize];
+        node.acts[a].went = went;
+        let (mut lo, mut up) = went;
+        for (gone, ends) in node.gone.iter().zip(node.ends.chunks_exact(2 * own)) {
+            if gone >> a & 1 == 0 {
+                lo += ends[a];
+                up += ends[own + a];
+            }
+        }
+        (node.lo[a], node.up[a]) = (lo, up);
+        if self.config.single {
+            self.widest_below(t, n, a);
+        }
+    }
+
+    /// With `single`: the widest open part at one place in the plan that begins with own action `a` at history `n`.
+    fn widest_below(&mut self, t: &mut Tree, n: u32, a: usize) {
+        let (gamma, own, others) = (self.gamma, self.side[t.agent].n, self.side[t.agent].others);
+        let (mut waiting, mut wide) = (0.0, None);
+        let node = &t.nodes[n as usize];
+        for &(_, kid, factor) in &node.acts[a].kids {
+            let kid = &t.nodes[kid as usize];
             if let Some((width, place)) = kid.acts[kid.act_up].wide {
                 widest(&mut wide, gamma * factor * width, place);
             }
         }
-        let node = &mut t.nodes[n as usize];
-        node.acts[a].went = went;
-        let (mut lo, mut up) = went;
-        for entry in &node.entries {
-            if entry.passed >> a & 1 == 1 || entry.since > NOW {
-                continue;
-            }
-            looks += 2 * others;
-            let item = &self.items[entry.item as usize];
-            let (l, u) = (&entry.lo[a * others..(a + 1) * others], &entry.up[a * others..(a + 1) * others]);
-            if item.done {
-                let (low, high) = (mean(l, item.possible), mean(u, item.possible));
-                lo += low;
-                up += high;
-                waiting += high - low;
-            } else {
-                let (low, high) = (extremes(|b| l[b], item).0, extremes(|b| u[b], item).1);
-                lo += low;
-                up += high;
-                if n > 0 && self.config.single {
-                    widest(&mut wide, high - low, Work::Item(entry.item, worst_action(|b| l[b], item)));
-                }
+        for (e, entry) in node.entries.iter().enumerate().filter(|x| node.gone[x.0] >> a & 1 == 0) {
+            let width = node.ends[2 * own * e + own + a] - node.ends[2 * own * e + a];
+            if !node.open[e] {
+                waiting += width;
+            } else if n > 0 {
+                widest(&mut wide, width, Work::Item(entry.item, worst_action(|k| entry.lo[a * others + k], &self.items[entry.item as usize])));
             }
         }
         if node.r > 1 {
             widest(&mut wide, waiting, Work::Own(n, a));
         }
-        node.acts[a].wide = wide;
-        node.lo[a] = lo;
-        node.up[a] = up;
-        self.counts.looks[t.level] += looks as u64;
+        t.nodes[n as usize].acts[a].wide = wide;
     }
 
-    /// The margins of all pairs with a plan that changed.
-    fn margins(&mut self, t: &mut Tree, changed: u32) {
-        let n = self.side[t.agent].n;
-        for x in 0..n {
-            for b in 0..n {
-                if x != b && (changed >> x | changed >> b) & 1 == 1 {
-                    self.margin(t, x, b);
+    /// The proven lower bounds on the differences of these pairs of actions at the root. What waits in the past must have been weighed for
+    /// the pair.
+    fn margins(&mut self, t: &mut Tree, pairs: &[(usize, usize)]) {
+        let (n, others, waits) = (self.side[t.agent].n, self.side[t.agent].others, Self::waits(t));
+        let node = &t.nodes[0];
+        let mut margins: Vec<f64> = pairs.iter().map(|&(x, b)| node.acts[x].went.0 - node.acts[b].went.1).collect();
+        self.counts.looks[t.level] += (node.entries.len() * pairs.len()) as u64;
+        for (e, gone) in node.gone.iter().enumerate() {
+            if node.open[e] {
+                let gaps = &node.gaps[n * n * e..n * n * (e + 1)];
+                margins.iter_mut().zip(pairs).for_each(|(margin, &(x, b))| *margin += gaps[x * n + b]);
+            } else if waits && node.entries[e].since > NOW {
+                let entry = &node.entries[e];
+                let part = if entry.passed == 0 { extremes(|k| entry.lo[others + k], &self.items[entry.item as usize]).0 } else { 0.0 };
+                margins.iter_mut().for_each(|margin| *margin += part);
+            } else {
+                let ends = &node.ends[2 * n * e..2 * n * (e + 1)];
+                for (margin, &(x, b)) in margins.iter_mut().zip(pairs) {
+                    *margin += if gone >> x & 1 == 1 { 0.0 } else { ends[x] };
+                    *margin -= if gone >> b & 1 == 1 { 0.0 } else { ends[n + b] };
                 }
             }
         }
-        self.conclude(t);
-    }
-
-    /// The proven lower bound on the difference of two actions at the root. An item that is not settled plays by one law, the same whatever
-    /// the agent does, so it is charged with the worst of its possible actions for the difference, not for each value alone.
-    fn margin(&mut self, t: &mut Tree, x: usize, b: usize) {
-        let (n, others) = (self.side[t.agent].n, self.side[t.agent].others);
-        let node = &t.nodes[0];
-        let mut margin = node.acts[x].went.0 - node.acts[b].went.1;
-        self.counts.looks[t.level] += (node.entries.len() * others) as u64;
-        for entry in &node.entries {
-            let item = &self.items[entry.item as usize];
-            if entry.since > NOW {
-                margin += if entry.passed == 0 { extremes(|k| entry.lo[others + k], item).0 } else { 0.0 };
-                continue;
+        for (margin, &(x, b)) in margins.into_iter().zip(pairs) {
+            t.latest[x * n + b] = margin;
+            if margin > t.margin[x * n + b] {
+                t.margin[x * n + b] = margin;
             }
-            let (l, u) = (&entry.lo[x * others..(x + 1) * others], &entry.up[b * others..(b + 1) * others]);
-            if item.done {
-                margin += if entry.passed >> x & 1 == 1 { 0.0 } else { mean(l, item.possible) };
-                margin -= if entry.passed >> b & 1 == 1 { 0.0 } else { mean(u, item.possible) };
-            } else {
-                margin += extremes(|k| l[k] - u[k], item).0;
-            }
-        }
-        t.latest[x * n + b] = margin;
-        if margin > t.margin[x * n + b] {
-            t.margin[x * n + b] = margin;
         }
     }
 
@@ -1121,22 +1214,20 @@ impl Minds {
 
     /// The parts of the present plan below own action `a` that are still open: settled mass that waits, and items that are not settled.
     fn walk(&self, t: &Tree, a: usize, rival: bool, open: &mut Open) {
-        let others = self.side[t.agent].others;
+        let own = self.side[t.agent].n;
         for (n, a, weight) in Self::plan(t, a, true, self.gamma) {
             let node = &t.nodes[n as usize];
             let mut waiting = 0.0;
-            for entry in &node.entries {
-                if entry.passed >> a & 1 == 1 || entry.since > NOW {
+            open.looks += node.entries.len() as u64;
+            for (e, (gone, ends)) in node.gone.iter().zip(node.ends.chunks_exact(2 * own)).enumerate() {
+                if gone >> a & 1 == 1 {
                     continue;
                 }
-                open.looks += 2 * others as u64;
-                let item = &self.items[entry.item as usize];
-                let (l, u) = (&entry.lo[a * others..(a + 1) * others], &entry.up[a * others..(a + 1) * others]);
-                if item.done {
-                    waiting += mean(u, item.possible) - mean(l, item.possible);
+                let width = ends[own + a] - ends[a];
+                if !node.open[e] {
+                    waiting += width;
                 } else if n > 0 {
-                    let threat = if rival { worst_action(|b| -u[b], item) } else { worst_action(|b| l[b], item) };
-                    open.item(entry.item, weight * (extremes(|b| u[b], item).1 - extremes(|b| l[b], item).0), threat);
+                    open.item(node.entries[e].item, weight * width, (n, e, a, rival));
                 }
             }
             if waiting > 0.0 && node.r > 1 {
@@ -1147,54 +1238,62 @@ impl Minds {
 
     /// The open parts of the difference of leader `x` and rival `b`; with `b` = None those of the value of `x` alone. What waits in the past
     /// must have been weighed for the same pair.
-    fn open_parts(&self, t: &Tree, x: usize, b: Option<usize>) -> Open {
+    fn open_parts(&self, t: &Tree, x: usize, b: Option<usize>, open: &mut Open) {
         let others = self.side[t.agent].others;
-        let mut open = Open::default();
-        for entry in &t.nodes[0].entries {
-            let item = &self.items[entry.item as usize];
-            if item.done {
-                continue;
+        let node = &t.nodes[0];
+        for (e, entry) in node.entries.iter().enumerate() {
+            if node.open[e] {
+                open.item(entry.item, self.width_at_root(t, e, x, b), (0, e, x, false));
+            } else if entry.since > NOW && entry.passed == 0 {
+                let item = &self.items[entry.item as usize];
+                let width = extremes(|k| entry.up[others + k], item).1 - extremes(|k| entry.lo[others + k], item).0;
+                open.item(entry.item, width, (0, e, x, false));
             }
-            let (width, threat) = if entry.since > NOW {
-                let (low, high) = (|k: usize| entry.lo[others + k], |k: usize| entry.up[others + k]);
-                (extremes(high, item).1 - extremes(low, item).0, worst_action(low, item))
-            } else {
-                Self::at_root(entry, item, others, x, b)
-            };
-            open.item(entry.item, width, threat);
-            open.looks += 2 * others as u64;
         }
-        self.walk(t, x, false, &mut open);
+        open.looks += node.entries.len() as u64;
+        self.walk(t, x, false, open);
         if let Some(b) = b {
-            self.walk(t, b, true, &mut open);
+            self.walk(t, b, true, open);
         }
-        open
     }
 
-    /// The width of an item that waits at the root in the difference of `x` and `b`, or in the value of `x`, and the item's action that is
-    /// worst for `x`.
-    fn at_root(entry: &Entry, item: &Item, others: usize, x: usize, b: Option<usize>) -> (f64, usize) {
-        let low = |k: usize| entry.lo[x * others + k] - b.map_or(0.0, |b| entry.up[b * others + k]);
-        let high = |k: usize| entry.up[x * others + k] - b.map_or(0.0, |b| entry.lo[b * others + k]);
-        (extremes(high, item).1 - extremes(low, item).0, worst_action(low, item))
+    /// The width of an open item that waits at the root in the difference of `x` and `b`, or in the value of `x`.
+    fn width_at_root(&self, t: &Tree, e: usize, x: usize, b: Option<usize>) -> f64 {
+        let (node, n) = (&t.nodes[0], self.side[t.agent].n);
+        match b {
+            Some(b) => -node.gaps[n * n * e + b * n + x] - node.gaps[n * n * e + x * n + b],
+            None => node.ends[2 * n * e + n + x] - node.ends[2 * n * e + x],
+        }
+    }
+
+    /// The action of an open item that is worst at one place: for the value of action `a` there, or for its rival with the value of `a`;
+    /// at the root for the difference of `a` and `b`.
+    fn threat(&self, t: &Tree, (n, e, a, rival): (u32, usize, usize, bool), b: Option<usize>) -> usize {
+        let others = self.side[t.agent].others;
+        let entry = &t.nodes[n as usize].entries[e];
+        let item = &self.items[entry.item as usize];
+        if entry.since > NOW {
+            return worst_action(|k| entry.lo[others + k], item);
+        }
+        let (l, u) = (&entry.lo[a * others..(a + 1) * others], &entry.up[a * others..(a + 1) * others]);
+        match b.filter(|_| n == 0) {
+            Some(b) => worst_action(|k| l[k] - entry.up[b * others + k], item),
+            None if rival => worst_action(|k| -u[k], item),
+            None => worst_action(|k| l[k], item),
+        }
     }
 
     /// With `single`: the widest open part at one place of these plans.
     fn widest_place(&mut self, t: &Tree, x: usize, b: Option<usize>) -> Option<(f64, Work)> {
-        let others = self.side[t.agent].others;
         let node = &t.nodes[0];
         let mut best = node.acts[x].wide;
         if let Some((width, place)) = b.and_then(|b| node.acts[b].wide) {
             widest(&mut best, width, place);
         }
-        for entry in &node.entries {
-            let item = &self.items[entry.item as usize];
-            if !item.done {
-                let (width, threat) = Self::at_root(entry, item, others, x, b);
-                widest(&mut best, width, Work::Item(entry.item, threat));
-            }
+        for (e, entry) in node.entries.iter().enumerate().filter(|x| node.open[x.0]) {
+            widest(&mut best, self.width_at_root(t, e, x, b), Work::Item(entry.item, self.threat(t, (0, e, x, false), b)));
         }
-        self.counts.looks[t.level] += (2 * node.entries.len() * others) as u64;
+        self.counts.looks[t.level] += node.entries.len() as u64;
         best
     }
 
@@ -1239,18 +1338,23 @@ impl Minds {
                     None => continue,
                 }
             }
-            let open = self.open_parts(t, x, b);
-            self.counts.looks[t.level] += open.looks;
+            let mut open = std::mem::take(&mut self.open);
+            open.clear();
+            self.open_parts(t, x, b, &mut open);
+            self.counts.looks[t.level] += std::mem::take(&mut open.looks);
             let own = argmax(open.own.values().copied()).map(|k| open.own.get_index(k).unwrap()).filter(|o| *o.1 > narrow);
-            let item = argmax(open.items.values().map(|m| m.0)).map(|k| open.items.get_index(k).unwrap()).filter(|m| m.1.0 > narrow);
-            match (own, item) {
-                (None, None) => continue,
-                (Some((&(n, a), _)), None) => return vec![Work::Own(n, a)],
-                (Some((&(n, a), &width)), Some(item)) if self.config.own_first || width >= item.1.0 => return vec![Work::Own(n, a)],
-                (_, Some(item)) if self.config.half => {
-                    return open.items.iter().filter(|m| m.1.0 >= 0.5 * item.1.0).map(|(&x, m)| Work::Item(x, m.1)).collect();
-                }
-                (_, Some((&x, m))) => return vec![Work::Item(x, m.1)],
+            let item = argmax(open.items.iter().map(|m| m.width)).map(|k| &open.items[k]).filter(|m| m.width > narrow);
+            let on = |m: &OpenItem| Work::Item(m.item, self.threat(t, (m.widest.1, m.widest.2, m.widest.3, m.widest.4), b));
+            let work = match (own, item) {
+                (None, None) => Vec::new(),
+                (Some((&(n, a), _)), None) => vec![Work::Own(n, a)],
+                (Some((&(n, a), &width)), Some(item)) if self.config.own_first || width >= item.width => vec![Work::Own(n, a)],
+                (_, Some(item)) if self.config.half => open.items.iter().filter(|m| m.width >= 0.5 * item.width).map(on).collect(),
+                (_, Some(item)) => vec![on(item)],
+            };
+            self.open = open;
+            if !work.is_empty() {
+                return work;
             }
         }
         Vec::new()
@@ -1258,19 +1362,15 @@ impl Minds {
 
     /// With `branch`: at every history the widest of the mass that waits, the items and the histories below, until it is no history.
     fn follow(&self, t: &Tree, n: u32, a: usize, weight: f64, narrow: f64) -> Option<Work> {
-        let others = self.side[t.agent].others;
+        let own = self.side[t.agent].n;
         let node = &t.nodes[n as usize];
         let (mut waiting, mut best, mut work, mut down) = (0.0, narrow, None, None);
-        for entry in node.entries.iter().filter(|e| e.passed >> a & 1 == 0) {
-            let item = &self.items[entry.item as usize];
-            let (l, u) = (&entry.lo[a * others..(a + 1) * others], &entry.up[a * others..(a + 1) * others]);
-            if item.done {
-                waiting += weight * (mean(u, item.possible) - mean(l, item.possible));
-                continue;
-            }
-            let width = weight * (extremes(|b| u[b], item).1 - extremes(|b| l[b], item).0);
-            if width > best {
-                (best, work) = (width, Some(Work::Item(entry.item, worst_action(|b| l[b], item))));
+        for (e, entry) in node.entries.iter().enumerate().filter(|x| node.gone[x.0] >> a & 1 == 0) {
+            let width = weight * (node.ends[2 * own * e + own + a] - node.ends[2 * own * e + a]);
+            if !node.open[e] {
+                waiting += width;
+            } else if width > best {
+                (best, work) = (width, Some(Work::Item(entry.item, self.threat(t, (n, e, a, false), None))));
             }
         }
         if waiting > best && node.r > 1 {
@@ -1314,6 +1414,7 @@ impl Minds {
                 work = unseen;
             }
         }
+        t.again = work.iter().all(|part| matches!(part, Work::Item(..))).then(|| (self.epoch, work.clone()));
         for part in work {
             match part {
                 Work::Flow(n, e, a) => self.flow(t, n, e, a),
@@ -1330,6 +1431,10 @@ impl Minds {
 
     /// One round. True if the search is finished.
     pub fn step(&mut self, t: &mut Tree, one: bool, top: bool, threat: Option<usize>) -> Result<bool, Error> {
+        if let Some((_, work)) = t.again.take_if(|again| again.0 == self.epoch) {
+            self.counts.rounds[t.level] += 1;
+            return self.work(t, work, &[], one);
+        }
         self.settle(t)?;
         self.freshen(t, one);
         if Self::finished(t, one) {
@@ -1354,6 +1459,8 @@ impl Minds {
                         if self.work(t, work, std::slice::from_ref(plan), one)? {
                             return Ok(true);
                         }
+                        // Only a round with one choice, made without a word from above, can be repeated as it is.
+                        t.again.take_if(|_| matches!(order, Order::Both | Order::Threat));
                     }
                 }
             }
@@ -1392,6 +1499,7 @@ impl Minds {
     pub fn kids_of(&mut self, x: u32, a: usize) -> Result<Vec<(u32, u32)>, Error> {
         let Kind::Tree(tree) = &mut self.items[x as usize].kind else { panic!("a model with a search over histories") };
         let mut t = tree.take().expect("a model does not occur inside itself");
+        t.again = None;
         while !self.config.open_past
             && let Some(e) = t.nodes[0].entries.iter().find(|e| e.passed != u32::MAX && !self.items[e.item as usize].done)
         {

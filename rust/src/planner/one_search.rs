@@ -226,6 +226,8 @@ pub struct Minds {
     pub counts: Counts,
     /// Counts the changes of any item.
     epoch: u64,
+    /// The room in which the open parts of a round are gathered.
+    open: tree::Open,
     /// By agent: what rounding can explain in a margin, and the width up to which a part is left alone while there is a wider one.
     rounding: [f64; 2],
     narrow: [f64; 2],
@@ -259,6 +261,7 @@ impl Minds {
             config,
             counts: Counts::default(),
             epoch: 0,
+            open: tree::Open::default(),
             rounding,
             narrow: [TIE_TOLERANCE * 1e-3; 2],
             largest: largest.map(|x| max(1.0, x)),
