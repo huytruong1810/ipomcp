@@ -2,14 +2,14 @@
 //! belief, for every model and every number of steps to go, so no belief is updated twice by the same action, and what one model's search
 //! learns below a belief holds for every model that reaches it.
 
-use std::cell::Cell;
 use std::rc::Rc;
 
 use rustc_hash::FxHashMap;
 
 use super::{bits, quantized, undecided, Config, Counts, Order, Side, Verdict, SAME};
 use crate::belief::Error;
-use crate::num::argmax;
+use crate::exact::TIE_TOLERANCE;
+use crate::num::{argmax, max, min};
 
 mod shared;
 
@@ -40,20 +40,75 @@ struct Point {
     /// The width of the widest single action that is not opened yet in the plan that begins with each own action, weighted by the
     /// probability and the discount with which it enters the interval here.
     wide: Box<[f64]>,
-    /// (following point, probability) below every action that is opened here.
-    below: Box<[Option<Rc<[(u32, f64)]>>]>,
-    /// (point, its action) above.
-    above: Vec<(u32, u8)>,
-    /// The action with the largest upper value; and the interval of the value with the widest single open action in the plan that begins with it.
-    best: usize,
-    summary: (f64, f64, f64),
+    /// What is below every action that is opened here.
+    below: Box<[Option<Box<Below>>]>,
+    /// Actions below which something was opened since their intervals were worked out. Most changes below a belief are made for other models:
+    /// an interval is worked out again when it is read, not when it is out of date.
+    stale: u32,
+    /// How often the intervals here have changed, and (point, its action) above that have read them since the last change.
+    version: u32,
+    readers: Vec<(u32, u8)>,
+    /// The two largest lower and upper values, and the width of the widest single open action in the plan that begins with the largest upper value.
+    low: Top,
+    high: Top,
+    widest: f64,
+}
+
+struct Below {
+    /// (following point, probability)
+    to: Rc<[(u32, f64)]>,
+    /// The version of each that was read last.
+    read: Box<[u32]>,
+}
+
+/// The two largest of several values, and the place of the first of the largest ones.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) struct Top {
+    first: f64,
+    second: f64,
+    at: usize,
+}
+
+impl Top {
+    pub(super) fn of(values: &[f64]) -> Top {
+        let mut top = Top { first: f64::NEG_INFINITY, second: f64::NEG_INFINITY, at: 0 };
+        for (k, &x) in values.iter().enumerate() {
+            if x > top.first {
+                (top.second, top.first, top.at) = (top.first, x, k);
+            } else if x > top.second {
+                top.second = x;
+            }
+        }
+        top
+    }
+
+    /// The largest value but that at place `k`.
+    fn but(&self, k: usize) -> f64 {
+        if k == self.at { self.second } else { self.first }
+    }
+}
+
+/// `super::verdict` for the margins lo(x) - up(b). Rounding a difference keeps the order of differences, so the largest end of the other actions
+/// decides for all of them.
+pub(super) fn verdict_by_ends(lo: &[f64], up: &[f64], low: Top, high: Top, rounding: f64) -> Verdict {
+    let wide = TIE_TOLERANCE * max(max(1.0, low.first.abs()), high.first.abs());
+    let tight = if low.first <= 0.0 && 0.0 <= high.first { TIE_TOLERANCE } else { TIE_TOLERANCE * max(1.0, min(low.first.abs(), high.first.abs())) };
+    let possible = (0..lo.len()).filter(|&a| low.but(a) - up[a] <= wide + rounding).fold(0, |m, a| m | 1 << a);
+    let certain = bits(possible).filter(|&a| lo[a] - high.but(a) >= rounding - tight).fold(0, |m, a| m | 1 << a);
+    Verdict { possible, certain: if possible.is_power_of_two() { possible } else { certain } }
 }
 
 impl Point {
     fn sum_up(&mut self) {
-        self.best = argmax(self.up.iter().copied()).unwrap();
-        self.summary = (self.lo[argmax(self.lo.iter().copied()).unwrap()], self.up[self.best], self.wide[self.best]);
+        (self.low, self.high) = (Top::of(&self.lo), Top::of(&self.up));
+        self.widest = self.wide[self.high.at];
     }
+
+    /// The interval of the value, and the width of the widest single open action.
+    fn summary(&self) -> (f64, f64, f64) {
+        (self.low.first, self.high.first, self.widest)
+    }
+
     /// Two more bounds on the value of action `a`. Both intervals hold the value: keep what is known, but never let rounding cross the ends.
     fn learn(&mut self, a: usize, lo: f64, up: f64) {
         let mut lo = if lo > self.lo[a] { lo } else { self.lo[a] };
@@ -72,8 +127,6 @@ pub struct Floor {
     index: FxHashMap<Box<[(u32, u64)]>, Vec<u32>>,
     points: Vec<Point>,
     at: FxHashMap<(u32, usize), u32>,
-    /// The points without anything above them whose intervals changed since `news` was read: the roots of models.
-    changed: Vec<u32>,
     /// `Config::reuse`.
     reuse: bool,
     /// With `Config::shared`.
@@ -83,7 +136,7 @@ pub struct Floor {
 impl Floor {
     pub fn new(config: &Config) -> Floor {
         let (reuse, shared) = (config.share && config.reuse, config.shared.then(Box::default));
-        Floor { beliefs: Vec::new(), index: FxHashMap::default(), points: Vec::new(), at: FxHashMap::default(), changed: Vec::new(), reuse, shared }
+        Floor { beliefs: Vec::new(), index: FxHashMap::default(), points: Vec::new(), at: FxHashMap::default(), reuse, shared }
     }
 
     fn fresh(&mut self, support: Vec<(u32, f64)>, n: usize) -> u32 {
@@ -192,9 +245,10 @@ impl Floor {
             // A model: from now on it can ask the solved ones.
             shared.begin(id, &up);
         }
-        let below = vec![None; n].into_boxed_slice();
-        self.points.push(Point { belief, r, lo: lo.into(), up: up.into(), wide, below, above: Vec::new(), best: 0, summary: (0.0, 0.0, 0.0) });
+        let (below, none) = ((0..n).map(|_| None).collect(), Top::of(&[]));
+        self.points.push(Point { belief, r, lo: lo.into(), up: up.into(), wide, below, stale: 0, version: 1, readers: Vec::new(), low: none, high: none, widest: 0.0 });
         self.points[id as usize].sum_up();
+        counts.reads[1] += 2 * n as u64;
         self.at.insert((belief, r), id);
         if self.reuse && r > 1 {
             for a in 0..n {
@@ -210,12 +264,13 @@ impl Floor {
     fn link(&mut self, side: &mut Side, counts: &mut Counts, point: u32, a: usize) {
         let (belief, r) = (self.points[point as usize].belief, self.points[point as usize].r);
         let opening = self.beliefs[belief as usize].opened[a].clone().expect("a known update");
-        let below: Vec<(u32, f64)> = opening.following.iter().map(|&(b, w)| (self.point(side, counts, b, r - 1), w)).collect();
-        for &(q, _) in &below {
-            self.points[q as usize].above.push((point, a as u8));
-        }
-        self.points[point as usize].below[a] = Some(below.into());
+        let to: Rc<[(u32, f64)]> = opening.following.iter().map(|&(b, w)| (self.point(side, counts, b, r - 1), w)).collect();
+        self.points[point as usize].below[a] = Some(Box::new(Below { read: vec![0; to.len()].into(), to }));
+        let before = self.points[point as usize].summary();
         self.renew(side.gamma, counts, point, a);
+        if self.points[point as usize].summary() != before {
+            self.changed(counts, point);
+        }
     }
 
     /// With `reuse`: action `a` is opened wherever this belief occurs, for every number of steps to go.
@@ -228,20 +283,16 @@ impl Floor {
                 && self.points[point as usize].below[a].is_none()
             {
                 self.link(side, counts, point, a);
-                self.carry(side.gamma, counts, point);
             }
         }
     }
 
-    pub fn verdict(&self, counts: &mut Counts, point: u32, rounding: f64) -> Verdict {
-        let (p, read) = (&self.points[point as usize], Cell::new(0));
-        let margin = |x: usize, b: usize| {
-            read.set(read.get() + 2);
-            p.lo[x] - p.up[b]
-        };
-        let v = super::verdict(p.lo.len(), margin, p.summary.0, p.summary.1, rounding);
-        counts.reads[1] += read.get();
-        v
+    /// The verdict of all that is known at `point` now.
+    pub fn verdict(&mut self, gamma: f64, counts: &mut Counts, point: u32, rounding: f64) -> Verdict {
+        self.refresh(gamma, counts, point);
+        let p = &self.points[point as usize];
+        counts.reads[1] += 2 * p.lo.len() as u64;
+        verdict_by_ends(&p.lo, &p.up, p.low, p.high, rounding)
     }
 
     /// The lower and the upper value of every action.
@@ -258,52 +309,48 @@ impl Floor {
         [self.beliefs.len(), atoms, updates, self.points.len(), opened]
     }
 
-    /// The roots of models whose intervals changed since this was asked last.
-    pub fn news(&mut self) -> Vec<u32> {
-        std::mem::take(&mut self.changed)
+    /// Brings the intervals at `point` up to date with all that was opened below it. True if something was.
+    pub fn refresh(&mut self, gamma: f64, counts: &mut Counts, point: u32) -> bool {
+        let stale = std::mem::take(&mut self.points[point as usize].stale);
+        bits(stale).for_each(|a| self.renew(gamma, counts, point, a));
+        stale != 0
     }
 
     /// The interval of action `a` from the points below it, and its widest open action.
     fn renew(&mut self, gamma: f64, counts: &mut Counts, point: u32, a: usize) {
-        let p = &self.points[point as usize];
-        let below = p.below[a].clone().expect("an opened action");
-        let reward = self.beliefs[p.belief as usize].opened[a].as_ref().unwrap().reward;
+        let to = self.points[point as usize].below[a].as_ref().expect("an opened action").to.clone();
+        let reward = self.beliefs[self.points[point as usize].belief as usize].opened[a].as_ref().unwrap().reward;
         let (mut lo, mut up, mut wide) = (reward, reward, 0.0);
-        for &(q, w) in below.iter() {
-            let q = self.points[q as usize].summary;
+        for (k, &(q, w)) in to.iter().enumerate() {
+            self.refresh(gamma, counts, q);
+            let version = self.points[q as usize].version;
+            let read = &mut self.points[point as usize].below[a].as_mut().unwrap().read[k];
+            if std::mem::replace(read, version) != version {
+                self.points[q as usize].readers.push((point, a as u8));
+            }
+            let q = self.points[q as usize].summary();
             lo += gamma * w * q.0;
             up += gamma * w * q.1;
             wide = if gamma * w * q.2 > wide { gamma * w * q.2 } else { wide };
         }
         let p = &mut self.points[point as usize];
-        counts.reads[1] += (3 * below.len() + 2 * p.lo.len()) as u64;
+        counts.reads[1] += (4 * to.len() + 2 * p.lo.len()) as u64;
         p.wide[a] = wide;
         p.learn(a, lo, up);
     }
 
-    /// Carries a change of the interval of `point` to everything above it.
-    fn carry(&mut self, gamma: f64, counts: &mut Counts, point: u32) {
-        let mut level = vec![point];
-        while !level.is_empty() {
-            let mut next: Vec<(u32, u8)> = Vec::new();
-            for &q in &level {
-                let above = &self.points[q as usize].above;
-                if above.is_empty() {
-                    self.changed.push(q);
-                }
-                next.extend(above);
-            }
-            counts.reads[1] += next.len() as u64;
-            next.sort_unstable();
-            next.dedup();
-            level.clear();
-            for (p, a) in next {
-                let before = self.points[p as usize].summary;
-                self.renew(gamma, counts, p, a as usize);
-                // A root is read action by action, any other point by its summary.
-                let point = &self.points[p as usize];
-                if (point.above.is_empty() || point.summary != before) && level.last() != Some(&p) {
-                    level.push(p);
+    /// The intervals at `point` are others now: whatever has read them is out of date, and so is what has read that.
+    fn changed(&mut self, counts: &mut Counts, point: u32) {
+        let mut changed = vec![point];
+        while let Some(q) = changed.pop() {
+            let q = &mut self.points[q as usize];
+            q.version += 1;
+            let readers = std::mem::take(&mut q.readers);
+            counts.reads[1] += readers.len() as u64;
+            for (p, a) in readers {
+                let stale = &mut self.points[p as usize].stale;
+                if std::mem::replace(stale, *stale | 1 << a) == 0 {
+                    changed.push(p);
                 }
             }
         }
@@ -317,7 +364,7 @@ impl Floor {
         for narrow in [narrow, 0.0] {
             let opened = self.widest(side, counts, config, narrow, rounding, point, possible, threat);
             if opened > 0 {
-                return Ok((self.verdict(counts, point, rounding), opened));
+                return Ok((self.verdict(side.gamma, counts, point, rounding), opened));
             }
         }
         Err(undecided())
@@ -326,6 +373,7 @@ impl Floor {
     /// Opens the widest action below the root's action that is next in the order, below several of them with `Order::Both`. How many.
     #[allow(clippy::too_many_arguments)]
     fn widest(&mut self, side: &mut Side, counts: &mut Counts, config: &Config, narrow: f64, rounding: f64, point: u32, possible: u32, threat: Option<usize>) -> u64 {
+        self.refresh(side.gamma, counts, point);
         let p = &self.points[point as usize];
         // Every action that may be best and is not closed, the largest upper value first.
         counts.reads[1] += 2 * side.n as u64;
@@ -353,7 +401,7 @@ impl Floor {
             if self.step(side, counts, config, narrow, point, a) {
                 opened += 1;
                 if steps > 1 {
-                    let v = self.verdict(counts, point, rounding);
+                    let v = self.verdict(side.gamma, counts, point, rounding);
                     if v.possible == v.certain {
                         break;
                     }
@@ -366,20 +414,22 @@ impl Floor {
     /// Opens one action in the plan that begins with action `a`: the widest single one, or with `branch` the one that is met by following
     /// the widest history. False if nothing in the plan is wide enough.
     fn step(&mut self, side: &mut Side, counts: &mut Counts, config: &Config, narrow: f64, point: u32, a: usize) -> bool {
+        // Then everything below it is up to date as well.
+        self.refresh(side.gamma, counts, point);
         let (mut point, mut a, mut weight) = (point, a, 1.0);
         while let Some(below) = &self.points[point as usize].below[a] {
             let width = |q: u32| {
-                let (lo, up, wide) = self.points[q as usize].summary;
+                let (lo, up, wide) = self.points[q as usize].summary();
                 if config.branch { up - lo } else { wide }
             };
-            counts.reads[1] += 2 * below.len() as u64;
-            let k = argmax(below.iter().map(|&(q, w)| w * width(q))).expect("a following belief");
-            let (q, w) = below[k];
+            counts.reads[1] += 2 * below.to.len() as u64;
+            let k = argmax(below.to.iter().map(|&(q, w)| w * width(q))).expect("a following belief");
+            let (q, w) = below.to[k];
             weight *= side.gamma * w;
             if weight * width(q) <= narrow {
                 return false;
             }
-            (point, a) = (q, self.points[q as usize].best);
+            (point, a) = (q, self.points[q as usize].high.at);
         }
         let (belief, r) = (self.points[point as usize].belief, self.points[point as usize].r);
         if r == 1 || weight * (self.points[point as usize].up[a] - self.points[point as usize].lo[a]) <= narrow {
@@ -389,7 +439,6 @@ impl Floor {
         counts.opened[1] += 1;
         // Opening it here may have made this point itself anew below; it is not joined yet, since a belief never follows itself with r steps.
         self.link(side, counts, point, a);
-        self.carry(side.gamma, counts, point);
         self.spread(side, counts, belief, a);
         true
     }

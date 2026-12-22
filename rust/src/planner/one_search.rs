@@ -248,8 +248,6 @@ pub struct Minds {
     pub items: Vec<Item>,
     /// Items by content: level 1 by belief of the graph, above by (agent, level, atoms).
     points: [FxHashMap<u32, u32>; 2],
-    /// Level-1 items by the point where their search begins.
-    roots: [FxHashMap<u32, u32>; 2],
     trees: FxHashMap<(usize, usize, Box<[(u32, u32, u64)]>), Vec<(u32, Rc<[Atom]>)>>,
     random: [u32; 2],
     side: [Side; 2],
@@ -289,7 +287,6 @@ impl Minds {
             gamma,
             items: Vec::new(),
             points: Default::default(),
-            roots: Default::default(),
             trees: FxHashMap::default(),
             random: [0; 2],
             side: [Side::new(physics, 0, gamma, horizon), Side::new(physics, 1, gamma, horizon)],
@@ -398,10 +395,9 @@ impl Minds {
             return item;
         }
         let point = self.floor[agent].point(&mut self.side[agent], &mut self.counts, belief, self.horizon);
-        let v = self.floor[agent].verdict(&mut self.counts, point, self.rounding[agent]);
+        let v = self.floor[agent].verdict(self.gamma, &mut self.counts, point, self.rounding[agent]);
         let item = self.add(agent, 1, v, Kind::Point { belief, point });
         self.points[agent].insert(belief, item);
-        self.roots[agent].insert(point, item);
         self.ask(item);
         item
     }
@@ -447,7 +443,7 @@ impl Minds {
     /// One step inside an item. Its set of possible actions can only shrink. `threat`: the action that would hurt the plan above most.
     pub fn narrow(&mut self, x: u32, threat: Option<usize>) -> Result<(), Error> {
         self.allowed()?;
-        if self.ask(x) {
+        if self.look(x) || self.ask(x) {
             return Ok(());
         }
         let item = &mut self.items[x as usize];
@@ -481,19 +477,21 @@ impl Minds {
         {
             self.floor[agent].keep(&mut self.side[agent], &mut self.counts, &self.config, self.narrow[agent], point);
         }
-        self.hear(agent);
         Ok(())
     }
 
-    /// What was opened for one model of level 1 may have settled others.
-    fn hear(&mut self, agent: usize) {
-        for point in self.floor[agent].news() {
-            let x = self.roots[agent][&point];
-            if !self.items[x as usize].done {
-                let v = self.floor[agent].verdict(&mut self.counts, point, self.rounding[agent]);
-                self.learn(x, v);
-            }
+    /// What was opened for other models since this one was looked at last says something about it as well. True if its set of possible actions
+    /// has changed. Models are looked at when they are met and before any work is done inside them.
+    fn look(&mut self, x: u32) -> bool {
+        let item = &self.items[x as usize];
+        let (agent, version) = (item.agent, item.version);
+        let Kind::Point { point, .. } = item.kind else { return false };
+        if item.done || !self.floor[agent].refresh(self.gamma, &mut self.counts, point) {
+            return false;
         }
+        let v = self.floor[agent].verdict(self.gamma, &mut self.counts, point, self.rounding[agent]);
+        self.learn(x, v);
+        self.items[x as usize].version != version
     }
 
     fn learn(&mut self, x: u32, v: Verdict) {
@@ -527,6 +525,7 @@ impl Minds {
     /// The item after its own action and private observation.
     pub fn advance(&mut self, x: u32, action: usize, observation: u32) -> Result<u32, Error> {
         if let Some(&next) = self.items[x as usize].next.get(&(action, observation)) {
+            self.look(next);
             return Ok(next);
         }
         let (agent, level) = (self.items[x as usize].agent, self.items[x as usize].level);
@@ -534,7 +533,6 @@ impl Minds {
             Kind::Random => return Ok(x),
             &Kind::Point { belief, .. } => {
                 let after = self.floor[agent].after(&mut self.side[agent], &mut self.counts, self.config.share, belief, action, observation);
-                self.hear(agent);
                 after.into_iter().map(|(o, belief)| (o, self.point_item_at(agent, belief))).collect()
             }
             Kind::Tree(_) => self.kids_of(x, action)?,

@@ -532,6 +532,28 @@ fn wrong_sums_prove_nothing() {
     std::thread::Builder::new().stack_size(256 << 20).spawn(run).unwrap().join().unwrap();
 }
 
+/// The verdict from the ends of the intervals is that of all margins, ties and values at the thresholds included.
+#[test]
+fn two_forms_of_the_verdict() {
+    let mut rng = PyRandom::from_int(7);
+    let mut kinds = [0; 3];
+    for _ in 0..400_000 {
+        let n = 1 + rng.choice(6);
+        let scale = [1e-3, 1.0, 100.0][rng.choice(3)];
+        let steps = [0.0, 0.0, 0.0, 1e-9, -1e-9, 1e-9 * scale, 1.1e-9, 5e-10, 1e-13, scale, -scale, 0.3 * scale];
+        let mut value = || scale * rng.choice(3) as f64 - scale + steps[rng.choice(12)] + steps[rng.choice(12)];
+        let ends: Vec<(f64, f64)> = (0..n).map(|_| (value(), value())).map(|(x, y)| if x < y { (x, y) } else { (y, x) }).collect();
+        let (lo, up): (Vec<f64>, Vec<f64>) = ends.into_iter().unzip();
+        let best = |x: &[f64]| x.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        for rounding in [0.0, 1e-13, 3e-10] {
+            let whole = verdict(n, |x, b| lo[x] - up[b], best(&lo), best(&up), rounding);
+            assert_eq!(floor::verdict_by_ends(&lo, &up, floor::Top::of(&lo), floor::Top::of(&up), rounding), whole, "{lo:?} {up:?} {rounding}");
+            kinds[(whole.certain != 0) as usize + (whole.certain == whole.possible) as usize] += 1;
+        }
+    }
+    assert!(kinds.iter().all(|&k| k > 10_000), "{kinds:?}");
+}
+
 /// The default from i's exact belief: its counts as they are without the order of the work in an open past (`Minds::past_first`). (Work, rounds,
 /// histories, models worked on) by problem.
 #[test]
