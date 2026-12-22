@@ -3,11 +3,13 @@
 //!
 //! `ONE_SEARCH_CHECK="DOMAIN LEVEL HORIZON STEPS SEEDS;..."` (SEEDS as FIRST-LAST) runs other problems with `cargo test ... more_problems`.
 
+use std::collections::HashSet;
+
 use super::command::{known_digests, refuse_known};
 use super::*;
 use crate::num::argmax;
 use crate::belief::{self, Ctx};
-use crate::domains::{Joint, Native};
+use crate::domains::{pe_goals, Joint, Native, PursuitEvasion, RunnerChaser, Tiger, Uav, PE_BLOCKED, PE_CHASER_STARTS, PE_RUNNER_STARTS};
 use crate::exact::{build, Exact, REFERENCE_BRANCHES};
 use crate::planner::variants;
 use crate::pyval::V;
@@ -104,10 +106,45 @@ impl Native for Small {
     }
 }
 
-/// A variant of a domain, or with "small" the small domain of this seed.
+/// A variant of `variants::physics`; "small", a domain made at random; or "any-..." for a domain of the study with sensors, rewards or starts
+/// drawn by the seed.
 fn physics_of(domain: &str, seed: u64) -> Rc<dyn Physics> {
+    let mut rng = PyRandom::from_text(&format!("one-search/{domain}/{seed}"));
+    let mut between = |lo: f64, hi: f64| lo + (hi - lo) * rng.random();
+    let name = format!("{domain}-{seed}");
+    fn tables<D: Native + 'static>(domain: D, name: &str) -> Rc<dyn Physics> {
+        Rc::new(crate::physics::Tables::new(domain, name))
+    }
     match domain {
-        "small" => Rc::new(crate::physics::Tables::new(Small::new(seed), &format!("small-{seed}"))),
+        "small" => tables(Small::new(seed), &name),
+        "any-tiger" => {
+            let growl = [between(0.55, 0.97), between(0.55, 0.97)];
+            tables(Tiger { growl, creak: between(0.4, 0.97), solo_penalty: between(0.0, 10.0).round(), ..Tiger::joint(between(5.0, 60.0).round()) }, &name)
+        }
+        "any-uav" => {
+            let (uav_accuracy, target_accuracy) = (between(0.4, 0.97), between(0.4, 0.97));
+            let (spot_reward, step_cost, cell) = (between(10.0, 100.0).round(), between(0.0, 10.0).round(), between(0.0, 9.0) as i64);
+            tables(Uav { start: (cell / 3, cell % 3), uav_accuracy, target_accuracy, spot_reward, step_cost, ..Uav::default() }, &name)
+        }
+        "any-rc" => loop {
+            let made = RunnerChaser::new(["cap3", "cap4", "cap7"][between(0.0, 3.0) as usize]).unwrap();
+            let cells = (made.height * made.width) as f64;
+            let start = (between(0.0, cells) as i64, between(0.0, cells) as i64);
+            let free = |cell: &i64| !made.blocked.contains(cell) && !made.safe.contains(cell);
+            if start != made.start && start.0 != start.1 && free(&start.0) && free(&start.1) {
+                let name = format!("{domain}-{}-{}-{}", made.layout, start.0, start.1);
+                break tables(RunnerChaser { start, ..made }, &name);
+            }
+        },
+        "any-pe" => loop {
+            let (runner, chaser_start) = (PE_RUNNER_STARTS[between(0.0, 6.0) as usize], between(0.0, 64.0) as i64);
+            // Never the study's own starts.
+            if chaser_start != runner && !PE_BLOCKED.contains(&chaser_start) && !PE_CHASER_STARTS.contains(&chaser_start) {
+                let goals = pe_goals(runner).iter().copied().filter(|&g| g != chaser_start).collect();
+                let name = format!("{domain}-{runner}-{chaser_start}");
+                break tables(PursuitEvasion { chaser_start, goals, ..PursuitEvasion::new(runner, PE_CHASER_STARTS[0]).unwrap() }, &name);
+            }
+        },
         _ => variants::physics(domain).unwrap(),
     }
 }
@@ -174,17 +211,17 @@ impl Judge {
             let model = match &item.kind {
                 Kind::Random => belief::model(&belief::frame(item.agent, 0, &self.physics), None),
                 Kind::Cell(_) => unreachable!("cells have tests of their own"),
-                Kind::Point { belief, .. } => {
+                Kind::Point { belief, .. } | Kind::Met(Met::Belief(belief)) => {
                     let random = self.items[minds.random[1 - item.agent] as usize].0.clone();
                     let support = minds.floor[item.agent].support(*belief);
                     self.model(item.agent, 1, support.iter().map(|&(s, p)| (s, random.clone(), p)))
                 }
-                Kind::Tree(_) if item.after.is_some() => {
+                Kind::Tree(_) | Kind::Met(_) if item.after.is_some() => {
                     let (before, action, observation) = item.after.unwrap();
                     let before = self.items[before as usize].0.clone();
                     belief::advance(&mut self.exact, &before, action, observation, Some(false)).map_err(|e| e.to_string())?
                 }
-                Kind::Tree(_) => {
+                Kind::Tree(_) | Kind::Met(_) => {
                     let atoms = minds.trees.values().flatten().find(|found| found.0 == x).expect("the atoms of an item").1.clone();
                     self.model(item.agent, item.level, atoms.iter().map(|&(s, m, w)| (s, self.items[m as usize].0.clone(), w)))
                 }
@@ -256,7 +293,7 @@ impl Judge {
         for (k, x) in minds.items.iter().enumerate() {
             match &x.kind {
                 Kind::Tree(Some(inner)) if minds.skew == 0.0 => self.check_tree(inner)?,
-                Kind::Random | Kind::Tree(_) | Kind::Cell(_) => {}
+                Kind::Random | Kind::Tree(_) | Kind::Met(_) | Kind::Cell(_) => {}
                 Kind::Point { point, .. } => {
                     let q = self.exact.q_values(&self.items[k].0, minds.horizon).map_err(|e| e.to_string())?;
                     let (lo, up) = minds.floor[x.agent].interval(*point);
@@ -377,6 +414,14 @@ fn examine_with(physics: &Rc<dyn Physics>, horizon: usize, case: &Case, config: 
         return Err("the whole set was asked for".into());
     }
     judge.check_histories(&minds, &tree)?;
+    for level in 1..LEVELS {
+        // Whatever was not looked at may still do everything.
+        let unseen = minds.items.iter().filter(|x| x.level == level && matches!(x.kind, Kind::Met(_)));
+        let (count, untouched) = unseen.fold((0, true), |(k, all), x| (k + 1, all && x.version == 0 && x.possible.count_ones() as usize == minds.side[x.agent].n));
+        if !untouched || count + minds.counts.looked[level] != minds.counts.met[level] || (count > 0 && config.eager) {
+            return Err(format!("level {level}: {count} models were not looked at, {} were, {} were met", minds.counts.looked[level], minds.counts.met[level]));
+        }
+    }
     for agent in 0..2 {
         minds.floor[agent].check_plans(&mut minds.side[agent])?;
     }
@@ -408,6 +453,7 @@ fn settings() -> Vec<Config> {
                 branch: (k + 2 * j) % 4 == 3,
                 single: (2 * k + j) % 4 == 1,
                 settle_first: k == 2 && j == 2,
+                eager: (k + j) % 2 == 0 && k != 1,
                 share: k != 2 || j == 0,
                 shared: (k != 2 || j == 0) && (k + j) % 2 == 0,
                 merge: j != k,
@@ -422,12 +468,18 @@ fn settings() -> Vec<Config> {
     out
 }
 
-fn examine_all(domain: &str, level: usize, horizon: usize, steps: usize, seeds: impl Iterator<Item = u64>) -> (u64, u64, Vec<String>) {
+/// `met`: the problems so far, since two seeds may lead to the same one. Those of the list `ONE_SEARCH_KNOWN` are left out.
+fn examine_all(domain: &str, level: usize, horizon: usize, steps: usize, seeds: impl Iterator<Item = u64>, met: &mut HashSet<String>) -> (u64, u64, Vec<String>) {
     let (settings, mut problems, mut rounds, mut wrong) = (settings(), 0, 0, Vec::new());
+    let known = std::env::var("ONE_SEARCH_KNOWN").map_or(HashSet::new(), |x| known_digests(&std::fs::read_to_string(x).unwrap()).unwrap());
     for seed in seeds {
         belief::reset();
         let physics = physics_of(domain, seed);
         let Some(case) = played(&physics, level, horizon, steps, seed) else { continue };
+        let digest = belief::digest_of(case.model.belief.as_ref().unwrap()).to_string();
+        if known.contains(&digest) || !met.insert(format!("{} {level} {horizon} {digest}", physics.name())) {
+            continue;
+        }
         // From level 3 on a model may meet an observation that it holds impossible: then the exact solver has no value either.
         if let Err(Error::Unsupported(_)) = Exact::new(physics.clone(), horizon, GAMMA, REFERENCE_BRANCHES, usize::MAX).q_values(&case.model, horizon) {
             assert!(level > 2, "{domain} level {level} seed {seed}: no exact value");
@@ -437,9 +489,12 @@ fn examine_all(domain: &str, level: usize, horizon: usize, steps: usize, seeds: 
         // The default on every problem, one of the others in turn, and one of them from the start of the game with the past open.
         let other = &settings[1 + (seed as usize + steps + level) % (settings.len() - 1)];
         let open = Config { open_past: true, ..settings[(seed as usize + 2 * steps + level) % settings.len()].clone() };
-        // And the control in its strongest form.
-        let control = Config { settle_first: true, shared: true, ..Config::default() };
-        for (config, from_start) in [(&settings[0], false), (other, seed % 2 == 0), (&open, true), (&control, false)] {
+        // The control in its strongest form.
+        let control = Config { settle_first: true, shared: true, eager: seed % 2 == 0, ..Config::default() };
+        // Models that are looked at when they are met: from i's belief, and what the setting with the open past does not do in this.
+        let eager = Config { eager: true, ..Config::default() };
+        let other_look = Config { eager: !open.eager, ..open.clone() };
+        for (config, from_start) in [(&settings[0], false), (other, seed % 2 == 0), (&open, true), (&other_look, true), (&control, false), (&eager, seed % 3 == 0)] {
             match examine(&physics, horizon, &case, config, from_start) {
                 Ok(checked) => rounds += checked,
                 Err(text) => wrong.push(format!("{domain} level {level} H {horizon} steps {steps} seed {seed} from start {from_start} {config:?}: {text}")),
@@ -453,13 +508,13 @@ fn examine_all(domain: &str, level: usize, horizon: usize, steps: usize, seeds: 
 fn run_lines(lines: &[&str]) {
     let lines: Vec<String> = lines.iter().map(|x| x.to_string()).collect();
     let run = move || {
-        let (mut all, mut all_rounds, mut all_wrong) = (0, 0, Vec::new());
+        let (mut all, mut all_rounds, mut all_wrong, mut met) = (0, 0, Vec::new(), HashSet::new());
         for line in &lines {
             let words: Vec<&str> = line.split_whitespace().collect();
             let number = |k: usize| words[k].parse::<usize>().unwrap();
             let (first, last) = words[4].split_once('-').unwrap();
             let seeds = first.parse::<u64>().unwrap()..=last.parse::<u64>().unwrap();
-            let (problems, rounds, wrong) = examine_all(words[0], number(1), number(2), number(3), seeds);
+            let (problems, rounds, wrong) = examine_all(words[0], number(1), number(2), number(3), seeds, &mut met);
             println!("{line}: {problems} problems, {rounds} rounds checked, {} wrong", wrong.len());
             for text in wrong.iter().take(3) {
                 println!("  WRONG {}", text.chars().take(600).collect::<String>());
@@ -535,11 +590,33 @@ fn wrong_sums_prove_nothing() {
     std::thread::Builder::new().stack_size(256 << 20).spawn(run).unwrap().join().unwrap();
 }
 
-/// The default from i's exact belief: its counts as they are without the order of the work in an open past (`Minds::past_first`). (Work, rounds,
-/// histories, models worked on) by problem.
+/// The verdict from the ends of the intervals is that of all margins, ties and values at the thresholds included.
+#[test]
+fn two_forms_of_the_verdict() {
+    let mut rng = PyRandom::from_int(7);
+    let mut kinds = [0; 3];
+    for _ in 0..400_000 {
+        let n = 1 + rng.choice(6);
+        let scale = [1e-3, 1.0, 100.0][rng.choice(3)];
+        let steps = [0.0, 0.0, 0.0, 1e-9, -1e-9, 1e-9 * scale, 1.1e-9, 5e-10, 1e-13, scale, -scale, 0.3 * scale];
+        let mut value = || scale * rng.choice(3) as f64 - scale + steps[rng.choice(12)] + steps[rng.choice(12)];
+        let ends: Vec<(f64, f64)> = (0..n).map(|_| (value(), value())).map(|(x, y)| if x < y { (x, y) } else { (y, x) }).collect();
+        let (lo, up): (Vec<f64>, Vec<f64>) = ends.into_iter().unzip();
+        let best = |x: &[f64]| x.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        for rounding in [0.0, 1e-13, 3e-10] {
+            let whole = verdict(n, |x, b| lo[x] - up[b], best(&lo), best(&up), rounding);
+            assert_eq!(floor::verdict_by_ends(&lo, &up, floor::Top::of(&lo), floor::Top::of(&up), rounding), whole, "{lo:?} {up:?} {rounding}");
+            kinds[(whole.certain != 0) as usize + (whole.certain == whole.possible) as usize] += 1;
+        }
+    }
+    assert!(kinds.iter().all(|&k| k > 10_000), "{kinds:?}");
+}
+
+/// From i's exact belief: the counts as they are without the order of the work in an open past (`Minds::past_first`), those with `Config::eager`
+/// from before the late look was the default. (Work, rounds, histories, models worked on) by problem.
 #[test]
 fn the_default_is_the_same_search_as_before() {
-    let mut found = Vec::new();
+    let mut found = [Vec::new(), Vec::new()];
     for (domain, level, horizon, steps) in
         [("tiger-joint-v1", 2, 3, 2), ("tiger-joint-v4", 2, 3, 3), ("tiger-joint-v2", 3, 2, 2), ("uav-v2", 2, 2, 2), ("uav-v3", 2, 3, 1), ("rc-cap4-v1", 2, 5, 2), ("pe-r23-v2", 2, 3, 2), ("wumpus3-v1", 2, 2, 1)]
     {
@@ -547,19 +624,93 @@ fn the_default_is_the_same_search_as_before() {
             belief::reset();
             let physics = variants::physics(domain).unwrap();
             let Some(case) = played(&physics, level, horizon, steps, seed) else { continue };
-            let mut minds = Minds::new(&physics, horizon, GAMMA, Config::default());
-            let mut tree = minds.root_of(&case.model).unwrap();
-            minds.run(&mut tree, u64::MAX, |_, _| ()).unwrap();
-            let sum = |x: &[u64; LEVELS]| x.iter().sum::<u64>();
-            found.push((minds.counts.work(), sum(&minds.counts.rounds), sum(&minds.counts.nodes), sum(&minds.counts.worked)));
+            for (eager, found) in [true, false].into_iter().zip(&mut found) {
+                let mut minds = Minds::new(&physics, horizon, GAMMA, Config { eager, ..Config::default() });
+                let mut tree = minds.root_of(&case.model).unwrap();
+                minds.run(&mut tree, u64::MAX, |_, _| ()).unwrap();
+                let sum = |x: &[u64; LEVELS]| x.iter().sum::<u64>();
+                found.push((minds.counts.work(), sum(&minds.counts.rounds), sum(&minds.counts.nodes), sum(&minds.counts.worked)));
+            }
         }
     }
-    let known = [
+    let eager = [
         [(774, 8, 18, 2), (774, 8, 18, 2), (774, 8, 18, 2), (39334, 3, 377, 0), (1200, 0, 26, 0), (1200, 0, 26, 0), (12020, 12, 72, 7), (1068, 0, 12, 0)],
-        [(12020, 12, 72, 7), (7922, 40, 58, 5), (6778, 29, 50, 4), (1320, 0, 13, 0), (85026, 855, 599, 28), (119214, 1234, 852, 41), (31407, 325, 221, 13), (1124, 32, 23, 6)],
-        [(771, 18, 15, 3), (1124, 32, 23, 6), (2576, 1, 34, 0), (2576, 1, 34, 0), (2576, 1, 34, 0), (235928, 11, 20, 2), (78336, 0, 17, 0), (51636, 0, 9, 0)],
+        [(12020, 12, 72, 7), (7922, 40, 58, 5), (6778, 29, 50, 4), (1320, 0, 13, 0), (102428, 1010, 700, 32), (119634, 1234, 852, 41), (31485, 326, 221, 13), (1124, 32, 23, 6)],
+        [(771, 18, 15, 3), (1124, 32, 23, 6), (2576, 1, 34, 0), (2576, 1, 34, 0), (2576, 1, 34, 0), (237776, 11, 20, 2), (78336, 0, 17, 0), (51636, 0, 9, 0)],
     ];
-    assert!(found == known.concat(), "{found:?}");
+    let late = [
+        [(1994, 17, 18, 3), (1994, 17, 18, 3), (702, 10, 12, 2), (34570, 64, 79, 5), (4862, 10, 11, 0), (4862, 10, 11, 0), (4298, 16, 33, 7), (108, 0, 1, 0)],
+        [(4298, 16, 33, 7), (8471, 74, 64, 5), (7601, 66, 59, 4), (1320, 12, 13, 0), (118489, 1214, 805, 39), (120561, 1286, 857, 41), (31203, 342, 216, 13), (1124, 38, 23, 6)],
+        [(731, 21, 14, 3), (1124, 38, 23, 6), (1184, 6, 7, 0), (1184, 6, 7, 0), (1184, 6, 7, 0), (207686, 14, 15, 2), (24000, 0, 1, 0), (3960, 0, 1, 0)],
+    ];
+    assert!(found == [eager.concat(), late.concat()], "{found:?}");
+}
+
+/// `--proof`: whatever the setting, a file comes out whose claim is right and whose parts fit together. Whether it proves the claim is for the second
+/// program to say.
+#[test]
+fn a_proof_of_every_decision() {
+    let run = || {
+        let mut files = 0;
+        for (domain, level, horizon, steps) in
+            [("tiger-joint-v1", 2, 3, 2), ("tiger-joint-v3", 3, 2, 2), ("uav-v2", 2, 2, 1), ("rc-cap4-v1", 2, 4, 2), ("pe-r2-v1", 2, 2, 1), ("small", 1, 3, 2), ("small", 2, 3, 2), ("small", 3, 2, 2)]
+        {
+            for (seed, config) in (0..).zip(settings().into_iter().filter(|config| !config.joint)) {
+                belief::reset();
+                let physics = physics_of(domain, seed);
+                let Some(case) = played(&physics, level, horizon, steps, seed) else { continue };
+                let Ok(q) = Exact::new(physics.clone(), horizon, GAMMA, REFERENCE_BRANCHES, usize::MAX).q_values(&case.model, horizon) else { continue };
+                let (mut minds, prior) = (Minds::new(&physics, horizon, GAMMA, config), build(&physics, level));
+                let Ok(mut t) = minds.root_since(&prior, &case.history) else { continue };
+                if !matches!(minds.run(&mut t, u64::MAX, |_, _| ()), Ok(true)) {
+                    continue;
+                }
+                let action = t.verdict.certain.trailing_zeros() as usize;
+                let text = minds.proof(&mut t, &prior, action, &*physics, domain).unwrap();
+                check_proof(&serde_json::from_str(&text).unwrap(), &physics, level, action, &case.history);
+                let best = q.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                assert!(q[action] >= best - 2.0 * TIE_TOLERANCE * f64::max(1.0, best.abs()));
+                files += 1;
+            }
+        }
+        assert!(files > 40, "{files} files");
+    };
+    std::thread::Builder::new().stack_size(256 << 20).spawn(run).unwrap().join().unwrap();
+}
+
+fn check_proof(file: &serde_json::Value, physics: &Rc<dyn Physics>, level: usize, action: usize, history: &[(usize, u32)]) {
+    let (models, nodes) = (file["models"].as_array().unwrap(), file["nodes"].as_array().unwrap());
+    let number = |x: &serde_json::Value| x.as_u64().unwrap() as usize;
+    let set = |m: &serde_json::Value, key: &str| m[key].as_array().map(|x| x.iter().map(number).collect::<Vec<_>>());
+    assert!(models[0].is_null() && file["format"] == 2);
+    for m in &models[1..] {
+        let (agent, all) = (number(&m["agent"]), physics.n_actions(number(&m["agent"])));
+        assert_eq!((level - number(&m["level"])) % 2, agent);
+        let (may, sure) = (set(m, "may").unwrap_or((0..all).collect()), set(m, "sure").unwrap_or_default());
+        assert!(!may.is_empty() && may.windows(2).all(|x| x[0] < x[1]) && may.iter().all(|&a| a < all) && sure.iter().all(|a| may.contains(a)));
+        assert_eq!(m["trees"].is_array(), m["may"].is_array() || m["sure"].is_array());
+        assert!(set(m, "trees").unwrap_or_default().iter().all(|&n| n < nodes.len()));
+        for step in m["next"].as_array().into_iter().flatten() {
+            let next = &models[number(&step[2])];
+            assert!((&next["agent"], &next["level"]) == (&m["agent"], &m["level"]) && number(&step[1]) < physics.all_observations(agent).len());
+            // Agent i takes the actions of its history, whatever is best; everybody else acts by a proven set.
+            assert!(number(&m["level"]) == level || (may == sure && sure.contains(&number(&step[0]))));
+        }
+        if m["prior"].is_u64() {
+            let below = &models[number(&m["prior"])];
+            assert!(if number(&m["level"]) == 1 { below.is_null() } else { below["prior"].is_u64() && number(&below["level"]) + 1 == number(&m["level"]) });
+        }
+    }
+    for (_, x) in nodes.iter().filter_map(|n| n["open"].as_object()).flatten() {
+        assert!(x["next"].as_array().unwrap().iter().all(|k| number(&k[1]) < nodes.len()));
+        assert!(set(x, "wait").unwrap_or_default().iter().all(|&m| models[m]["sure"].is_array()));
+    }
+    let seen = physics.all_observations(0);
+    let end = history.iter().fold(number(&file["start"]), |m, &(a, o)| {
+        let step = models[m]["next"].as_array().unwrap().iter().find(|x| number(&x[0]) == a && seen[number(&x[1])] == o);
+        number(&step.unwrap()[2])
+    });
+    assert!((number(&file["claim"][0]), number(&file["claim"][1])) == (end, action) && set(&models[end], "sure").unwrap() == [action]);
 }
 
 #[test]

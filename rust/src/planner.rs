@@ -18,6 +18,7 @@ use crate::physics::Physics;
 use crate::run::{action_map, cpu_seconds, greedy_policy, loss, row_head, Args, Problem, GAMMA};
 
 pub mod one_search;
+pub mod state_tables;
 pub mod variants;
 
 /// `max(iterable)` of Python: the first of equal values.

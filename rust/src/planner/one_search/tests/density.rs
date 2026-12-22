@@ -182,7 +182,7 @@ fn follow(minds: &mut Minds, others: &mut Others, problem: &Problem, rng: &mut P
                     row.extend(minds.floor[1].support(corner.belief).iter().map(|&(s, p)| (s, part * corner.weight * p)));
                 }
             }
-            (None, &Kind::Point { belief, .. }) => row.extend(minds.floor[1].support(belief).iter()),
+            (None, &Kind::Point { belief, .. } | &Kind::Met(Met::Belief(belief))) => row.extend(minds.floor[1].support(belief).iter()),
             _ => return Err(format!("item {item} is neither a cell nor a model")),
         }
         let total: f64 = row.iter().map(|x| x.1).sum();

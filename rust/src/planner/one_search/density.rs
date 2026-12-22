@@ -271,7 +271,7 @@ pub fn begin(minds: &mut Minds, problem: &Problem, points: Option<usize>) -> Res
 }
 
 pub fn config(settle: bool) -> Config {
-    Config { shared: true, open_past: true, settle_first: settle, ..Config::default() }
+    Config { shared: true, open_past: true, settle_first: settle, eager: true, ..Config::default() }
 }
 
 /// Works until an action is proven to lose at most `LOSS`, and returns it with what it can lose (see there). `look` sees every round.

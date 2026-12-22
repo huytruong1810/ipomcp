@@ -16,7 +16,7 @@ use std::rc::Rc;
 
 use rustc_hash::FxHashMap;
 
-use super::super::side::Side;
+use super::super::Side;
 use super::super::{bits, Config, Counts, Verdict};
 use super::Floor;
 use crate::num::{argmax, min};
@@ -65,7 +65,7 @@ impl Floor {
         let known = shared.solved.len();
         let v = shared.open.get(&point).filter(|x| x.1 < known).cloned().map(|(table, asked)| {
             let ask: Vec<u32> = if asked == 0 { shared.order.clone() } else { (asked as u32..known as u32).collect() };
-            let mut v = self.verdict(counts, point, rounding);
+            let mut v = self.verdict(side.gamma, counts, point, rounding);
             counts.reads[1] += ask.len() as u64;
             for k in ask {
                 v = self.compare(&mut shared, side, counts, point, rounding, &table, k);
@@ -90,7 +90,7 @@ impl Floor {
     #[allow(clippy::too_many_arguments)]
     fn compare(&mut self, shared: &mut Shared, side: &mut Side, counts: &mut Counts, point: u32, rounding: f64, table: &[f64], k: u32) -> Verdict {
         let belief = self.support(self.points[point as usize].belief);
-        let mut v = self.verdict(counts, point, rounding);
+        let mut v = self.verdict(side.gamma, counts, point, rounding);
         let solved = &shared.solved[k as usize];
         let mut ratio = f64::INFINITY;
         for &(s, p) in solved.belief.iter() {
@@ -104,8 +104,9 @@ impl Floor {
             for y in bits(v.possible) {
                 self.points[point as usize].learn(y, f64::NEG_INFINITY, table[y] + ratio * solved.less[y]);
                 counts.asked[1] += 1;
+                counts.reads[1] += 2 * side.n as u64;
             }
-            v = self.verdict(counts, point, rounding);
+            v = self.verdict(side.gamma, counts, point, rounding);
         }
         for y in bits(v.possible) {
             if v.possible == v.certain {
@@ -117,7 +118,8 @@ impl Floor {
             }
             counts.asked[1] += belief.len() as u64;
             self.points[point as usize].learn(y, value, f64::INFINITY);
-            v = self.verdict(counts, point, rounding);
+            counts.reads[1] += 2 * side.n as u64;
+            v = self.verdict(side.gamma, counts, point, rounding);
         }
         v
     }
@@ -127,6 +129,7 @@ impl Floor {
         for a in 0..side.n {
             while self.step(side, counts, config, narrow, point, a) {}
         }
+        self.refresh(side.gamma, counts, point);
         let p = &self.points[point as usize];
         let shared = self.shared.as_mut().expect("the solved models");
         let table = match shared.open.remove(&point) {

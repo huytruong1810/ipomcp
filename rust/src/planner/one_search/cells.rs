@@ -425,9 +425,7 @@ impl Minds {
         };
         if let Some(belief) = self.telling(agent, id, &corner) {
             let (side, counts) = (&mut self.side[agent], &mut self.counts);
-            if self.floor[agent].solve(side, counts, &self.config, self.narrow[agent], belief) {
-                self.hear(agent);
-            } else {
+            if !self.floor[agent].solve(side, counts, &self.config, self.narrow[agent], belief) {
                 // Nothing more is to be learned.
                 self.cells[agent].cells[id].small = true;
                 self.items[x as usize].version += 1;
@@ -459,7 +457,7 @@ impl Minds {
         let whole: f64 = todo.iter().map(|s| s.volume).sum();
         let mut groups: Vec<(bool, u32, Vec<Simplex>)> = Vec::new();
         while let Some(mut simplex) = todo.pop() {
-            let closed = match self.look(agent, id, &mut simplex) {
+            let closed = match self.look_inside(agent, id, &mut simplex) {
                 Next::Cut(at) => {
                     self.cells[agent].cuts += 1;
                     todo.extend(self.cut(agent, &simplex, &at).1);
@@ -500,7 +498,7 @@ impl Minds {
     }
 
     /// What is known at the corners of a simplex, and with that about its inside.
-    fn look(&mut self, agent: usize, cell: usize, x: &mut Simplex) -> Next {
+    fn look_inside(&mut self, agent: usize, cell: usize, x: &mut Simplex) -> Next {
         let (n, near) = (self.side[agent].n, 2.0 * self.rounding[agent]);
         let live: Vec<usize> = (0..x.corners.len()).filter(|&k| x.corners[k].belief != NONE).collect();
         let at: Vec<Around> = live.iter().map(|&k| self.around(agent, cell, &x.corners[k])).collect();

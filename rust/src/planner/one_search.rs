@@ -10,6 +10,7 @@ use std::rc::Rc;
 use rustc_hash::FxHashMap;
 
 use super::rounding_allowance;
+use super::state_tables::Side;
 use crate::belief::{Error, Model};
 use crate::exact::TIE_TOLERANCE;
 use crate::num::{max, min};
@@ -19,8 +20,8 @@ mod cells;
 mod command;
 pub mod density;
 mod floor;
+mod proof;
 mod replay;
-mod side;
 #[cfg(test)]
 mod tests;
 mod tree;
@@ -29,8 +30,7 @@ pub use command::{decide, main};
 pub use replay::replayed;
 use cells::Cells;
 use floor::Floor;
-use side::Side;
-use tree::Tree;
+use tree::{Tree, NOW};
 
 /// Levels 0 to 4.
 pub const LEVELS: usize = 5;
@@ -104,6 +104,9 @@ pub struct Config {
     pub single: bool,
     /// The control: every model of the other agent, at every level, is worked on until its set is known as soon as the search meets it.
     pub settle_first: bool,
+    /// A model is looked at as soon as it is met. Else every action is possible for it until the first step of work on it, and none of its tables
+    /// is read before.
+    pub eager: bool,
     /// Models of level 1 share one graph of beliefs.
     pub share: bool,
     /// Histories of one search with the same steps to go and the same mass up to a factor, waiting mass included, are one history.
@@ -135,6 +138,7 @@ impl Default for Config {
             branch: false,
             single: false,
             settle_first: false,
+            eager: false,
             share: true,
             shared: false,
             merge: true,
@@ -174,8 +178,10 @@ pub struct Counts {
     pub opened: [u64; LEVELS],
     pub nodes: [u64; LEVELS],
     pub rounds: [u64; LEVELS],
-    /// Models met; settled by the tables alone; worked on; settled after that, and of these the ones settled by the searches of others.
+    /// Models met; looked at, that is their tables read or their own search set up; settled by that alone; worked on; settled after that, and of
+    /// these the ones settled by the searches of others.
     pub met: [u64; LEVELS],
+    pub looked: [u64; LEVELS],
     pub by_tables: [u64; LEVELS],
     pub worked: [u64; LEVELS],
     pub settled: [u64; LEVELS],
@@ -241,9 +247,22 @@ enum Kind {
     Point { belief: u32, point: u32 },
     /// A model of level 2 and above: a search of its own over its histories. None while that search runs.
     Tree(Option<Box<Tree>>),
+    /// A model that nobody has looked at.
+    Met(Met),
     /// Infinitely many models of level 1 (`cells.rs`).
     Cell(u32),
 }
+
+/// What tells a model from others before it is looked at.
+enum Met {
+    /// Of level 1: its belief in the shared graph.
+    Belief(u32),
+    /// Above: the mass of the items in its belief, and its own steps since the first of them.
+    Mass { steps: Vec<(usize, u32)>, mass: Vec<Waiting> },
+}
+
+/// (own steps since, item, mass over states).
+type Waiting = (usize, u32, Vec<(u32, f64)>);
 
 /// (state, item, weight).
 type Atom = (u32, u32, f64);
@@ -256,8 +275,6 @@ pub struct Minds {
     pub items: Vec<Item>,
     /// Items by content: level 1 by belief of the graph, above by (agent, level, atoms).
     points: [FxHashMap<u32, u32>; 2],
-    /// Level-1 items by the point where their search begins.
-    roots: [FxHashMap<u32, u32>; 2],
     trees: FxHashMap<(usize, usize, Box<[(u32, u32, u64)]>), Vec<(u32, Rc<[Atom]>)>>,
     random: [u32; 2],
     side: [Side; 2],
@@ -298,7 +315,6 @@ impl Minds {
             gamma,
             items: Vec::new(),
             points: Default::default(),
-            roots: Default::default(),
             trees: FxHashMap::default(),
             random: [0; 2],
             side: [Side::new(physics, 0, gamma, horizon), Side::new(physics, 1, gamma, horizon)],
@@ -312,7 +328,7 @@ impl Minds {
             #[cfg(test)]
             skew: 0.0,
             rounding,
-            narrow: [TIE_TOLERANCE * 1e-3; 2],
+            narrow: rounding.map(|x| max(TIE_TOLERANCE * 1e-3, x)),
             largest: largest.map(|x| max(1.0, x)),
         };
         for agent in 0..2 {
@@ -348,6 +364,7 @@ impl Minds {
     fn add(&mut self, agent: usize, level: usize, v: Verdict, kind: Kind) -> u32 {
         let done = v.possible == v.certain;
         self.counts.met[level] += 1;
+        self.counts.looked[level] += !matches!(kind, Kind::Met(_)) as u64;
         self.counts.by_tables[level] += done as u64;
         let certain = if self.config.proven { v.certain } else { 0 };
         self.items.push(Item { agent, level, possible: v.possible, certain, done, version: 0, worked: false, after: None, parts: None, kind, next: FxHashMap::default() });
@@ -407,13 +424,56 @@ impl Minds {
         if let Some(&item) = self.points[agent].get(&belief) {
             return item;
         }
-        let point = self.floor[agent].point(&mut self.side[agent], &mut self.counts, belief, self.horizon);
-        let v = self.floor[agent].verdict(&mut self.counts, point, self.rounding[agent]);
-        let item = self.add(agent, 1, v, Kind::Point { belief, point });
+        let item = if self.puts_off(agent) {
+            self.only_met(agent, 1, Met::Belief(belief))
+        } else {
+            let (v, kind) = self.point_of(agent, belief);
+            self.add(agent, 1, v, kind)
+        };
         self.points[agent].insert(belief, item);
-        self.roots[agent].insert(point, item);
         self.ask(item);
         item
+    }
+
+    /// What the tables say about the level-1 model with this belief, and its point in the graph.
+    fn point_of(&mut self, agent: usize, belief: u32) -> (Verdict, Kind) {
+        let point = self.floor[agent].point(&mut self.side[agent], &mut self.counts, belief, self.horizon);
+        (self.floor[agent].verdict(self.gamma, &mut self.counts, point, self.rounding[agent]), Kind::Point { belief, point })
+    }
+
+    /// Whether the models of an agent are looked at only when there is work to do on them. One with a single action is settled when it is met.
+    fn puts_off(&self, agent: usize) -> bool {
+        !self.config.eager && self.side[agent].n > 1
+    }
+
+    /// A model that is met and not looked at: every action is possible for it.
+    fn only_met(&mut self, agent: usize, level: usize, met: Met) -> u32 {
+        self.add(agent, level, Verdict { possible: (1 << self.side[agent].n) - 1, certain: 0 }, Kind::Met(met))
+    }
+
+    /// The first step of work on a model that nobody has looked at: what the tables say about it. False if it was looked at before.
+    fn see(&mut self, x: u32) -> Result<bool, Error> {
+        let (agent, level) = (self.items[x as usize].agent, self.items[x as usize].level);
+        let (v, kind) = match &self.items[x as usize].kind {
+            &Kind::Met(Met::Belief(belief)) => self.point_of(agent, belief),
+            Kind::Met(Met::Mass { steps, mass }) => {
+                // If the cap ends this, the model is as it was.
+                let (steps, mass) = (steps.clone(), mass.clone());
+                let tree = self.plant_at(agent, level, steps, mass)?;
+                (tree.verdict, Kind::Tree(Some(Box::new(tree))))
+            }
+            _ => return Ok(false),
+        };
+        self.items[x as usize].kind = kind;
+        self.counts.looked[level] += 1;
+        self.hold(x, v);
+        self.counts.by_tables[level] += self.items[x as usize].done as u64;
+        self.ask(x);
+        Ok(true)
+    }
+
+    fn plant_at(&mut self, agent: usize, level: usize, steps: Vec<(usize, u32)>, mass: Vec<Waiting>) -> Result<Tree, Error> {
+        if steps.is_empty() { self.plant(agent, level, mass.into_iter().map(|(_, item, mass)| (item, mass)).collect()) } else { self.plant_later(agent, level, steps, mass) }
     }
 
     /// With `shared`: what the solved models that this one has not asked yet say about it. True if its set of possible actions has changed.
@@ -441,17 +501,26 @@ impl Minds {
                 }
             }
         }
-        let tree = self.plant(agent, level, mass)?;
-        let item = self.add(agent, level, tree.verdict, Kind::Tree(Some(Box::new(tree))));
+        let item = self.new_tree_item(agent, level, Vec::new(), mass.into_iter().map(|(item, mass)| (NOW, item, mass)).collect())?;
         self.trees.entry((agent, level, key)).or_default().push((item, flat.into()));
         Ok(item)
     }
 
-    /// The model after `step`, (its action, its observation), of model `x`, whose search still has a past.
-    fn later_item(&mut self, x: u32, step: (usize, u32), tree: Tree) -> u32 {
-        let item = self.add(tree.agent, tree.level, tree.verdict, Kind::Tree(Some(Box::new(tree))));
-        self.items[item as usize].after = Some((x, step.0, step.1));
-        item
+    fn new_tree_item(&mut self, agent: usize, level: usize, steps: Vec<(usize, u32)>, mass: Vec<Waiting>) -> Result<u32, Error> {
+        if self.puts_off(agent) {
+            return Ok(self.only_met(agent, level, Met::Mass { steps, mass }));
+        }
+        let tree = self.plant_at(agent, level, steps, mass)?;
+        Ok(self.add(agent, level, tree.verdict, Kind::Tree(Some(Box::new(tree)))))
+    }
+
+    /// The model after the last of `steps`, (its action, its observation), of model `x`, whose search still has a past.
+    fn later_item(&mut self, x: u32, steps: Vec<(usize, u32)>, mass: Vec<Waiting>) -> Result<u32, Error> {
+        let Item { agent, level, .. } = self.items[x as usize];
+        let last = *steps.last().expect("a step");
+        let item = self.new_tree_item(agent, level, steps, mass)?;
+        self.items[item as usize].after = Some((x, last.0, last.1));
+        Ok(item)
     }
 
     /// One step inside an item. Its set of possible actions can only shrink. `threat`: the action that would hurt the plan above most.
@@ -460,7 +529,7 @@ impl Minds {
         if let Kind::Cell(_) = self.items[x as usize].kind {
             return self.narrow_cell(x);
         }
-        if self.ask(x) {
+        if self.see(x)? || self.look(x) || self.ask(x) {
             return Ok(());
         }
         let item = &mut self.items[x as usize];
@@ -469,6 +538,7 @@ impl Minds {
         let rounds = self.counts.rounds[level];
         let v = match &mut item.kind {
             Kind::Random | Kind::Cell(_) => unreachable!("a level-0 model is settled, a cell is worked on above"),
+            Kind::Met(_) => unreachable!("this model was looked at a moment ago"),
             Kind::Point { point, .. } => {
                 let point = *point;
                 let (side, counts) = (&mut self.side[agent], &mut self.counts);
@@ -494,23 +564,34 @@ impl Minds {
         {
             self.floor[agent].keep(&mut self.side[agent], &mut self.counts, &self.config, self.narrow[agent], point);
         }
-        self.hear(agent);
         Ok(())
     }
 
-    /// What was opened for one model of level 1 may have settled others.
-    fn hear(&mut self, agent: usize) {
-        for point in self.floor[agent].news() {
-            // A point that was solved for a cell is no model of its own.
-            let Some(&x) = self.roots[agent].get(&point) else { continue };
-            if !self.items[x as usize].done {
-                let v = self.floor[agent].verdict(&mut self.counts, point, self.rounding[agent]);
-                self.learn(x, v);
-            }
+    /// What was opened for other models since this one was looked at last says something about it as well. True if its set of possible actions
+    /// has changed. Models are looked at when they are met and before any work is done inside them.
+    fn look(&mut self, x: u32) -> bool {
+        let item = &self.items[x as usize];
+        let (agent, version) = (item.agent, item.version);
+        let Kind::Point { point, .. } = item.kind else { return false };
+        if item.done || !self.floor[agent].refresh(self.gamma, &mut self.counts, point) {
+            return false;
         }
+        let v = self.floor[agent].verdict(self.gamma, &mut self.counts, point, self.rounding[agent]);
+        self.learn(x, v);
+        self.items[x as usize].version != version
     }
 
     fn learn(&mut self, x: u32, v: Verdict) {
+        self.hold(x, v);
+        let Item { done, level, worked, .. } = self.items[x as usize];
+        if done {
+            self.counts.settled[level] += 1;
+            self.counts.by_others[level] += !worked as u64;
+        }
+    }
+
+    /// The verdict on an item that is not settled, for every search in which it waits.
+    fn hold(&mut self, x: u32, v: Verdict) {
         let item = &mut self.items[x as usize];
         let done = v.possible == v.certain;
         let certain = if self.config.proven { v.certain } else { 0 };
@@ -518,10 +599,6 @@ impl Minds {
             (item.possible, item.certain, item.done) = (v.possible, certain, done);
             item.version += 1;
             self.changes.push(x);
-            if done {
-                self.counts.settled[item.level] += 1;
-                self.counts.by_others[item.level] += !item.worked as u64;
-            }
         }
     }
 
@@ -545,6 +622,7 @@ impl Minds {
     /// The item after its own action and private observation.
     pub fn advance(&mut self, x: u32, action: usize, observation: u32) -> Result<u32, Error> {
         if let Some(&next) = self.items[x as usize].next.get(&(action, observation)) {
+            self.look(next);
             return Ok(next);
         }
         let (agent, level) = (self.items[x as usize].agent, self.items[x as usize].level);
@@ -552,11 +630,11 @@ impl Minds {
             Kind::Random => return Ok(x),
             &Kind::Point { belief, .. } => {
                 let after = self.floor[agent].after(&mut self.side[agent], &mut self.counts, self.config.share, belief, action, observation);
-                self.hear(agent);
                 after.into_iter().map(|(o, belief)| (o, self.point_item_at(agent, belief))).collect()
             }
             Kind::Tree(_) => self.kids_of(x, action)?,
             Kind::Cell(_) => self.cells_after(x, action)?,
+            Kind::Met(_) => unreachable!("a model that acts is settled"),
         };
         for (o, next) in after {
             self.items[x as usize].next.insert((action, o), next);

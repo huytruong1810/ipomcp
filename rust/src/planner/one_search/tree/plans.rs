@@ -211,7 +211,15 @@ impl Minds {
         let (own, others) = (self.side[t.agent].n, self.side[t.agent].others);
         let Some(place) = t.places.get(&x).filter(|_| !self.too_small(x)) else { return (0.0, 0, 1) };
         let item = &self.items[x as usize];
-        let (mut sum, mut widest, mut read) = (0.0, (0.0, 0), place.histories.len() + place.late.len());
+        // The histories that both know, by number. The shorter list is gone through: a model that waits at many histories has few of them in a plan.
+        let entry = |n: u32| t.nodes[n as usize].at.get(&x).map(|&e| (n, e as usize));
+        let mut here: Vec<(u32, usize)> = if place.histories.len() <= plans.at.len() {
+            place.histories.iter().filter(|n| plans.at.contains_key(n)).filter_map(|&n| entry(n)).collect()
+        } else {
+            plans.at.keys().filter_map(|&n| entry(n)).collect()
+        };
+        here.sort_unstable();
+        let (mut sum, mut widest, mut read) = (0.0, (0.0, 0), place.histories.len().min(plans.at.len()) + place.late.len());
         let mut found = |width: f64, worst: &dyn Fn() -> usize| {
             sum += width;
             if width > widest.0 {
@@ -221,10 +229,9 @@ impl Minds {
         for late in place.late.iter().filter_map(|&k| t.past.late(k)) {
             found(late.ends[3] - late.ends[2], &|| self.worst_late(t, late, a));
         }
-        for &n in &place.histories {
-            let (Some(at), node) = (plans.at.get(&n), &t.nodes[n as usize]) else { continue };
-            let Some(&e) = node.at.get(&x) else { continue };
-            let (entry, e) = (&node.entries[e as usize], e as usize);
+        for (n, e) in here {
+            let (at, node) = (&plans.at[&n], &t.nodes[n as usize]);
+            let entry = &node.entries[e];
             let row = |bounds: &[f64], a: usize, k: usize| bounds[a * others + k];
             read += 4;
             if n == 0 {
@@ -288,7 +295,8 @@ impl Minds {
         Vec::new()
     }
 
-    /// The kept plans hold what new ones find, up to rounding.
+    /// The kept plans hold what new ones find, up to rounding. A width that is not above 0 is as good as none: with `Config::joint` the upper end of
+    /// an item at one place may lie below its lower end.
     #[cfg(test)]
     pub(super) fn check_plans(&mut self, t: &Tree, plans: &Plans, x: usize, b: Option<usize>) -> Result<(), String> {
         let (mut kept, mut new) = (plans.clone(), Plans::default());
@@ -296,7 +304,7 @@ impl Minds {
         self.renew_plans(t, &mut new, x, b);
         let near = |x: f64, y: f64| (x - y).abs() <= 1e-10 * self.largest[t.agent];
         fn widths<K: Copy + Ord>(keys: &IndexSet<K, FxBuildHasher>, widths: &Widest) -> std::collections::BTreeMap<K, f64> {
-            keys.iter().enumerate().map(|(k, &key)| (key, widths.widths[widths.widths.len() / 2 + k])).filter(|w| w.1 != 0.0).collect()
+            keys.iter().enumerate().map(|(k, &key)| (key, widths.widths[widths.widths.len() / 2 + k])).filter(|w| w.1 > 0.0).collect()
         }
         fn differ<K: Copy + Ord>(x: &std::collections::BTreeMap<K, f64>, y: &std::collections::BTreeMap<K, f64>, near: impl Fn(f64, f64) -> bool) -> Option<K> {
             x.keys().chain(y.keys()).copied().find(|k| !near(x.get(k).copied().unwrap_or(0.0), y.get(k).copied().unwrap_or(0.0)))

@@ -5,7 +5,7 @@
 //! - `--trace`: one line for the state before the first round and after every round, so that one run holds the whole curve.
 //! - `--again`: afterwards everything but the physics and the tables over physical states is forgotten, and the same decision is made once
 //!   more, as a later decision with the same tables would be. It has to come out the same, with no product for tables.
-//! - `--top pair|upper|both`, `--inside RULE,...` (levels 1, 2, ...; also `threat`), `--half`, `--own-first`, `--branch`, `--settle`, `--no-share`, `--shared`, `--no-merge`,
+//! - `--top pair|upper|both`, `--inside RULE,...` (levels 1, 2, ...; also `threat`), `--half`, `--own-first`, `--branch`, `--settle`, `--eager`, `--no-share`, `--shared`, `--no-merge`,
 //!   `--reuse`, `--proven`, `--single`, `--joint`, `--open-past`, `--set`: see `Config`.
 //! - `--from-start`: the search begins at the start of the game and also does the work of agent i's own updates; `past_products` and
 //!   `past_work` are the parts done before the first round of the decision.
@@ -14,6 +14,8 @@
 //!   decision itself had not begun.
 //! - `--replay search|exact|both`: the sets of best actions behind agent i's own updates come from this search (the default) or from the exact
 //!   solver; with `both` the two beliefs must be the same to the last bit. This work is in no count of the decision.
+//! - `--proof FILE`, for one problem and with `--from-start`: afterwards the proof of the decision is written there (`proof.rs`). It changes nothing in
+//!   the row. Without a proven decision there is no file, and a line on the error stream says so.
 //! - `--sizes`: what the searches hold at the end, and the memory of the process then and at its largest.
 //! - `--known FILE`: the beliefs that must not be run; the command refuses them. Only `--registered` lifts this.
 //! - `--clock`: CPU seconds in the row and in the trace. Without it no clock is read.
@@ -92,7 +94,7 @@ fn config(args: &Args) -> Result<Config, String> {
     }
     (c.half, c.own_first, c.branch, c.set) = (args.has("half"), args.has("own-first"), args.has("branch"), args.has("set"));
     (c.share, c.reuse, c.proven, c.single) = (!args.has("no-share"), args.has("reuse"), args.has("proven"), args.has("single"));
-    (c.settle_first, c.merge) = (args.has("settle"), !args.has("no-merge"));
+    (c.settle_first, c.merge, c.eager) = (args.has("settle"), !args.has("no-merge"), args.has("eager"));
     (c.joint, c.open_past, c.shared) = (args.has("joint"), args.has("open-past"), args.has("shared"));
     if c.shared && !c.share {
         return Err("--shared needs the shared graph of level-1 beliefs".into());
@@ -111,7 +113,7 @@ fn name(order: Order) -> &'static str {
 
 /// The counts of each kind by level, from level 1 to the decision's own.
 fn counts(c: &Counts, level: usize) -> Map<String, J> {
-    let kinds: [(&str, &[u64; LEVELS]); 13] = [
+    let kinds: [(&str, &[u64; LEVELS]); 14] = [
         ("rows", &c.rows),
         ("updates", &c.updates),
         ("vectors", &c.vectors),
@@ -121,6 +123,7 @@ fn counts(c: &Counts, level: usize) -> Map<String, J> {
         ("histories", &c.nodes),
         ("rounds", &c.rounds),
         ("models_met", &c.met),
+        ("models_looked_at", &c.looked),
         ("models_by_tables", &c.by_tables),
         ("models_worked_on", &c.worked),
         ("models_settled", &c.settled),
@@ -178,6 +181,9 @@ pub fn main(argv: &[String]) -> Result<(), String> {
             None => Box::new(std::io::stdout()),
         };
         let settings: Vec<Option<&str>> = args.get("settings").map_or(vec![None], |text| text.split(';').map(Some).collect());
+        if args.has("proof") && (args.words.len() > 1 || args.has("settings")) {
+            return Err("--proof FILE is for one decision".into());
+        }
         for path in &args.words {
             belief::reset();
             let stem = Path::new(path).file_stem().map(|x| x.to_string_lossy().into_owned());
@@ -268,13 +274,16 @@ fn cap(args: &Args) -> Result<Cap, String> {
 
 fn search(problem: &Problem, start: &Start, args: &Args) -> Result<Map<String, J>, String> {
     let config = config(args)?;
+    if args.has("proof") && (!args.has("from-start") || config.joint || args.has("again") || args.has("clock")) {
+        return Err("--proof needs --from-start and goes with none of --joint, --again and --clock".into());
+    }
     let budget = numbers(args, "budget")?.pop().unwrap_or(u64::MAX);
     let mut row = row_head(problem, "one-search", if budget == u64::MAX { -1 } else { budget as i64 }, 0, 0, 0);
     let inside: Vec<&str> = config.inside[1..problem.level.max(2)].iter().map(|&o| name(o)).collect();
     row.insert(
         "options".into(),
         json!({"top": name(config.top), "inside": inside, "half": config.half, "own_first": config.own_first, "branch": config.branch,
-               "settle": config.settle_first, "share": config.share, "shared": config.shared, "merge": config.merge, "reuse": config.reuse, "proven": config.proven,
+               "settle": config.settle_first, "eager": config.eager, "share": config.share, "shared": config.shared, "merge": config.merge, "reuse": config.reuse, "proven": config.proven,
                "single": config.single, "joint": config.joint, "open_past": config.open_past, "set": config.set}),
     );
     row.insert("replay".into(), J::from(start.replay.as_str()));
@@ -399,6 +408,18 @@ fn decision(minds: &mut Minds, problem: &Problem, model: &Model, args: &Args, bu
     }
     if !marks.is_empty() {
         row.insert("marks".into(), J::Array(marked));
+    }
+    if let Some(path) = args.get("proof") {
+        // The row is complete. What follows is in none of its counts.
+        let domain = problem.json["domain"].as_str().ok_or("a problem without a domain")?;
+        let text = match proven {
+            true => minds.proof(&mut tree, &exact::build(&problem.physics, problem.level), leader, &*problem.physics, domain).map_err(|e| e.to_string()),
+            false => Err("the decision is not proven".to_string()),
+        };
+        match text {
+            Ok(text) => std::fs::write(path, text).map_err(|e| format!("{path}: {e}"))?,
+            Err(why) => eprintln!("no proof in {path}: {why}"),
+        }
     }
     Ok(row)
 }

@@ -18,10 +18,12 @@ use crate::belief::Error;
 use crate::exact::TIE_TOLERANCE;
 use crate::num::{argmax, argmin, max};
 
+mod alone;
 mod joint;
 mod past;
 mod plans;
 
+pub use alone::{reached, Claim};
 use joint::Flow;
 use past::Past;
 use plans::{News, Plans};
@@ -444,17 +446,24 @@ impl Minds {
             node.gaps.resize(own * own * node.entries.len(), 0.0);
         }
         if open { node.unsettled += 1 } else { node.settled.iter_mut().for_each(|s| *s += 1) }
-        self.refresh(t, n, t.nodes[n as usize].entries.len() - 1, (1 << own) - 1, (1 << own) - 1);
+        // It has no part in the sums yet.
+        self.recount(t, n, t.nodes[n as usize].entries.len() - 1, (1 << own) - 1, (1 << own) - 1, 0);
     }
 
     /// The lower bounds of an entry under the own actions `lower` and the upper ones under `upper` have changed, or its item, and then all of
     /// them are named: its part in the values, and in their differences at the root.
     fn refresh(&mut self, t: &mut Tree, n: u32, e: usize, lower: u32, upper: u32) {
+        let read = t.nodes[n as usize].count(e, lower, upper, t.verdict.possible, -1.0);
+        self.recount(t, n, e, lower, upper, read);
+    }
+
+    /// The same for an entry whose old part is taken out of the sums, for which `read` numbers were read.
+    fn recount(&mut self, t: &mut Tree, n: u32, e: usize, lower: u32, upper: u32, mut read: usize) {
         let (own, others, pairs) = (self.side[t.agent].n, self.side[t.agent].others, t.verdict.possible);
         let node = &mut t.nodes[n as usize];
-        let mut read = node.count(e, lower, upper, pairs, -1.0);
         let entry = &node.entries[e];
         let item = &self.items[entry.item as usize];
+        let actions = item.possible.count_ones() as usize;
         t.news.stirred.push(entry.item);
         if item.done && std::mem::replace(&mut node.open[e], false) {
             node.unsettled -= 1;
@@ -469,14 +478,14 @@ impl Minds {
             let row = &entry.up[a * others..(a + 1) * others];
             ends[own + a] = if item.done { mean(row, item.possible) } else { extremes(|k| row[k], item).1 };
         }
-        read += (lower.count_ones() + upper.count_ones()) as usize * others;
+        read += (lower.count_ones() + upper.count_ones()) as usize * actions;
         if n == 0 && !item.done {
             // An item that is not settled plays by one law, the same whatever the agent does, so it is charged with the worst of its possible
             // actions for the difference, not for each value alone.
             for (x, b) in differences(lower, upper, pairs) {
                 let (l, u) = (&entry.lo[x * others..(x + 1) * others], &entry.up[b * others..(b + 1) * others]);
                 node.gaps[own * (own * e + x) + b] = extremes(|k| l[k] - u[k], item).0;
-                read += 2 * others;
+                read += 2 * actions;
             }
         }
         read += node.count(e, lower, upper, pairs, 1.0) + node.add_up(pairs);
@@ -1102,7 +1111,7 @@ impl Minds {
                     let item = &self.items[entry.item as usize];
                     let ends = if item.done { (mean(lo, item.possible), mean(up, item.possible)) } else { (extremes(|k| lo[k], item).0, extremes(|k| up[k], item).1) };
                     *all = (all.0 + ends.0, all.1 + ends.1);
-                    read += 2 * others;
+                    read += 2 * item.possible.count_ones() as usize;
                 }
             }
             values[n as usize] = (all[node.act_lo].0, all.iter().map(|x| x.1).collect());
@@ -1124,7 +1133,7 @@ impl Minds {
                     let part = |row: &[f64], a: usize| if entry.passed >> a & 1 == 1 { 0.0 } else { mean(row, item.possible) };
                     part(lo, x) - part(up, b)
                 };
-                read += 2 * others;
+                read += 2 * item.possible.count_ones() as usize;
             }
             margins.push(margin);
         }
@@ -1351,8 +1360,7 @@ impl Minds {
                 for group in sorted_by_item(atoms).chunk_by(|x, y| x.1 == y.1) {
                     mass.push((NOW, group[0].1, group.iter().map(|x| (x.0, x.2)).collect()));
                 }
-                let tree = self.plant_later(agent, level, steps, mass)?;
-                self.later_item(x, (a, o), tree)
+                self.later_item(x, steps, mass)?
             };
             out.push((o, next));
         }
