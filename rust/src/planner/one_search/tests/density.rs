@@ -364,7 +364,7 @@ fn examine_density(problem: &Problem, seed: u64) -> Result<(u64, u64), String> {
             return Err(wrong);
         }
         let best = q.iter().fold(f64::NEG_INFINITY, |m, &v| m.max(v));
-        if best - q[chosen] > LOSS + EPS * largest / probability {
+        if best - q[chosen] > LOSS * largest + EPS * largest / probability {
             return Err(format!("settled {settle}: action {chosen} loses {}", best - q[chosen]));
         }
     }

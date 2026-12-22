@@ -6,7 +6,7 @@
 //!   far are drawn: j is drawn from the density and acts optimally, i's actions are random among those that cannot end the episode. The first
 //!   N different histories in the order of the seeds are kept.
 //! - `ipomcp density FILE.json ... [--out FILE.jsonl]` decides them from the start of the game with models of the past left open.
-//!   An action is returned once its loss is proven to be at most 1e-6. `--settle`: the control, every cell is cut and solved until no part
+//!   An action is returned once its loss is proven to be at most 1e-6 of the largest return that i can have. `--settle`: the control, every cell is cut and solved until no part
 //!   above 1e-7 of the prior is open. `--points N`: the density is replaced by N single models for each of its parts. `--limit N`: a
 //!   decision is given up at N products.
 //!
@@ -30,8 +30,9 @@ use crate::pyval::V;
 use crate::rng::PyRandom;
 use crate::run::{Args, GAMMA};
 
-/// The loss up to which an action counts as best. Thin layers of the cells, on which rounding hides what the other agent does, would leave
-/// two equally good actions undecided at the tolerance of the single models.
+/// The loss up to which an action counts as best, as a part of the largest return that i can have. Two equally good actions could not be told
+/// apart at the tolerance of the single models: cells that are too small to be cut stay open, and rounding hides what the other agent does on
+/// thin layers of the others.
 pub const LOSS: f64 = 1e-6;
 
 /// (state, probability), sorted by state.
@@ -282,7 +283,7 @@ pub fn config(settle: bool) -> Config {
     Config { shared: true, open_past: true, settle_first: settle, ..Config::default() }
 }
 
-/// Works until an action is proven to lose at most `LOSS`, and returns it with what it can lose. `look` sees every round.
+/// Works until an action is proven to lose at most `LOSS`, and returns it with what it can lose (see there). `look` sees every round.
 pub fn decide(minds: &mut Minds, t: &mut Tree, mut look: impl FnMut(&mut Minds, &Tree)) -> (usize, f64, Result<(), Error>) {
     let mut end = minds.settle(t).map(|_| minds.freshen(t, true));
     loop {
@@ -304,13 +305,13 @@ pub fn decide(minds: &mut Minds, t: &mut Tree, mut look: impl FnMut(&mut Minds, 
     }
 }
 
-/// What own action `x` can lose at most, by these margins. An action that is out is worse than another one, and nobody works out its margins.
+/// What own action `x` can lose at most, by these margins, as a part of the largest return. An action that is out is worse than another one, and nobody works out its margins.
 fn loss(minds: &Minds, t: &Tree, margin: &[f64], x: usize) -> f64 {
     // Margins carry the probability of what the agent has seen, which is known up to an interval that may begin at 0.
     let (n, (least, most)) = (minds.side[0].n, minds.reach(t));
     let charge = minds.rounding[0] * most + minds.charge(0);
     let short = bits(t.verdict.possible).filter(|&b| b != x).fold(0.0, |m, b| max(m, charge - margin[x * n + b]));
-    if short > 0.0 { short / least } else { 0.0 }
+    if short > 0.0 { short / least / minds.largest[0] } else { 0.0 }
 }
 
 /// One decision and its counts.
