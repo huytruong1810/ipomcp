@@ -17,6 +17,10 @@ const OTHERS: [&str; 11] =
 
 // ---------------------------------------------------------------- problems
 
+/// Whether the planner of this program makes the observation probabilities of an action when it first follows it, as the timed program does. Before,
+/// it made those of all actions. The lines `planner-timed` and `planner` are the two; the one that is this program's planner must agree with it in all.
+const TIMED: bool = false;
+
 struct Case {
     name: String,
     physics: Rc<dyn Physics>,
@@ -340,7 +344,7 @@ fn check_without_dropping(case: &Case, exact: &mut Exact, m: &Rc<Model>, q: &[f6
     }
 }
 
-/// `planner` against our planner itself: the same tree, the same bounds to the last bit, the same stores and the same counts.
+/// `planner` and `planner-timed` against our planner itself: the same tree, the same bounds to the last bit, the same stores and the same counts.
 fn check_planner(case: &Case, e: &Engine, t: &Tree, m: &Rc<Model>, what: &str) {
     let mut p = Planner::new(case.physics.clone(), case.level, case.horizon, 1_000_000, 1_000_000, 0, 0, false).unwrap();
     for &(a, o) in &case.history {
@@ -386,15 +390,23 @@ fn check_planner(case: &Case, e: &Engine, t: &Tree, m: &Rc<Model>, what: &str) {
     }
     assert_eq!(bank.filter.sizes().0, e.store.successors.len(), "{what}: nested beliefs formed");
     assert_eq!(bank.rewards.values().map(|r| r.len()).sum::<usize>(), e.store.rewards.len(), "{what}: rewards");
-    // Our planner at this commit makes the observation probabilities of all actions, the timed program those of the actions that it follows.
-    assert!(if e.rules.all_outlooks { bank.laws.len() == e.store.outlooks.len() } else { bank.laws.len() >= e.store.outlooks.len() }, "{what}: observation probabilities");
+    let (theirs, mine) = (bank.laws.len(), e.store.outlooks.len());
+    let right = match (e.rules.all_outlooks, TIMED) {
+        (true, true) => theirs <= mine,
+        (false, false) => theirs >= mine,
+        _ => theirs == mine,
+    };
+    assert!(right, "{what}: {mine} observation probabilities, our planner has {theirs}");
     if !e.rules.all_outlooks {
         let own: FxHashSet<u32> = t.nodes.iter().map(|h| h.model.cid).collect();
         let followed: FxHashSet<(u32, usize)> = t.nodes.iter().flat_map(|h| (0..h.q.len()).filter(|&a| h.opened[a]).map(|a| (h.model.cid, a))).collect();
         assert!(e.store.outlooks.keys().all(|k| !own.contains(&k.0) || followed.contains(k)), "{what}: observation probabilities of an action that was not followed");
     }
     for (key, mine) in &e.store.outlooks {
-        let law = &bank.laws[key];
+        let Some(law) = bank.laws.get(key) else {
+            assert!(e.rules.all_outlooks && TIMED, "{what}: observation probabilities that our planner has not made");
+            continue;
+        };
         assert!(law.len() == mine.len() && law.iter().zip(mine.iter()).all(|(x, y)| x.0 == y.0 && bits(x.1) == bits(y.1)), "{what}: observation probabilities");
     }
     for agent in 0..2 {
