@@ -133,21 +133,35 @@ fn check_history(h: &History, exact: &mut Exact, what: &str) {
     }
 }
 
-/// A number that two models share if their nested beliefs are equal to 10 digits. The factor keeps common fractions off the edges of rounding.
-fn signature(m: &Rc<Model>, done: &mut FxHashMap<u32, u64>) -> u64 {
-    use std::hash::{DefaultHasher, Hash, Hasher};
-    let Some(b) = &m.belief else { return m.frame.agent as u64 };
-    if let Some(&x) = done.get(&m.cid) {
-        return x;
+/// Numbers for models: two have the same if their beliefs agree in every probability up to rounding, the models inside told apart in the same way.
+#[derive(Default)]
+struct Kinds {
+    of: FxHashMap<u32, usize>,
+    alike: FxHashMap<(usize, usize, Vec<(u32, usize)>), Vec<(Vec<f64>, usize)>>,
+    many: usize,
+}
+
+impl Kinds {
+    fn of(&mut self, m: &Rc<Model>) -> usize {
+        if let Some(&kind) = self.of.get(&m.cid) {
+            return kind;
+        }
+        // The same atom twice: models that differ by rounding only.
+        let mut atoms: std::collections::BTreeMap<(u32, usize), f64> = Default::default();
+        for (s, other, p) in m.belief.iter().flat_map(|b| b.mass.iter()) {
+            *atoms.entry((*s, self.of(other))).or_default() += p;
+        }
+        let (places, mine): (Vec<_>, Vec<f64>) = atoms.into_iter().unzip();
+        let alike = self.alike.entry((m.frame.agent, m.frame.level, places)).or_default();
+        let near = |x: &&(Vec<f64>, usize)| x.0.iter().zip(&mine).all(|(p, q)| (p - q).abs() <= 1e-12);
+        let kind = alike.iter().find(near).map(|x| x.1).unwrap_or_else(|| {
+            alike.push((mine.clone(), self.many));
+            self.many += 1;
+            self.many - 1
+        });
+        self.of.insert(m.cid, kind);
+        kind
     }
-    let mut atoms: Vec<(u32, u64, u64)> = b.mass.iter().map(|(s, other, p)| (*s, signature(other, done), (p * 6.180339887e9).round() as u64)).collect();
-    atoms.sort_unstable();
-    // The same atom twice: models that differ by rounding only.
-    let atoms: Vec<(u32, u64, u64)> = atoms.chunk_by(|x, y| (x.0, x.1) == (y.0, y.1)).map(|x| (x[0].0, x[0].1, x.iter().map(|y| y.2).sum())).collect();
-    let mut hasher = DefaultHasher::new();
-    (m.frame.agent, m.frame.level, atoms).hash(&mut hasher);
-    done.insert(m.cid, hasher.finish());
-    hasher.finish()
 }
 
 /// The histories of the whole tree and the actions opened in it; `different` gets every belief with its steps to go.
@@ -258,9 +272,9 @@ fn check_counts(case: &Case, e: &Engine, t: &Tree, what: &str) {
         for (level, graph) in e.graphs.iter().enumerate().take(case.level).skip(1) {
             assert_eq!(e.work[level].histories, if e.rules.exact_models { e.store.values.keys().filter(|x| e.level_of(x.0) == level).count() } else { graph.nodes.len() } as u64, "{what}: histories at level {level}");
         }
-        let mut done = FxHashMap::default();
+        let mut kinds = Kinds::default();
         let models: FxHashMap<u32, Rc<Model>> = e.store.first.values().map(|x| (x.cid, x.clone())).collect();
-        assert_eq!(models.values().map(|x| signature(x, &mut done)).collect::<FxHashSet<_>>().len(), models.len(), "{what}: two beliefs that are one");
+        assert_eq!(models.values().map(|x| kinds.of(x)).collect::<FxHashSet<_>>().len(), models.len(), "{what}: two beliefs that are one");
         // The models met are those in the beliefs of the histories one level up, whatever these beliefs were formed for.
         for level in (2..=case.level).filter(|_| !e.rules.exact_models && !e.rules.two_steps) {
             let nodes = if level == case.level { &t.nodes } else { &e.graphs[level].nodes };
@@ -332,9 +346,9 @@ fn check_laws(case: &Case, e: &Engine, t: &Tree, exact: &mut Exact, what: &str, 
 /// Without dropping, `bb` makes the whole tree and nothing else, once for every different belief unless equal histories are kept apart, and its values
 /// are the exact ones; with dropping it never does more.
 fn check_without_dropping(case: &Case, exact: &mut Exact, m: &Rc<Model>, q: &[f64], rows_with_dropping: u64) {
-    let (mut all, mut done) = (FxHashMap::default(), FxHashMap::default());
+    let (mut all, mut kinds) = (FxHashMap::default(), Kinds::default());
     let whole = whole_tree(exact, m, case.horizon, &mut all);
-    let different: FxHashSet<(u64, usize)> = all.iter().map(|(&(_, r), m)| (signature(m, &mut done), r)).collect();
+    let different: FxHashSet<(usize, usize)> = all.iter().map(|(&(_, r), m)| (kinds.of(m), r)).collect();
     for (method, all) in [("bb-whole", (different.len(), different.len() * q.len())), ("bb-whole-apart", whole)] {
         let (mut e, start) = engine(case, method);
         let t = search(&mut e, &start, |_| {});
