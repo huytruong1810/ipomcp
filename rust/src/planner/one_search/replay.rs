@@ -9,9 +9,18 @@ use crate::belief::{self, Ctx, Error, FilterState, Model};
 use crate::exact::{self, REFERENCE_BRANCHES};
 use crate::physics::Physics;
 
-struct Replay {
-    minds: Minds,
+/// The exact filter with this search behind it.
+pub struct Replay {
+    pub minds: Minds,
     filter: FilterState,
+}
+
+impl Replay {
+    pub fn new(physics: &Rc<dyn Physics>, horizon: usize, gamma: f64, cap: Cap) -> Replay {
+        let mut minds = Minds::new(physics, horizon, gamma, Config::default());
+        minds.cap = cap;
+        Replay { minds, filter: FilterState::exact(REFERENCE_BRANCHES) }
+    }
 }
 
 impl Ctx for Replay {
@@ -30,12 +39,7 @@ impl Ctx for Replay {
 
 /// The belief of agent i, (its action, its observation) for each step so far, and the work of the searches behind it. `cap` stops it.
 pub fn replayed(physics: &Rc<dyn Physics>, level: usize, horizon: usize, gamma: f64, history: &[(usize, u32)], cap: Cap) -> Result<(Rc<Model>, Counts), Error> {
-    let mut minds = Minds::new(physics, horizon, gamma, Config::default());
-    minds.cap = cap;
-    let mut replay = Replay { minds, filter: FilterState::exact(REFERENCE_BRANCHES) };
-    let mut model = exact::build(physics, level);
-    for &(a, o) in history {
-        model = belief::advance(&mut replay, &model, a, o, Some(false))?;
-    }
+    let mut replay = Replay::new(physics, horizon, gamma, cap);
+    let model = history.iter().try_fold(exact::build(physics, level), |model, &(a, o)| belief::advance(&mut replay, &model, a, o, Some(false)))?;
     Ok((model, replay.minds.counts))
 }

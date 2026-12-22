@@ -6,10 +6,108 @@
 use super::command::{known_digests, refuse_known};
 use super::*;
 use crate::belief::{self, Ctx};
+use crate::domains::{Joint, Native};
 use crate::exact::{build, Exact, REFERENCE_BRANCHES};
 use crate::planner::variants;
+use crate::pyval::V;
 use crate::rng::PyRandom;
 use crate::run::GAMMA;
+
+/// A small domain made at random, for what the five domains show rarely: policies that change with every observation, observations that only
+/// some of the other agent's actions can cause, ties, episodes that end. The rewards depend on both actions.
+struct Small {
+    seed: u64,
+    states: usize,
+    actions: [usize; 2],
+    observations: usize,
+    ends: bool,
+    /// By (state, joint action): (next state, probability).
+    moves: Vec<Vec<(u8, f64)>>,
+    /// By (next state, joint action, agent): the law of the observation.
+    seen: Vec<Vec<f64>>,
+    /// By (state, joint action): the rewards of both agents, and what the next state adds to them.
+    rewards: Vec<[f64; 2]>,
+    goals: Vec<[f64; 2]>,
+}
+
+impl Small {
+    fn new(seed: u64) -> Small {
+        let mut rng = PyRandom::from_text(&format!("one-search/small/{seed}"));
+        let (states, observations) = (2 + rng.choice(3), 2 + rng.choice(2));
+        let actions = [2 + rng.choice(2), 2 + rng.choice(2)];
+        let (ends, whole, noise) = (states > 2 && rng.choice(3) == 0, rng.choice(2) == 0, [0.0, 0.1, 0.3][rng.choice(3)]);
+        let rows = states * actions[0] * actions[1];
+        let mut moves = Vec::new();
+        for _ in 0..rows {
+            let (to, other) = (rng.choice(states) as u8, rng.choice(states) as u8);
+            moves.push(if to == other || rng.choice(3) == 0 { vec![(to, 1.0)] } else { vec![(to, 0.7), (other, 0.3)] });
+        }
+        let mut seen = Vec::new();
+        for _ in 0..2 * rows {
+            // Mostly one observation, or no sign at all.
+            let sign = rng.choice(observations);
+            seen.push(if rng.choice(4) == 0 {
+                vec![1.0 / observations as f64; observations]
+            } else {
+                (0..observations).map(|o| if o == sign { 1.0 - noise } else { noise / (observations - 1) as f64 }).collect()
+            });
+        }
+        let mut reward = || if whole { rng.choice(7) as f64 - 3.0 } else { 8.0 * rng.random() - 4.0 };
+        let rewards = (0..rows).map(|_| [reward(), reward()]).collect();
+        let goals = (0..states).map(|_| [reward(), reward()]).collect();
+        Small { seed, states, actions, observations, ends, moves, seen, rewards, goals }
+    }
+
+    fn row(&self, state: u8, joint: Joint) -> usize {
+        (state as usize * self.actions[0] + joint[0]) * self.actions[1] + joint[1]
+    }
+}
+
+impl Native for Small {
+    type S = u8;
+    fn identity(&self) -> (&'static str, &'static str, V) {
+        ("tests", "Small", V::Int(self.seed as i64))
+    }
+    fn actions(&self, agent: usize) -> &'static [&'static str] {
+        &["a", "b", "c"][..self.actions[agent]]
+    }
+    fn initial(&self) -> Vec<(u8, f64)> {
+        let n = self.states - self.ends as usize;
+        (0..n).map(|k| (k as u8, 1.0 / n as f64)).collect()
+    }
+    fn transition(&self, state: &u8, joint: Joint) -> Vec<(u8, f64)> {
+        self.moves[self.row(*state, joint)].clone()
+    }
+    fn observation(&self, following: &u8, joint: Joint, agent: usize) -> Vec<(V, f64)> {
+        let law = &self.seen[2 * self.row(*following, joint) + agent];
+        law.iter().enumerate().filter(|x| *x.1 > 0.0).map(|(o, &p)| (V::Int(o as i64), p)).collect()
+    }
+    fn reward(&self, state: &u8, joint: Joint, following: &u8, agent: usize) -> f64 {
+        self.rewards[self.row(*state, joint)][agent] + self.goals[*following as usize][agent]
+    }
+    fn terminal(&self, state: &u8) -> bool {
+        self.ends && *state as usize == self.states - 1
+    }
+    fn reward_bounds(&self, agent: usize) -> (f64, f64) {
+        let ends = |list: &[[f64; 2]]| list.iter().map(|x| x[agent]).fold((f64::INFINITY, f64::NEG_INFINITY), |m, x| (min(m.0, x), max(m.1, x)));
+        let (rewards, goals) = (ends(&self.rewards), ends(&self.goals));
+        (rewards.0 + goals.0, rewards.1 + goals.1)
+    }
+    fn all_observations(&self, _agent: usize) -> Vec<V> {
+        (0..self.observations).map(|o| V::Int(o as i64)).collect()
+    }
+    fn value(&self, state: &u8) -> V {
+        V::Int(*state as i64)
+    }
+}
+
+/// A variant of a domain, or with "small" the small domain of this seed.
+fn physics_of(domain: &str, seed: u64) -> Rc<dyn Physics> {
+    match domain {
+        "small" => Rc::new(crate::physics::Tables::new(Small::new(seed), &format!("small-{seed}"))),
+        _ => variants::physics(domain).unwrap(),
+    }
+}
 
 /// A decision of agent i after some steps.
 struct Case {
@@ -237,8 +335,13 @@ fn examine_all(domain: &str, level: usize, horizon: usize, steps: usize, seeds: 
     let (settings, mut problems, mut rounds, mut wrong) = (settings(), 0, 0, Vec::new());
     for seed in seeds {
         belief::reset();
-        let physics = variants::physics(domain).unwrap();
+        let physics = physics_of(domain, seed);
         let Some(case) = played(&physics, level, horizon, steps, seed) else { continue };
+        // From level 3 on a model may meet an observation that it holds impossible: then the exact solver has no value either.
+        if let Err(Error::Unsupported(_)) = Exact::new(physics.clone(), horizon, GAMMA, REFERENCE_BRANCHES, usize::MAX).q_values(&case.model, horizon) {
+            assert!(level > 2, "{domain} level {level} seed {seed}: no exact value");
+            continue;
+        }
         problems += 1;
         // The default on every problem, one of the others in turn, and one of them from the start of the game with the past open.
         let other = &settings[1 + (seed as usize + steps + level) % (settings.len() - 1)];
@@ -279,6 +382,11 @@ fn run_lines(lines: &[&str]) {
 }
 
 #[test]
+fn small_domains_made_at_random() {
+    run_lines(&["small 1 4 1 0-19", "small 2 2 1 0-59", "small 2 3 2 100-159", "small 2 4 1 200-209", "small 3 2 2 240-279", "small 3 3 1 300-307"]);
+}
+
+#[test]
 fn small_problems_of_every_domain() {
     run_lines(&[
         "tiger-joint-v1 1 3 1 0-5",
@@ -303,6 +411,84 @@ fn small_problems_of_every_domain() {
 fn more_problems() {
     let Some(text) = std::env::var("ONE_SEARCH_CHECK").ok().filter(|x| !x.is_empty()) else { return };
     run_lines(&text.split(';').map(str::trim).filter(|x| !x.is_empty()).collect::<Vec<_>>());
+}
+
+/// `ONE_SEARCH_MAKE="DOMAIN LEVEL HORIZON STEPS SEEDS WANT;..."` with `ONE_SEARCH_FOLDER` and `ONE_SEARCH_KNOWN`: writes problem files that the
+/// exact solver cannot reach, so without exact values. The other agent acts by its exact policy, as this search proves it; agent i's actions
+/// are uniform among those that cannot end the episode. A listed belief is left out.
+#[test]
+fn make_problems() {
+    let var = |name: &str| std::env::var(name).ok().filter(|x| !x.is_empty());
+    let Some(text) = var("ONE_SEARCH_MAKE") else { return };
+    let folder = var("ONE_SEARCH_FOLDER").expect("ONE_SEARCH_FOLDER");
+    let known = known_digests(&std::fs::read_to_string(var("ONE_SEARCH_KNOWN").expect("ONE_SEARCH_KNOWN")).unwrap()).unwrap();
+    for line in text.split(';').map(str::trim).filter(|x| !x.is_empty()) {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        let [domain, level, horizon, steps, seeds, want] = words[..] else { panic!("six words, not {line:?}") };
+        let (level, horizon, steps, want): (usize, usize, usize, usize) = (level.parse().unwrap(), horizon.parse().unwrap(), steps.parse().unwrap(), want.parse().unwrap());
+        let (first, last) = seeds.split_once('-').expect("FIRST-LAST");
+        let (mut written, mut listed) = (Vec::new(), 0);
+        for seed in first.parse::<u64>().unwrap()..=last.parse().unwrap() {
+            if written.len() == want {
+                break;
+            }
+            belief::reset();
+            let physics = variants::physics(domain).unwrap();
+            let mut replay = replay::Replay::new(&physics, horizon, GAMMA, Cap { products: 2_000_000_000, memory_kib: 2_500_000 });
+            let Some(history) = simulated(&mut replay, &physics, level, steps, seed) else { continue };
+            let model = match replayed(&physics, level, horizon, GAMMA, &history, Cap { products: 4_000_000_000, memory_kib: 2_500_000 }) {
+                Ok((model, _)) => model,
+                Err(e) => {
+                    println!("  {line} seed {seed}: {e}");
+                    continue;
+                }
+            };
+            let belief = model.belief.as_ref().unwrap();
+            let digest = belief::digest_of(belief).to_string();
+            if refuse_known(&digest, &known).is_err() {
+                listed += 1;
+                continue;
+            }
+            if written.contains(&digest) {
+                continue;
+            }
+            let steps_json: Vec<serde_json::Value> = history.iter().map(|&(a, o)| serde_json::json!([physics.action_name(0, a), physics.obs_value(o).to_json()])).collect();
+            let row = serde_json::json!({"domain": domain, "level": level, "horizon": horizon, "seed": seed, "steps": steps, "history": steps_json,
+                                         "support": belief.mass.len(), "digest": digest});
+            std::fs::write(format!("{folder}/n_{domain}_l{level}_h{horizon}_s{steps}_{seed}.json"), format!("{row}\n")).unwrap();
+            written.push(digest);
+        }
+        println!("{line}: {} written, {listed} listed and left out", written.len());
+    }
+}
+
+/// A history of agent i against the other agent's exact policy; none if the episode ends or a nested model meets what it excludes.
+fn simulated(replay: &mut replay::Replay, physics: &Rc<dyn Physics>, level: usize, steps: usize, seed: u64) -> Option<Vec<(usize, u32)>> {
+    let mut rng = PyRandom::from_text(&format!("one-search/made/{seed}"));
+    let mut draw = |law: &[(u32, f64)]| law[rng.choices(&law.iter().map(|x| x.1).collect::<Vec<_>>(), 1)[0]].0;
+    let start = build(physics, level);
+    let mut other = start.belief.as_ref().unwrap().mass[0].1.clone();
+    let mut state = draw(&physics.initial().iter().map(|x| (x.0, x.1)).collect::<Vec<_>>());
+    let mut history = Vec::new();
+    for _ in 0..steps {
+        let b = draw(&belief::action_distribution(replay, &other).ok()?.iter().map(|x| (x.0 as u32, x.1)).collect::<Vec<_>>()) as usize;
+        let safe: Vec<(u32, f64)> =
+            (0..physics.n_actions(0)).filter(|&a| !physics.transition(state, [a, b]).iter().any(|t| physics.terminal(t.to))).map(|a| (a as u32, 1.0)).collect();
+        if safe.is_empty() {
+            return None;
+        }
+        let joint = [draw(&safe) as usize, b];
+        state = draw(&physics.transition(state, joint).iter().map(|t| (t.to, t.p)).collect::<Vec<_>>());
+        if physics.terminal(state) {
+            return None;
+        }
+        history.push((joint[0], draw(&physics.observe(state, joint, 0))));
+        let seen = draw(&physics.observe(state, joint, 1));
+        if other.frame.level > 0 {
+            other = belief::advance(replay, &other, b, seen, Some(false)).ok()?;
+        }
+    }
+    Some(history)
 }
 
 #[test]
