@@ -134,3 +134,28 @@ pub fn load(path: &Path) -> Result<Problem, String> {
     let q = json.get("q").and_then(J::as_object).map(|q| q.iter().map(|(a, x)| (a.clone(), x.as_f64().unwrap())).collect());
     Ok(Problem { level: number("level")?, horizon: number("horizon")?, physics, q, history, json })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Nothing lies on the human's start cell, and every other place is as likely as in the study's world.
+    #[test]
+    fn another_start_cell_is_free() {
+        for start in [(1, 0), (1, 1)] {
+            let states = WumpusFrom { start }.initial();
+            let mut places = [[0; 9]; 3];
+            for (state, p) in &states {
+                assert_eq!(*p, 1.0 / 2048.0);
+                assert_eq!((state.human.x, state.human.y), start);
+                assert_eq!(state.pits.len(), 1);
+                for (count, cell) in places.iter_mut().zip([(state.wumpus.x, state.wumpus.y), state.gold, state.pits[0]]) {
+                    count[(cell.0 * 3 + cell.1) as usize] += 1;
+                }
+            }
+            for count in places {
+                assert!((0..9).all(|c| count[c] == if (c / 3, c % 3) == (start.0 as usize, start.1 as usize) { 0 } else { 256 }), "{count:?}");
+            }
+        }
+    }
+}
