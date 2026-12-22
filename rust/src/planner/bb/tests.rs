@@ -12,7 +12,8 @@ use crate::domains::Joint;
 use crate::exact::{build, Exact};
 
 const LADDER: [&str; 8] = ["bb", "s1", "s1r", "s2", "s3", "s4", "s5", "planner"];
-const OTHERS: [&str; 8] = ["bb-repeat", "bb-shifted", "bb-early", "bb-early-sequences", "hsvi", "hsvi-sequences", "hsvi-early", "exact"];
+const OTHERS: [&str; 10] =
+    ["bb-repeat", "bb-shifted", "bb-early", "bb-early-sequences", "bb-apart", "hsvi", "hsvi-sequences", "hsvi-early", "hsvi-apart", "exact"];
 
 // ---------------------------------------------------------------- problems
 
@@ -55,6 +56,12 @@ fn cases(name: &str, physics: &Rc<dyn Physics>, level: usize, horizon: usize, st
     out
 }
 
+impl Engine {
+    fn level_of(&self, cid: u32) -> usize {
+        self.store.first[&cid].frame.level
+    }
+}
+
 fn engine(case: &Case, method: &str) -> (Engine, Rc<Model>) {
     let mut e = Engine::new(case.physics.clone(), case.level, case.horizon, Rules::named(method).unwrap(), u64::MAX);
     let m = e.replay(&build(&case.physics, case.level), &case.history).unwrap();
@@ -77,6 +84,7 @@ fn follow(e: &mut Engine, m: &Rc<Model>, whole_set: bool, mut look: impl FnMut(&
         if e.rules.one_branch && e.rules.late_beliefs {
             assert!(t.nodes.len() <= before + 1, "more than one new history in a round");
         }
+        assert!(t.moved);
         look(&t);
     }
     e.finish(&t);
@@ -118,14 +126,32 @@ fn check_history(h: &History, exact: &mut Exact, what: &str) {
     }
 }
 
-/// The histories of the whole tree and the actions opened in it.
-fn whole_tree(exact: &mut Exact, m: &Rc<Model>, r: usize) -> (usize, usize) {
+/// A number that two models share if their nested beliefs are equal to 10 digits. The factor keeps common fractions off the edges of rounding.
+fn signature(m: &Rc<Model>, done: &mut FxHashMap<u32, u64>) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let Some(b) = &m.belief else { return m.frame.agent as u64 };
+    if let Some(&x) = done.get(&m.cid) {
+        return x;
+    }
+    let mut atoms: Vec<(u32, u64, u64)> = b.mass.iter().map(|(s, other, p)| (*s, signature(other, done), (p * 6.180339887e9).round() as u64)).collect();
+    atoms.sort_unstable();
+    // The same atom twice: models that differ by rounding only.
+    let atoms: Vec<(u32, u64, u64)> = atoms.chunk_by(|x, y| (x.0, x.1) == (y.0, y.1)).map(|x| (x[0].0, x[0].1, x.iter().map(|y| y.2).sum())).collect();
+    let mut hasher = DefaultHasher::new();
+    (m.frame.agent, m.frame.level, atoms).hash(&mut hasher);
+    done.insert(m.cid, hasher.finish());
+    hasher.finish()
+}
+
+/// The histories of the whole tree and the actions opened in it; `different` gets every belief with its steps to go.
+fn whole_tree(exact: &mut Exact, m: &Rc<Model>, r: usize, different: &mut FxHashMap<(u32, usize), Rc<Model>>) -> (usize, usize) {
+    different.insert((m.cid, r), m.clone());
     let (mut histories, mut openings) = (1, 0);
     for a in 0..exact.physics.n_actions(m.frame.agent) {
         openings += 1;
         if r > 1 {
             for (_, _, next) in &exact.branches(m, a).unwrap().successors {
-                let (h, o) = whole_tree(exact, next, r - 1);
+                let (h, o) = whole_tree(exact, next, r - 1, different);
                 (histories, openings) = (histories + h, openings + o);
             }
         }
@@ -162,15 +188,16 @@ fn check(case: &Case, methods: &[&str], deep: bool) -> bool {
         let mut proven = false;
         let t = search(&mut e, &start, |t| {
             assert!(!(early && proven), "{what}: round {} came after the proof", t.rounds);
-            proven = proves(&t.nodes[0].q, t.whole_set);
+            let root = &t.nodes[t.root];
+            proven = proves(&root.q, t.whole_set);
             for a in 0..q.len() {
-                assert!(inside(q[a], t.nodes[0].q[a]), "{what}: round {}: value {} of action {a} outside {:?}", t.rounds, q[a], t.nodes[0].q[a]);
-                assert!(!(t.nodes[0].dropped[a] && best[a]), "{what}: round {}: a best action was dropped: {q:?}", t.rounds);
+                assert!(inside(q[a], root.q[a]), "{what}: round {}: value {} of action {a} outside {:?}", t.rounds, q[a], root.q[a]);
+                assert!(!(root.dropped[a] && best[a]), "{what}: round {}: a best action was dropped: {q:?}", t.rounds);
             }
         });
         rows.insert(method, e.spent);
         assert_eq!(e.spent, e.work.iter().flat_map(|w| w.rows).sum::<u64>());
-        let root = &t.nodes[0];
+        let root = &t.nodes[t.root];
         let (certain, plausible) = plausible_sets(&root.q, TIE_TOLERANCE, e.plans[0].rounding).unwrap();
         let leader = leader(&root.q);
         assert!(best[leader], "{what}: the leader {leader} is not a best action of {q:?}");
@@ -183,7 +210,7 @@ fn check(case: &Case, methods: &[&str], deep: bool) -> bool {
         } else {
             assert!(root.solved && root.hi - root.lo <= e.plans[0].epsilon, "{what}: an end with an open value");
         }
-        check_counts(case, &e, &t, &m, &what);
+        check_counts(case, &e, &t, &what);
         if method == "planner" {
             check_planner(case, &e, &t, &m, &what);
         }
@@ -192,7 +219,7 @@ fn check(case: &Case, methods: &[&str], deep: bool) -> bool {
                 check_history(h, &mut exact, &what);
             }
         }
-        check_laws(&mut e, &t, &mut exact, &what, deep);
+        check_laws(case, &e, &t, &mut exact, &what, deep);
     }
     // The early ends cut a search short and change nothing else.
     for (early, late) in [("bb-early", "bb-repeat"), ("bb-early-sequences", "bb"), ("hsvi-early", "hsvi")] {
@@ -200,15 +227,23 @@ fn check(case: &Case, methods: &[&str], deep: bool) -> bool {
             assert!(x <= y, "{}: {early} needs {x} products, {late} {y}", case.name);
         }
     }
-    if deep && methods.contains(&"bb") && whole_tree(&mut exact, &m, case.horizon).0 < 100_000 {
+    if deep && methods.contains(&"bb") && whole_tree(&mut exact, &m, case.horizon, &mut FxHashMap::default()).0 < 100_000 {
         check_without_dropping(case, &mut exact, &m, &q, rows["bb"]);
     }
     true
 }
 
 /// The counters of i's own level against its tree, and the models met against the beliefs of i that were formed.
-fn check_counts(case: &Case, e: &Engine, t: &Tree, m: &Rc<Model>, what: &str) {
-    let w = &e.work[case.level];
+fn check_counts(case: &Case, e: &Engine, t: &Tree, what: &str) {
+    let (w, m) = (&e.work[case.level], &t.nodes[t.root].model);
+    if e.rules.merge {
+        for (level, graph) in e.graphs.iter().enumerate().take(case.level).skip(1) {
+            assert_eq!(e.work[level].histories, if e.rules.exact_models { e.store.values.keys().filter(|x| e.level_of(x.0) == level).count() } else { graph.nodes.len() } as u64, "{what}: histories at level {level}");
+        }
+        let mut done = FxHashMap::default();
+        let models: FxHashMap<u32, Rc<Model>> = e.store.first.values().map(|x| (x.cid, x.clone())).collect();
+        assert_eq!(models.values().map(|x| signature(x, &mut done)).collect::<FxHashSet<_>>().len(), models.len(), "{what}: two beliefs that are one");
+    }
     let opened: usize = t.nodes.iter().map(|h| h.opened.iter().filter(|&&x| x).count()).sum();
     assert_eq!((w.histories, w.openings, w.rounds), (t.nodes.len() as u64, opened as u64, t.rounds), "{what}: histories, openings, rounds");
     assert_eq!(e.spent, e.work.iter().flat_map(|w| w.rows).sum::<u64>(), "{what}: products");
@@ -225,8 +260,9 @@ fn check_counts(case: &Case, e: &Engine, t: &Tree, m: &Rc<Model>, what: &str) {
     assert_eq!(e.work[1..case.level].iter().map(|w| w.by_tables + w.searched).sum::<u64>(), e.store.laws.len() as u64, "{what}: models solved");
 }
 
-/// The actions of every model of j that a search asked for, against the exact solver; with `deep` a second search of each, history by history.
-fn check_laws(e: &mut Engine, t: &Tree, exact: &mut Exact, what: &str, deep: bool) {
+/// The actions of every model of j that a search asked for, against the exact solver; with `deep` also every history of their searches, and a search of
+/// each on its own.
+fn check_laws(case: &Case, e: &Engine, t: &Tree, exact: &mut Exact, what: &str, deep: bool) {
     let mut models: IndexMap<u32, Rc<Model>> = IndexMap::new();
     let mut open: Vec<Rc<Belief>> = t.nodes.iter().map(|h| h.model.belief.clone().unwrap()).collect();
     while let Some(b) = open.pop() {
@@ -243,16 +279,21 @@ fn check_laws(e: &mut Engine, t: &Tree, exact: &mut Exact, what: &str, deep: boo
         let right = belief::action_distribution(exact, other).unwrap();
         assert_eq!(law[..], right[..], "{what}: the actions of a model of j at level {}", other.frame.level);
         if deep && !e.rules.exact_models {
-            let start = e.plant(other, true).unwrap();
+            let new = || Engine::new(case.physics.clone(), case.level, case.horizon, e.rules, u64::MAX);
+            let mut alone = new();
+            let start = alone.plant(other, true).unwrap();
             let level = other.frame.level;
-            if e.ended(&start).unwrap() && !start.nodes[0].opened.contains(&true) { again[level].0 += 1 } else { again[level].1 += 1 }
+            if alone.ended(&start).unwrap() && !start.nodes[start.root].opened.contains(&true) { again[level].0 += 1 } else { again[level].1 += 1 }
             let (early, mut proven) = (e.rules.early, false);
-            let tree = follow(e, other, true, |t| {
+            let tree = follow(&mut new(), other, true, |t| {
                 assert!(!(early && proven), "{what}: round {} at a model of j came after the proof", t.rounds);
-                proven = proves(&t.nodes[0].q, true);
+                proven = proves(&t.nodes[t.root].q, true);
             });
             tree.nodes.iter().for_each(|h| check_history(h, exact, what));
         }
+    }
+    if deep {
+        e.graphs.iter().flat_map(|graph| &graph.nodes).for_each(|h| check_history(h, exact, what));
     }
     // The beliefs of the last two steps are no histories of the tree when both are solved at once: their models are not seen here.
     let all = e.store.laws.keys().all(|cid| models.contains_key(cid));
@@ -264,19 +305,24 @@ fn check_laws(e: &mut Engine, t: &Tree, exact: &mut Exact, what: &str, deep: boo
     }
 }
 
-/// Without dropping, `bb` makes the whole tree and nothing else, and its values are the exact ones; with dropping it never does more.
+/// Without dropping, `bb` makes the whole tree and nothing else, once for every different belief unless equal histories are kept apart, and its values
+/// are the exact ones; with dropping it never does more.
 fn check_without_dropping(case: &Case, exact: &mut Exact, m: &Rc<Model>, q: &[f64], rows_with_dropping: u64) {
-    let (mut e, start) = engine(case, "bb-tree");
-    let t = search(&mut e, &start, |_| {});
-    let whole = whole_tree(exact, m, case.horizon);
-    assert_eq!((t.nodes.len(), t.nodes.iter().map(|h| h.opened.iter().filter(|&&x| x).count()).sum()), whole, "{}: the whole tree", case.name);
-    let root = &t.nodes[0];
-    assert!(q.iter().zip(&root.q).all(|(&x, b)| inside(x, *b) && b.1 - b.0 <= 1e-9 * max(1.0, x.abs())), "{}: {:?} is not {q:?}", case.name, root.q);
-    let (mut b, start) = engine(case, "bb");
-    let cut = search(&mut b, &start, |_| {});
-    assert!(cut.nodes.len() <= t.nodes.len() && rows_with_dropping <= e.spent, "{}: more than the whole tree", case.name);
-    for (w, all) in b.work.iter().zip(&e.work) {
-        assert!(w.histories <= all.histories && w.openings <= all.openings && w.rounds <= all.rounds && w.met.len() <= all.met.len(), "{}: more than the whole tree", case.name);
+    let (mut all, mut done) = (FxHashMap::default(), FxHashMap::default());
+    let whole = whole_tree(exact, m, case.horizon, &mut all);
+    let different: FxHashSet<(u64, usize)> = all.iter().map(|(&(_, r), m)| (signature(m, &mut done), r)).collect();
+    for (method, all) in [("bb-whole", (different.len(), different.len() * q.len())), ("bb-whole-apart", whole)] {
+        let (mut e, start) = engine(case, method);
+        let t = search(&mut e, &start, |_| {});
+        assert_eq!((t.nodes.len(), t.nodes.iter().map(|h| h.opened.iter().filter(|&&x| x).count()).sum()), all, "{} {method}: the whole tree", case.name);
+        let root = &t.nodes[t.root];
+        assert!(q.iter().zip(&root.q).all(|(&x, b)| inside(x, *b) && b.1 - b.0 <= 1e-9 * max(1.0, x.abs())), "{}: {:?} is not {q:?}", case.name, root.q);
+        let (mut b, start) = engine(case, if method == "bb-whole" { "bb" } else { "bb-apart" });
+        let cut = search(&mut b, &start, |_| {});
+        assert!(cut.nodes.len() <= t.nodes.len() && rows_with_dropping <= e.spent, "{}: more than the whole tree", case.name);
+        for (w, all) in b.work.iter().zip(&e.work) {
+            assert!(w.histories <= all.histories && w.openings <= all.openings && w.rounds <= all.rounds && w.met.len() <= all.met.len(), "{} {method}: more than the whole tree", case.name);
+        }
     }
 }
 
@@ -463,6 +509,7 @@ fn order_of_the_steps_in_the_published_example() {
         branches: vec![],
         opened: vec![false; 3],
         complete: vec![false; 3],
+        round: 0,
     };
     let step = |b0: &mut History, values, dropped: [bool; 3], next: usize| {
         e.drop(&plan, b0).unwrap();
@@ -512,11 +559,12 @@ fn ends_at_given_bounds() {
                     branches: vec![],
                     opened: vec![false; 3],
                     complete: vec![false; 3],
+                    round: 0,
                 };
                 e.drop(&e.plans[0], &mut root).unwrap();
                 e.close(&e.plans[0], &mut root).unwrap();
                 let closed = root.solved;
-                let end = e.ended(&Tree { nodes: vec![root], whole_set, rounds: 1 }).unwrap();
+                let end = e.ended(&Tree { nodes: vec![root], whole_set, rounds: 1, ..Tree::default() }).unwrap();
                 let expected = match (method, whole_set) {
                     ("bb-early", false) => one,
                     ("bb-early", true) => set,
@@ -695,6 +743,7 @@ fn products_counted_twice() {
             for method in LADDER.iter().chain(&OTHERS) {
                 let (mut e, m) = engine(&case, method);
                 e.decide(&m, None).0.unwrap();
+                let m = e.whole(&m).unwrap();
                 let counted = count_again(&e, &m);
                 let both_ways = e.store.opened.keys().any(|&(cid, a)| e.work.iter().any(|w| w.updates > 0) && e.store.successors.keys().any(|k| (k.0, k.1) == (cid, a)));
                 assert!(if both_ways && *method != "exact" { counted <= e.spent } else { counted == e.spent }, "{} {method}: {counted} is not {}", case.name, e.spent);
