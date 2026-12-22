@@ -5,11 +5,9 @@ use sha2::{Digest, Sha512};
 const N: usize = 624;
 const M: usize = 397;
 
-#[derive(Clone)]
 pub struct PyRandom {
     mt: [u32; N],
     index: usize,
-    #[cfg(feature = "trace")]
     name: String,
 }
 
@@ -57,7 +55,6 @@ impl PyRandom {
         Self {
             mt,
             index: N,
-            #[cfg(feature = "trace")]
             name: stream_name(_seed),
         }
     }
@@ -80,7 +77,9 @@ impl PyRandom {
 
     fn uniform(&mut self) -> f64 {
         let (a, b) = (self.next_u32() >> 5, self.next_u32() >> 6);
-        (f64::from(a) * 67108864.0 + f64::from(b)) * (1.0 / 9007199254740992.0)
+        let x = (f64::from(a) * 67108864.0 + f64::from(b)) * (1.0 / 9007199254740992.0);
+        println!("{}\t{}", self.name, crate::num::float_hex(x));
+        x
     }
 
     /// `random()`
@@ -94,7 +93,9 @@ impl PyRandom {
 
     /// `getrandbits(k)` for 1 <= k <= 32
     pub fn getrandbits(&mut self, k: u32) -> u32 {
-        self.next_u32() >> (32 - k)
+        let word = self.next_u32() >> (32 - k);
+        println!("{}\t{k} bits {word}", self.name);
+        word
     }
 
     /// The index that `choice` picks in a sequence of n > 0 elements.
@@ -167,8 +168,7 @@ fn join(picked: &[usize]) -> String {
     picked.iter().map(|k| k.to_string()).collect::<Vec<_>>().join(" ")
 }
 
-/// A stream's name in a trace: the first 12 characters of its seed, and a quote for each earlier stream with the same seed.
-#[cfg(feature = "trace")]
+/// A stream's name: its seed, and the number of earlier streams with the same seed.
 fn stream_name(seed: &str) -> String {
     use std::cell::RefCell;
     use std::collections::HashMap;
@@ -178,8 +178,7 @@ fn stream_name(seed: &str) -> String {
         *count += 1;
         *count - 1
     });
-    let short: String = seed.chars().take(12).map(|c| if c == ' ' { '_' } else { c }).collect();
-    short + &"'".repeat(earlier)
+    format!("{seed} #{earlier}")
 }
 
 #[cfg(test)]
