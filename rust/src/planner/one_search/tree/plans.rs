@@ -211,7 +211,15 @@ impl Minds {
         let (own, others) = (self.side[t.agent].n, self.side[t.agent].others);
         let Some(place) = t.places.get(&x) else { return (0.0, 0, 1) };
         let item = &self.items[x as usize];
-        let (mut sum, mut widest, mut read) = (0.0, (0.0, 0), place.histories.len() + place.late.len());
+        // The histories that both know, by number. The shorter list is gone through: a model that waits at many histories has few of them in a plan.
+        let entry = |n: u32| t.nodes[n as usize].at.get(&x).map(|&e| (n, e as usize));
+        let mut here: Vec<(u32, usize)> = if place.histories.len() <= plans.at.len() {
+            place.histories.iter().filter(|n| plans.at.contains_key(n)).filter_map(|&n| entry(n)).collect()
+        } else {
+            plans.at.keys().filter_map(|&n| entry(n)).collect()
+        };
+        here.sort_unstable();
+        let (mut sum, mut widest, mut read) = (0.0, (0.0, 0), place.histories.len().min(plans.at.len()) + place.late.len());
         let mut found = |width: f64, worst: &dyn Fn() -> usize| {
             sum += width;
             if width > widest.0 {
@@ -221,10 +229,9 @@ impl Minds {
         for late in place.late.iter().filter_map(|&k| t.past.late(k)) {
             found(late.ends[3] - late.ends[2], &|| self.worst_late(t, late, a));
         }
-        for &n in &place.histories {
-            let (Some(at), node) = (plans.at.get(&n), &t.nodes[n as usize]) else { continue };
-            let Some(&e) = node.at.get(&x) else { continue };
-            let (entry, e) = (&node.entries[e as usize], e as usize);
+        for (n, e) in here {
+            let (at, node) = (&plans.at[&n], &t.nodes[n as usize]);
+            let entry = &node.entries[e];
             let row = |bounds: &[f64], a: usize, k: usize| bounds[a * others + k];
             read += 4;
             if n == 0 {

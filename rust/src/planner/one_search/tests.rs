@@ -9,7 +9,7 @@ use super::command::{known_digests, refuse_known};
 use super::*;
 use crate::num::argmax;
 use crate::belief::{self, Ctx};
-use crate::domains::{Joint, Native};
+use crate::domains::{pe_goals, Joint, Native, PursuitEvasion, RunnerChaser, Tiger, Uav, PE_BLOCKED, PE_CHASER_STARTS, PE_RUNNER_STARTS};
 use crate::exact::{build, Exact, REFERENCE_BRANCHES};
 use crate::planner::variants;
 use crate::pyval::V;
@@ -104,10 +104,45 @@ impl Native for Small {
     }
 }
 
-/// A variant of a domain, or with "small" the small domain of this seed.
+/// A variant of `variants::physics`; "small", a domain made at random; or "any-..." for a domain of the study with sensors, rewards or starts
+/// drawn by the seed.
 fn physics_of(domain: &str, seed: u64) -> Rc<dyn Physics> {
+    let mut rng = PyRandom::from_text(&format!("one-search/{domain}/{seed}"));
+    let mut between = |lo: f64, hi: f64| lo + (hi - lo) * rng.random();
+    let name = format!("{domain}-{seed}");
+    fn tables<D: Native + 'static>(domain: D, name: &str) -> Rc<dyn Physics> {
+        Rc::new(crate::physics::Tables::new(domain, name))
+    }
     match domain {
-        "small" => Rc::new(crate::physics::Tables::new(Small::new(seed), &format!("small-{seed}"))),
+        "small" => tables(Small::new(seed), &name),
+        "any-tiger" => {
+            let growl = [between(0.55, 0.97), between(0.55, 0.97)];
+            tables(Tiger { growl, creak: between(0.4, 0.97), solo_penalty: between(0.0, 10.0).round(), ..Tiger::joint(between(5.0, 60.0).round()) }, &name)
+        }
+        "any-uav" => {
+            let (uav_accuracy, target_accuracy) = (between(0.4, 0.97), between(0.4, 0.97));
+            let (spot_reward, step_cost, cell) = (between(10.0, 100.0).round(), between(0.0, 10.0).round(), between(0.0, 9.0) as i64);
+            tables(Uav { start: (cell / 3, cell % 3), uav_accuracy, target_accuracy, spot_reward, step_cost, ..Uav::default() }, &name)
+        }
+        "any-rc" => loop {
+            let made = RunnerChaser::new(["cap3", "cap4", "cap7"][between(0.0, 3.0) as usize]).unwrap();
+            let cells = (made.height * made.width) as f64;
+            let start = (between(0.0, cells) as i64, between(0.0, cells) as i64);
+            let free = |cell: &i64| !made.blocked.contains(cell) && !made.safe.contains(cell);
+            if start != made.start && start.0 != start.1 && free(&start.0) && free(&start.1) {
+                let name = format!("{domain}-{}-{}-{}", made.layout, start.0, start.1);
+                break tables(RunnerChaser { start, ..made }, &name);
+            }
+        },
+        "any-pe" => loop {
+            let (runner, chaser_start) = (PE_RUNNER_STARTS[between(0.0, 6.0) as usize], between(0.0, 64.0) as i64);
+            // Never the study's own starts.
+            if chaser_start != runner && !PE_BLOCKED.contains(&chaser_start) && !PE_CHASER_STARTS.contains(&chaser_start) {
+                let goals = pe_goals(runner).iter().copied().filter(|&g| g != chaser_start).collect();
+                let name = format!("{domain}-{runner}-{chaser_start}");
+                break tables(PursuitEvasion { chaser_start, goals, ..PursuitEvasion::new(runner, PE_CHASER_STARTS[0]).unwrap() }, &name);
+            }
+        },
         _ => variants::physics(domain).unwrap(),
     }
 }
