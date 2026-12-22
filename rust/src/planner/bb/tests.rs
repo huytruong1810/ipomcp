@@ -773,12 +773,15 @@ fn a_belief_may_lose_a_state() {
     assert!(fewer > 0 && none > 0, "{fewer} beliefs lost a state, {none} observations have no belief");
 }
 
-/// Two thousand problems over the five domains at levels 1 to 3 and horizons 1 to the study's. PART=k/n takes every n-th of them.
+/// Two thousand problems at levels 1 to 3 and horizons 1 to the study's. PART=k/n takes every n-th of them, DOMAINS=tiger,uav,pe those of these domains
+/// alone, TIMES=2 twice as many beliefs of each kind.
 #[test]
 #[ignore]
 fn two_thousand_problems() {
     let part = std::env::var("PART").unwrap_or("1/1".into());
     let (k, n) = part.split_once('/').map(|(k, n)| (k.parse::<usize>().unwrap(), n.parse::<usize>().unwrap())).unwrap();
+    let domains = std::env::var("DOMAINS").unwrap_or("tiger,uav,wumpus,rc,pe".into());
+    let times = std::env::var("TIMES").map_or(1, |x| x.parse::<usize>().unwrap());
     assert!(known().is_some(), "KNOWN_BELIEFS=LIST is needed here");
     let names = |base: &str, last: usize| (1..=last).map(|v| format!("{base}-v{v}")).collect::<Vec<_>>();
     let pe: Vec<String> = [2, 5, 23, 54, 56, 59].iter().flat_map(|r| names(&format!("pe-r{r}"), 2)).collect();
@@ -813,10 +816,10 @@ fn two_thousand_problems() {
             for &horizon in &horizons {
                 for &steps in &steps {
                     index += 1;
-                    if index % n != k % n {
+                    if index % n != k % n || !domains.split(',').any(|x| x == domain) {
                         continue;
                     }
-                    for case in cases(&name, &variants::physics(&name).unwrap(), level, horizon, steps, want) {
+                    for case in cases(&name, &variants::physics(&name).unwrap(), level, horizon, steps, want * times) {
                         // The whole tree tells whether a second look at every history can be afforded.
                         let (mut e, m) = engine(&case, "exact");
                         e.limit = 150_000;
