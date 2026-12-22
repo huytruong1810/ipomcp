@@ -889,6 +889,42 @@ fn numbers_read_in_one_round() {
     }
 }
 
+/// When a round comes to a history that other ways lead to as well, its open actions first take over what their children know by then.
+#[test]
+fn a_round_brings_its_histories_up_to_date() {
+    let mut behind = 0;
+    for (name, level, horizon, steps) in [("tiger-joint-v1", 1, 3, 0), ("tiger-joint-v3", 2, 3, 1), ("uav-v1", 2, 3, 1), ("rc-cap4-v2", 2, 6, 1), ("pe-r2-v1", 2, 4, 1)] {
+        for case in cases(name, &variants::physics(name).unwrap(), level, horizon, steps, 2) {
+            for method in ["bb", "bb-repeat", "s1", "s2", "s3", "bb-early", "hsvi"] {
+                let (mut e, m) = engine(&case, method);
+                let mut t = e.plant(&m, false).unwrap();
+                while !e.ended(&t).unwrap() {
+                    // Before the round: what the children of every open action give.
+                    let mut fresh = Vec::new();
+                    for (k, h) in t.nodes.iter().enumerate() {
+                        for a in (0..h.q.len()).filter(|&a| h.opened[a] && !h.dropped[a] && !h.branches[a].is_empty()) {
+                            let reward = e.reward(&h.model, a).unwrap();
+                            let ends = |b: &Branch| b.child.map_or((b.lo, b.hi), |c| (b.p * t.nodes[c].lo, b.p * t.nodes[c].hi));
+                            let sum = |end: fn((f64, f64)) -> f64| reward + GAMMA * fsum(h.branches[a].iter().map(|b| end(ends(b))));
+                            fresh.push((k, a, h.q[a], (sum(|x| x.0), sum(|x| x.1))));
+                        }
+                    }
+                    e.round(&mut t).unwrap();
+                    let gap = e.plans[0].gap;
+                    for (k, a, old, new) in fresh.into_iter().filter(|x| t.nodes[x.0].round == t.stamp) {
+                        let q = t.nodes[k].q[a];
+                        behind += (old.0 < new.0 - gap || new.1 < old.1 - gap) as usize;
+                        assert!(new.0 - gap <= q.0 && q.1 <= new.1 + gap, "{} {method}: action {a} of history {k} has {q:?} after a round, its children gave {new:?} before", case.name);
+                    }
+                }
+            }
+        }
+        belief::reset();
+    }
+    println!("actions that were behind their children when a round came: {behind}");
+    assert!(behind > 10);
+}
+
 /// The look-ups behind the first bounds of all histories: for each state of a mass the entries by first action, or by whole sequence where the mass
 /// lies at several states, and those of the upper table unless both hold the same numbers; before them, with j's modeled actions, every first step.
 fn lookups_again(e: &Engine, start: &Rc<Model>) -> u64 {
