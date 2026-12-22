@@ -13,7 +13,8 @@
 //!   is at most epsilon.
 //! - `bb-early`, `hsvi-early`: the same with the best end that they can have. A search ends as soon as what is asked is known: at i's root when the
 //!   largest lower value is at least the upper value of every other action, at a model of j when its set of best actions is known.
-//! - `s1` to `s5`, `planner`: the ladder, each step on top of the one before (`Rules::named`). The last is our planner with exact beliefs.
+//! - `s1` to `s5`, `planner`: the ladder, each step on top of the one before (`Rules::named`). The last is our planner with exact beliefs, as it was at
+//!   commit 90bdba5; `planner-timed` is the one of the timed program, which leaves out products that nothing asks for.
 //! - `exact`: the exact solver of `exact.rs` with its products counted.
 //!
 //! The tables over physical states are those of `state_tables.rs` and `published.rs`; `planner` alone keeps the ones of our planner.
@@ -82,10 +83,12 @@ pub struct Rules {
     /// Beliefs that differ by rounding only are one, and histories of one level with the same belief and steps to go are one, in all searches of the
     /// level: what is learnt on one way to them holds on all.
     merge: bool,
-    /// Habits of our planner that change no bound: its own tables over physical states; a new history gets the observation probabilities of all its
-    /// actions, not of those only that the search follows; a search makes a first round even where the first bounds already tell the set of best
-    /// actions.
+    /// Habits of our planner that change no bound: its own tables over physical states; a search makes a first round even where the first bounds
+    /// already tell the set of best actions.
     habits: bool,
+    /// A habit that it had until commit 90bdba5: a new history gets the observation probabilities of all its actions. The timed program makes them for
+    /// an action when the search first follows it.
+    all_outlooks: bool,
 }
 
 impl Rules {
@@ -108,6 +111,7 @@ impl Rules {
             drop: true,
             merge: true,
             habits: false,
+            all_outlooks: false,
         };
         let s1 = Rules { modeled_step: true, ..bb };
         let s1r = Rules { sequences: false, ..s1 };
@@ -130,7 +134,8 @@ impl Rules {
             "s3" => s3,
             "s4" => s4,
             "s5" => s5,
-            "planner" => Rules { merge: false, habits: true, ..s5 },
+            "planner" => Rules { merge: false, habits: true, all_outlooks: true, ..s5 },
+            "planner-timed" => Rules { merge: false, habits: true, ..s5 },
             "hsvi" => hsvi,
             "hsvi-sequences" => Rules { sequences: true, ..hsvi },
             "hsvi-early" => Rules { early: true, ..hsvi },
@@ -825,7 +830,7 @@ impl Engine {
             h.solved = true;
             h.complete = vec![true; n];
         } else {
-            if self.rules.habits {
+            if self.rules.all_outlooks {
                 for a in 0..n {
                     self.outlook(&m, a)?;
                 }

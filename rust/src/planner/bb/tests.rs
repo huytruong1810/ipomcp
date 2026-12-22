@@ -11,7 +11,7 @@ use crate::belief::Belief;
 use crate::domains::Joint;
 use crate::exact::{build, Exact};
 
-const LADDER: [&str; 8] = ["bb", "s1", "s1r", "s2", "s3", "s4", "s5", "planner"];
+const LADDER: [&str; 9] = ["bb", "s1", "s1r", "s2", "s3", "s4", "s5", "planner-timed", "planner"];
 const OTHERS: [&str; 10] =
     ["bb-repeat", "bb-shifted", "bb-early", "bb-early-sequences", "bb-apart", "hsvi", "hsvi-sequences", "hsvi-early", "hsvi-apart", "exact"];
 
@@ -211,7 +211,7 @@ fn check(case: &Case, methods: &[&str], deep: bool) -> bool {
             assert!(root.solved && root.hi - root.lo <= e.plans[0].epsilon, "{what}: an end with an open value");
         }
         check_counts(case, &e, &t, &what);
-        if method == "planner" {
+        if method == "planner" || method == "planner-timed" {
             check_planner(case, &e, &t, &m, &what);
         }
         if deep {
@@ -220,6 +220,10 @@ fn check(case: &Case, methods: &[&str], deep: bool) -> bool {
             }
         }
         check_laws(case, &e, &t, &mut exact, &what, deep);
+    }
+    // The timed program does the same with fewer products.
+    if let (Some(x), Some(y)) = (rows.get("planner-timed"), rows.get("planner")) {
+        assert!(x <= y, "{}: the timed program needs {x} products, the one before {y}", case.name);
     }
     // The early ends cut a search short and change nothing else.
     for (early, late) in [("bb-early", "bb-repeat"), ("bb-early-sequences", "bb"), ("hsvi-early", "hsvi")] {
@@ -243,6 +247,12 @@ fn check_counts(case: &Case, e: &Engine, t: &Tree, what: &str) {
         let mut done = FxHashMap::default();
         let models: FxHashMap<u32, Rc<Model>> = e.store.first.values().map(|x| (x.cid, x.clone())).collect();
         assert_eq!(models.values().map(|x| signature(x, &mut done)).collect::<FxHashSet<_>>().len(), models.len(), "{what}: two beliefs that are one");
+        // The models met are those in the beliefs of the histories one level up, whatever these beliefs were formed for.
+        for level in (2..=case.level).filter(|_| !e.rules.exact_models && !e.rules.two_steps) {
+            let nodes = if level == case.level { &t.nodes } else { &e.graphs[level].nodes };
+            let met: FxHashSet<u32> = nodes.iter().flat_map(|h| h.model.belief.as_ref().unwrap().mass.iter().map(|x| x.1.cid)).collect();
+            assert_eq!(met, e.work[level - 1].met, "{what}: models met at level {}", level - 1);
+        }
     }
     let opened: usize = t.nodes.iter().map(|h| h.opened.iter().filter(|&&x| x).count()).sum();
     assert_eq!((w.histories, w.openings, w.rounds), (t.nodes.len() as u64, opened as u64, t.rounds), "{what}: histories, openings, rounds");
@@ -372,9 +382,10 @@ fn check_planner(case: &Case, e: &Engine, t: &Tree, m: &Rc<Model>, what: &str) {
     }
     assert_eq!(bank.filter.sizes().0, e.store.successors.len(), "{what}: nested beliefs formed");
     assert_eq!(bank.rewards.values().map(|r| r.len()).sum::<usize>(), e.store.rewards.len(), "{what}: rewards");
-    assert_eq!(bank.laws.len(), e.store.outlooks.len(), "{what}: observation probabilities");
-    for ((cid, a), law) in &bank.laws {
-        let mine = &e.store.outlooks[&(*cid, *a)];
+    // Our planner at this commit makes the observation probabilities of all actions, the timed program those of the actions that it follows.
+    assert!(if e.rules.all_outlooks { bank.laws.len() == e.store.outlooks.len() } else { bank.laws.len() >= e.store.outlooks.len() }, "{what}: observation probabilities");
+    for (key, mine) in &e.store.outlooks {
+        let law = &bank.laws[key];
         assert!(law.len() == mine.len() && law.iter().zip(mine.iter()).all(|(x, y)| x.0 == y.0 && bits(x.1) == bits(y.1)), "{what}: observation probabilities");
     }
     for agent in 0..2 {
