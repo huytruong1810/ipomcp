@@ -17,7 +17,7 @@ use super::{merged, scaled, Entry, Sum, Tree};
 use crate::belief::Error;
 
 /// By item: its mass, (state, weight).
-type Arriving = Vec<(u32, Vec<(u32, f64)>)>;
+pub type Arriving = Vec<(u32, Vec<(u32, f64)>)>;
 
 /// The open items behind the entries with one step to go.
 #[derive(Clone, Default)]

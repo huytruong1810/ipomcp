@@ -15,7 +15,7 @@ use std::rc::Rc;
 use rustc_hash::FxHashMap;
 
 use super::sum::Sum;
-use super::{bits, by_item, quantized, same, undecided, verdict, Atom, Item, Kind, Minds, Order, Verdict};
+use super::{bits, by_item, quantized, same, undecided, verdict, Atom, Item, Kind, Minds, Order, Verdict, SAME};
 use crate::belief::Error;
 use crate::exact::TIE_TOLERANCE;
 use crate::num::{argmax, argmin, max};
@@ -28,7 +28,7 @@ mod plans;
 
 pub use alone::{reached, Claim};
 use joint::Flow;
-use last::Last;
+use last::{Arriving, Last};
 use past::Past;
 use plans::{News, Plans};
 
@@ -112,8 +112,9 @@ pub struct Node {
     /// These added up over the entries, without the mass that went on: by own action `[a]` and `[n + a]` the lower and the upper ends of what is
     /// settled, `[2 * n + a]` and `[3 * n + a]` those of what is open, and at the root `[4 * n + n * x + b]` the lower ends in the differences.
     sums: Vec<Sum>,
-    /// How many settled entries wait under each own action.
+    /// How many settled entries wait under each own action. With `Config::last` these entries themselves, and some that do not wait any more.
     settled: Vec<u32>,
+    ready: Vec<Vec<u32>>,
     /// For the checks: the changes since the sums were right, and how wrong they are, by `Minds::skew`.
     #[cfg(test)]
     wrong: (usize, f64),
@@ -149,6 +150,7 @@ impl Node {
             gaps: Vec::new(),
             sums: vec![Sum::default(); 4 * n + if root { n * n } else { 0 }],
             settled: vec![0; n],
+            ready: vec![Vec::new(); n],
             #[cfg(test)]
             wrong: (0, 0.0),
             acts: (0..n).map(|_| Act::default()).collect(),
@@ -465,7 +467,10 @@ impl Minds {
         if n == 0 {
             node.gaps.resize(own * own * node.entries.len(), 0.0);
         }
-        node.settled.iter_mut().for_each(|s| *s += !open as u32);
+        if !open {
+            node.settled.iter_mut().for_each(|s| *s += 1);
+            node.ready.iter_mut().filter(|_| self.config.last).for_each(|ready| ready.push(node.entries.len() as u32 - 1));
+        }
         // It has no part in the sums yet.
         self.recount(t, n, t.nodes[n as usize].entries.len() - 1, (1 << own) - 1, (1 << own) - 1, 0);
     }
@@ -487,6 +492,7 @@ impl Minds {
         t.news.stirred.push(entry.item);
         if item.done && std::mem::replace(&mut node.open[e], false) {
             node.settled.iter_mut().for_each(|s| *s += 1);
+            node.ready.iter_mut().filter(|_| self.config.last).for_each(|ready| ready.push(e as u32));
         }
         let ends = &mut node.ends[2 * own * e..2 * own * (e + 1)];
         for a in bits(lower) {
@@ -524,7 +530,9 @@ impl Minds {
         let mut flat: Vec<(u32, u32, u32, f64)> = Vec::new();
         let mut reward = 0.0;
         let mut moved: Vec<usize> = Vec::new();
-        for e in 0..t.nodes[n as usize].entries.len() {
+        let node = &t.nodes[n as usize];
+        let ready: Vec<u32> = if self.config.last { node.ready[a].clone() } else { (0..node.entries.len() as u32).collect() };
+        for e in ready.iter().map(|&e| e as usize) {
             let entry = &t.nodes[n as usize].entries[e];
             let item = &self.items[entry.item as usize];
             if entry.passed >> a & 1 == 1 || !item.done {
@@ -561,7 +569,8 @@ impl Minds {
             self.meet(behind[0].1)?;
         }
         // The cap may have been reached up to here, and then nothing has happened to the search. From here on nothing can fail.
-        let mut read = t.nodes[n as usize].entries.len();
+        let mut read = ready.len();
+        t.nodes[n as usize].ready[a].clear();
         for e in moved {
             if t.nodes[n as usize].open[e] {
                 // Settled a moment ago, by what this step has opened.
@@ -575,8 +584,10 @@ impl Minds {
         self.counts.reads[t.level] += read as u64;
         t.news.gained.push(n);
         t.news.turned.push(n);
+        // With `Config::last`: (observations that led to one history and get the same mass, this mass).
+        let mut alike: Vec<(Vec<(u32, f64)>, Arriving)> = Vec::new();
         for behind in flat.chunk_by(|x, y| x.0 == y.0) {
-            let mut arriving: Vec<(u32, Vec<(u32, f64)>)> = Vec::new();
+            let mut arriving: Arriving = Vec::new();
             for group in behind.chunk_by(|x, y| x.1 == y.1) {
                 let mut mass: Vec<(u32, f64)> = Vec::with_capacity(group.len());
                 for &(_, _, s, w) in group {
@@ -589,7 +600,17 @@ impl Minds {
                 mass.shrink_to_fit();
                 arriving.push((group[0].1, mass));
             }
-            self.deliver(t, n, a, behind[0].0, arriving)?;
+            if !self.config.last {
+                self.deliver(t, n, a, &[(behind[0].0, 0.0)], arriving)?;
+                continue;
+            }
+            match self.like(t, n, a, behind[0].0, &arriving, &alike) {
+                Some((k, more)) => alike[k].0.push((behind[0].0, more)),
+                None => alike.push((vec![(behind[0].0, 0.0)], arriving)),
+            }
+        }
+        for (observations, arriving) in alike {
+            self.deliver(t, n, a, &observations, arriving)?;
         }
         let node = &mut t.nodes[n as usize];
         node.acts[a].reward += reward;
@@ -603,12 +624,34 @@ impl Minds {
         Ok(())
     }
 
-    /// New mass, by item, comes to the history behind own action `a` at history `n` and observation `o`. If all mass there is then that of a
-    /// history known already, up to a factor, the way leads to that one from now on.
-    fn deliver(&mut self, t: &mut Tree, n: u32, a: usize, o: u32, mut arriving: Vec<(u32, Vec<(u32, f64)>)>) -> Result<(), Error> {
+    /// Which of these masses is the one that comes with observation `o` as well, up to the scales of the ways, if both lead to the same history;
+    /// and how much more comes with `o`, in the scale of this history.
+    fn like(&mut self, t: &Tree, n: u32, a: usize, o: u32, arriving: &Arriving, alike: &[(Vec<(u32, f64)>, Arriving)]) -> Option<(usize, f64)> {
+        let way = |o: u32| t.nodes[n as usize].acts[a].kids.iter().find(|k| k.0 == o);
+        let &(_, old, factor) = way(o)?;
+        let atoms = |mass: &Arriving, factor: f64| -> Vec<Atom> { mass.iter().flat_map(|(x, mass)| mass.iter().map(move |&(s, w)| (s, *x, w / factor))).collect() };
+        let here = atoms(arriving, factor);
+        for (k, (observations, mass)) in alike.iter().enumerate() {
+            let Some(there) = way(observations[0].0).filter(|there| there.1 == old).map(|there| atoms(mass, there.2)) else { continue };
+            self.counts.reads[t.level] += here.len() as u64;
+            let total: f64 = there.iter().map(|x| x.2).sum();
+            let far: f64 = here.iter().zip(&there).map(|(x, y)| (x.2 - y.2).abs()).sum();
+            if here.len() == there.len() && here.iter().zip(&there).all(|(x, y)| (x.0, x.1) == (y.0, y.1)) && far <= 0.5 * SAME * total {
+                return Some((k, here.iter().zip(&there).map(|(x, y)| x.2 - y.2).sum()));
+            }
+        }
+        None
+    }
+
+    /// New mass, by item, comes to the history behind own action `a` at history `n` and the first of these observations, and the same to the others
+    /// among them, which lead to the same history: each with how much more it is there. If all mass is then that of a history known already, up
+    /// to a factor, the ways lead to that one from now on.
+    fn deliver(&mut self, t: &mut Tree, n: u32, a: usize, observations: &[(u32, f64)], mut arriving: Arriving) -> Result<(), Error> {
+        let o = observations[0].0;
         let way = t.nodes[n as usize].acts[a].kids.iter().position(|k| k.0 == o);
         let (old, factor) = way.map_or((None, 1.0), |k| (Some(t.nodes[n as usize].acts[a].kids[k].1), t.nodes[n as usize].acts[a].kids[k].2));
         arriving.iter_mut().flat_map(|x| x.1.iter_mut()).for_each(|x| x.1 /= factor);
+        let place = |t: &Tree, o: u32| t.nodes[n as usize].acts[a].kids.iter().position(|k| k.0 == o).expect("a way");
         let mut whole = None;
         let last = self.config.last && t.nodes[n as usize].r == 2;
         if last {
@@ -629,14 +672,19 @@ impl Minds {
             if let Some(&known) = t.index.get(&key) {
                 let there = t.nodes[known as usize].whole.as_ref().expect("a history in the index");
                 if same(&there.1, &flat) {
-                    let new = (o, known, factor * total / there.2);
-                    let kids = &mut t.nodes[n as usize].acts[a].kids;
-                    let k = way.unwrap_or(kids.len());
-                    match way {
-                        Some(k) => kids[k] = new,
-                        None => kids.push(new),
-                    }
-                    if old != Some(known) {
+                    let there = there.2;
+                    for &(o, more) in observations {
+                        let kids = &mut t.nodes[n as usize].acts[a].kids;
+                        let way = kids.iter().position(|k| k.0 == o);
+                        let new = (o, known, way.map_or(1.0, |k| kids[k].2) * (total + more) / there);
+                        let k = way.unwrap_or(kids.len());
+                        match way {
+                            Some(k) => kids[k] = new,
+                            None => kids.push(new),
+                        }
+                        if old == Some(known) {
+                            continue;
+                        }
                         t.nodes[known as usize].above.push((n, a, k));
                         if let Some(old) = old {
                             self.leave(t, old, (n, a, k));
@@ -651,11 +699,24 @@ impl Minds {
                     return Ok(());
                 }
             }
+            for &(o, more) in &observations[1..] {
+                let k = place(t, o);
+                t.nodes[n as usize].acts[a].kids[k].2 *= 1.0 + more / total;
+            }
             whole = Some(Box::new((key, flat, total)));
         }
         let kid = match old {
-            // The mass comes by one of several ways: this one leads to a history of its own from now on.
-            Some(kid) if t.nodes[kid as usize].above.len() > 1 => self.split(t, kid, (n, a, way.unwrap())),
+            // The mass comes by some of several ways: these lead to a history of their own from now on.
+            Some(kid) if t.nodes[kid as usize].above.len() > observations.len() => {
+                let copy = self.split(t, kid, (n, a, way.unwrap()));
+                for &(o, _) in &observations[1..] {
+                    let from = (n, a, place(t, o));
+                    t.nodes[n as usize].acts[a].kids[from.2].1 = copy;
+                    t.nodes[copy as usize].above.push(from);
+                    self.leave(t, kid, from);
+                }
+                copy
+            }
             Some(kid) => kid,
             None => {
                 let kid = self.new_node(t, t.nodes[n as usize].r - 1, vec![(n, a, t.nodes[n as usize].acts[a].kids.len())]);

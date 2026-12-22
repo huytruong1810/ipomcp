@@ -118,7 +118,8 @@ impl Plans {
     pub fn widest_last(&self, narrow: f64) -> impl Iterator<Item = (u32, f64)> {
         let first = self.open_last.first().filter(|x| x.1 > narrow);
         let rest = std::iter::once_with(move || {
-            let mut all: Vec<(usize, f64)> = self.open_last.at_least(narrow).map(|k| (k, self.open_last.widths[self.open_last.widths.len() / 2 + k])).collect();
+            let width = |k: usize| self.open_last.widths[self.open_last.widths.len() / 2 + k];
+            let mut all: Vec<(usize, f64)> = self.open_last.at_least(narrow).map(|k| (k, width(k))).filter(|x| x.1 > narrow).collect();
             all.sort_by(|x, y| y.1.total_cmp(&x.1).then(x.0.cmp(&y.0)));
             all.into_iter().skip(1)
         });
