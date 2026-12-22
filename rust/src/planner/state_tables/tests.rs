@@ -1,0 +1,393 @@
+//! The tables against `Frontier` and against sums written out, at every state that can be met.
+
+use std::collections::BTreeSet;
+
+use rustc_hash::FxHashMap;
+
+use super::super::{variants, Frontier, LEVEL0};
+use super::*;
+use crate::domains::{Joint, Native};
+use crate::num::argmax;
+use crate::pyval::V;
+use crate::rng::PyRandom;
+use crate::run::GAMMA;
+
+const NAMES: &[&str] = &["a", "b", "c"];
+
+/// Random moves with one or two next states, a terminal state in half of the domains, observations that may be impossible, and rewards of both
+/// signs: whole numbers in half of the domains, so that ties occur.
+struct Random {
+    seed: i64,
+    states: usize,
+    observations: usize,
+    actions: [usize; 2],
+    ends: bool,
+    moves: Vec<Vec<(u8, f64)>>,
+    seen: Vec<Vec<f64>>,
+    rewards: Vec<[f64; 2]>,
+}
+
+impl Random {
+    fn new(seed: i64) -> Random {
+        let mut rng = PyRandom::from_text(&format!("domain/{seed}"));
+        let (states, observations) = (2 + rng.choice(3), 1 + rng.choice(3));
+        let actions = [2 + rng.choice(2), 2 + rng.choice(2)];
+        let (ends, whole) = (states > 2 && rng.choice(2) == 0, rng.choice(2) == 0);
+        let joints = actions[0] * actions[1];
+        let law = |rng: &mut PyRandom, n: usize| {
+            let mut parts: Vec<f64> = (0..n).map(|_| rng.choice(5) as f64).collect();
+            parts[rng.choice(n)] += 1.0;
+            let total: f64 = parts.iter().sum();
+            parts.into_iter().map(|p| p / total).collect::<Vec<f64>>()
+        };
+        let moves = (0..states * joints).map(|_| {
+            let (a, b) = (rng.choice(states), rng.choice(states));
+            let p = [0.25, 0.5, 0.75][rng.choice(3)];
+            if a == b { vec![(a as u8, 1.0)] } else { vec![(a as u8, p), (b as u8, 1.0 - p)] }
+        });
+        let moves = moves.collect();
+        let seen = (0..2 * states * joints).map(|_| law(&mut rng, observations)).collect();
+        let reward = |rng: &mut PyRandom| if whole { rng.choice(9) as f64 - 4.0 } else { 20.0 * rng.random() - 10.0 };
+        let rewards = (0..states * joints * states).map(|_| [reward(&mut rng), reward(&mut rng)]).collect();
+        Random { seed, states, observations, actions, ends, moves, seen, rewards }
+    }
+    fn row(&self, state: u8, joint: Joint) -> usize {
+        (state as usize * self.actions[0] + joint[0]) * self.actions[1] + joint[1]
+    }
+}
+
+impl Native for Random {
+    type S = u8;
+    fn identity(&self) -> (&'static str, &'static str, V) {
+        ("tests", "Random", V::Int(self.seed))
+    }
+    fn actions(&self, agent: usize) -> &'static [&'static str] {
+        &NAMES[..self.actions[agent]]
+    }
+    fn initial(&self) -> Vec<(u8, f64)> {
+        let n = self.states - self.ends as usize;
+        (0..n).map(|k| (k as u8, 1.0 / n as f64)).collect()
+    }
+    fn transition(&self, state: &u8, joint: Joint) -> Vec<(u8, f64)> {
+        self.moves[self.row(*state, joint)].clone()
+    }
+    fn observation(&self, following: &u8, joint: Joint, agent: usize) -> Vec<(V, f64)> {
+        let law = &self.seen[2 * self.row(*following, joint) + agent];
+        law.iter().enumerate().filter(|x| *x.1 > 0.0).map(|(o, &p)| (V::Int(o as i64), p)).collect()
+    }
+    fn reward(&self, state: &u8, joint: Joint, following: &u8, agent: usize) -> f64 {
+        self.rewards[self.row(*state, joint) * self.states + *following as usize][agent]
+    }
+    fn terminal(&self, state: &u8) -> bool {
+        self.ends && *state as usize == self.states - 1
+    }
+    fn reward_bounds(&self, agent: usize) -> (f64, f64) {
+        let all = || self.rewards.iter().map(|r| r[agent]);
+        (all().fold(f64::INFINITY, min), all().fold(f64::NEG_INFINITY, max))
+    }
+    fn all_observations(&self, _agent: usize) -> Vec<V> {
+        (0..self.observations).map(|o| V::Int(o as i64)).collect()
+    }
+    fn value(&self, state: &u8) -> V {
+        V::Int(*state as i64)
+    }
+}
+
+pub(in crate::planner) fn random(seed: i64) -> Rc<dyn Physics> {
+    Rc::new(crate::physics::Tables::new(Random::new(seed), &format!("random-{seed}")))
+}
+
+// ---------------------------------------------------------------- the numbers
+
+/// By steps to go: the states that any actions of both agents can reach from the start of the game.
+fn layers(physics: &Rc<dyn Physics>, horizon: usize) -> Vec<BTreeSet<u32>> {
+    let mut out = vec![BTreeSet::new(); horizon + 1];
+    out[horizon] = physics.initial().iter().filter(|x| x.1 > 0.0).map(|x| x.0).collect();
+    for r in (1..horizon).rev() {
+        for &s in &out[r + 1].clone() {
+            for joint in (0..physics.n_actions(0)).flat_map(|a| (0..physics.n_actions(1)).map(move |b| [a, b])) {
+                out[r].extend(physics.transition(s, joint).iter().filter(|t| t.p > 0.0 && !physics.terminal(t.to)).map(|t| t.to));
+            }
+        }
+    }
+    out
+}
+
+fn frontier(physics: &Rc<dyn Physics>, agent: usize) -> Frontier {
+    let others = physics.n_actions(1 - agent);
+    let level0 = Some((0..others).map(|b| (b, 1.0 / others as f64)).collect());
+    Frontier { agent, level0, kernels: Default::default(), qbar: Default::default(), alpha: Default::default(), nodes: Default::default() }
+}
+
+/// Every table of both agents at every state and number of steps to go; the number of entries compared.
+fn compare(physics: &Rc<dyn Physics>, horizon: usize) -> usize {
+    let mut compared = 0;
+    let layers = layers(physics, horizon);
+    for agent in 0..2 {
+        let (mut side, mut f) = (Side::new(physics, agent, GAMMA, horizon), frontier(physics, agent));
+        let (n, others) = (side.n, side.others);
+        let (lo, hi) = physics.reward_bounds(agent);
+        let mut returns = 0.0;
+        for r in 1..=horizon {
+            returns = 1.0 + GAMMA * returns;
+            let slack = 1e-12 * max(1.0, max(lo.abs(), hi.abs()) * returns);
+            let mut check = |new: f64, old: f64, up: bool| {
+                compared += 1;
+                let outward = if up { new - old } else { old - new };
+                assert!(if r == 1 { new == old } else { 0.0 <= outward && outward <= slack }, "{} agent {agent}, {r} steps to go, upper {up}: {new} is not {old}", physics.name());
+            };
+            for &s in &layers[r] {
+                for known in [false, true] {
+                    let (best, repeated) = (side.best(r, s, known), side.repeated(r, s, known));
+                    let (up, low) = (f.qbar(&**physics, GAMMA, r, s, known), f.alpha_lo(&**physics, GAMMA, r, s, known));
+                    for a in 0..n {
+                        check(best[a], up[a], true);
+                        check(repeated[a], low[a], false);
+                    }
+                    let same = if known { side.known(r, s) } else { side.below(r, s).iter().chain(side.above(r, s).iter()).copied().collect() };
+                    assert!(same.iter().zip(repeated.iter().chain(best.iter())).all(|(x, y)| x == y));
+                }
+                let pair = side.pair(r, s);
+                assert_eq!((pair.up.len(), pair.lo.len()), (n * others, n * others));
+                for (a, b) in (0..n).flat_map(|a| (0..others).map(move |b| (a, b))) {
+                    let kernel = f.kernel(&**physics, s, a, b);
+                    let mut groups = Vec::new();
+                    for (_, rows) in kernel.groups() {
+                        let next: Vec<(f64, Rc<[f64]>)> = rows.iter().map(|&(to, w)| (w, f.qbar(&**physics, GAMMA, r - 1, to, false))).collect();
+                        let by_action: Vec<f64> = (0..n).map(|k| fsum(next.iter().map(|(w, q)| w * q[k]))).collect();
+                        groups.push(by_action[argmax(by_action.iter().copied()).unwrap()]);
+                    }
+                    check(pair.up[a * others + b], kernel.reward + GAMMA * fsum(groups), true);
+                    let worst: Vec<f64> = kernel.alive.iter().map(|&(to, p)| p * f.alpha_lo(&**physics, GAMMA, r - 1, to, false)[a]).collect();
+                    check(pair.lo[a * others + b], kernel.reward + GAMMA * fsum(worst), false);
+                }
+            }
+        }
+        // Whatever is asked for again is there.
+        let made = side.table_products();
+        for r in 1..=horizon {
+            for &s in &layers[r] {
+                side.pair(r, s);
+                side.known(r, s);
+            }
+        }
+        assert_eq!(side.table_products(), made);
+        check_physics(physics, &mut side, &mut f, &layers);
+    }
+    compared
+}
+
+/// Events, averages and the laws that an own action can lead to, against the kernels.
+fn check_physics(physics: &Rc<dyn Physics>, side: &mut Side, f: &mut Frontier, layers: &[BTreeSet<u32>]) {
+    let near = |x: f64, y: f64| (x - y).abs() <= 1e-14 * max(1.0, y.abs());
+    for &s in layers.iter().flatten().collect::<BTreeSet<_>>() {
+        for a in 0..side.n {
+            let mut laws: Vec<(f64, FxHashMap<u32, f64>)> = Vec::new();
+            for b in 0..side.others {
+                let (event, kernel) = (side.event(s, a, b), f.kernel(&**physics, s, a, b));
+                let mut rows: Vec<(u32, u32, f64)> = event.next.iter().flat_map(|x| x.own.iter().map(|&(o, l)| (o, x.to, x.p * l))).filter(|x| x.2 > 0.0).collect();
+                let mut theirs: Vec<(u32, u32, f64)> = kernel.groups().flat_map(|(o, g)| g.iter().map(move |&(to, p)| (o, to, p))).filter(|x| x.2 > 0.0).collect();
+                rows.sort_by(|x, y| x.partial_cmp(y).unwrap());
+                theirs.sort_by(|x, y| x.partial_cmp(y).unwrap());
+                assert_eq!((event.reward, &rows), (kernel.reward, &theirs));
+                assert_eq!(event.own, 1 + event.next.iter().map(|x| x.own.len() as u64).sum::<u64>());
+                assert_eq!(event.both, 1 + event.next.iter().map(|x| (x.own.len() * x.other.len()) as u64).sum::<u64>());
+                let mut law: FxHashMap<u32, f64> = FxHashMap::default();
+                kernel.alive.iter().for_each(|&(to, p)| *law.entry(to).or_default() += p);
+                match laws.iter_mut().find(|x| x.1 == law) {
+                    Some(x) => x.0 = min(x.0, kernel.reward),
+                    None => laws.push((kernel.reward, law)),
+                }
+            }
+            let mut moves: Vec<(f64, FxHashMap<u32, f64>)> = side.moves(s, a, false).into_iter().map(|(x, law)| (x, law.iter().copied().collect())).collect();
+            assert_eq!(moves.len(), laws.len(), "{}: laws of the next state", physics.name());
+            for (x, law) in laws {
+                let k = moves.iter().position(|y| y.1 == law).unwrap();
+                assert_eq!(moves.swap_remove(k).0, x);
+            }
+            let (average, kernel) = (side.average(s, a), f.kernel(&**physics, s, a, LEVEL0));
+            let mut theirs: Vec<(u32, u32, f64)> = kernel.groups().flat_map(|(o, g)| g.iter().map(move |&(to, p)| (o, to, p))).filter(|x| x.2 > 0.0).collect();
+            theirs.sort_unstable_by_key(|x| (x.0, x.1));
+            assert!(near(average.reward, kernel.reward) && average.rows.len() == theirs.len());
+            assert!(average.rows.iter().zip(&theirs).all(|(x, y)| (x.0, x.1) == (y.0, y.1) && near(x.2, y.2)));
+            assert_eq!(average.own, (0..side.others).map(|b| side.event(s, a, b).own).sum::<u64>());
+        }
+    }
+}
+
+#[test]
+fn numbers_of_the_planner() {
+    let mut compared = 0;
+    for (name, horizon) in [("tiger-joint", 5), ("uav", 4), ("rc-cap7", 9), ("pe-r2-c26", 6), ("pe-r59-c35", 6), ("wumpus3", 2), ("tiger-joint-v3", 5), ("uav-v2", 4), ("rc-cap4-v1", 9), ("pe-r23-v2", 6)] {
+        let physics = variants::physics(name).unwrap();
+        compared += compare(&physics, horizon);
+    }
+    println!("entries compared on the domains: {compared}");
+}
+
+#[test]
+fn numbers_on_random_domains() {
+    println!("entries compared on random domains: {}", (0..300).map(|seed| compare(&random(seed), 4)).sum::<usize>());
+}
+
+// ---------------------------------------------------------------- the count
+
+/// The products behind the entries that some questions need, counted a second time: beliefs told apart by their probabilities to 12 digits.
+struct Count<'a> {
+    side: &'a Side,
+    frontier: Frontier,
+    /// Entries needed: (steps to go, state, own action or none for the upper ones, known).
+    needed: BTreeSet<(usize, u32, usize, bool)>,
+}
+
+impl Count<'_> {
+    fn law(&self, s: u32, a: usize, entry: usize, known: bool) -> Vec<(u32, f64)> {
+        let mut law: FxHashMap<u32, f64> = FxHashMap::default();
+        for b in if known { 0..self.side.others } else { entry..entry + 1 } {
+            for t in self.side.physics.transition(s, self.side.joint(a, b)).iter().filter(|t| t.p > 0.0 && !self.side.physics.terminal(t.to)) {
+                *law.entry(t.to).or_default() += t.p;
+            }
+        }
+        let mut law: Vec<(u32, f64)> = law.into_iter().map(|(to, p)| (to, (p * 1e12).round())).collect();
+        law.sort_unstable_by_key(|x| x.0);
+        law
+    }
+
+    /// The next own actions that need a sum over these states with `r` steps to go: none of them is as good as another one everywhere.
+    fn kept(&mut self, r: usize, states: &[u32], known: bool) -> usize {
+        let physics = self.side.physics.clone();
+        let q: Vec<Rc<[f64]>> = states.iter().map(|&s| self.frontier.qbar(&*physics, GAMMA, r, s, known)).collect();
+        let mut kept: Vec<usize> = Vec::new();
+        for a in 0..self.side.n {
+            let as_good = |x: usize, y: usize| q.iter().all(|q| q[x] >= q[y] - 1e-13 * max(1.0, q[y].abs()));
+            if !(a + 1..self.side.n).chain(kept.iter().copied()).any(|k| as_good(k, a)) {
+                kept.push(a);
+            }
+        }
+        kept.len()
+    }
+
+    /// For each entry of an own action: the states given away and the different beliefs over several states, with their weights.
+    fn later(&self, s: u32, a: usize, entry: usize, known: bool) -> (Vec<(u32, u64)>, BTreeSet<Vec<(u32, u64)>>, u64) {
+        let mut seen: FxHashMap<u32, FxHashMap<u32, f64>> = FxHashMap::default();
+        let mut products = 0;
+        for b in if known { 0..self.side.others } else { entry..entry + 1 } {
+            let joint = self.side.joint(a, b);
+            for t in self.side.physics.transition(s, joint).iter().filter(|t| t.p > 0.0 && !self.side.physics.terminal(t.to)) {
+                for &(o, l) in self.side.physics.observe(t.to, joint, self.side.agent).iter() {
+                    products += 1;
+                    if l > 0.0 {
+                        *seen.entry(o).or_default().entry(t.to).or_default() += t.p * l;
+                    }
+                }
+            }
+        }
+        let (mut alone, mut shared): (FxHashMap<u32, f64>, FxHashMap<Vec<(u32, u64)>, f64>) = Default::default();
+        for belief in seen.values() {
+            let weight: f64 = belief.values().sum();
+            if belief.len() == 1 {
+                *alone.entry(*belief.keys().next().unwrap()).or_default() += weight;
+            } else {
+                let mut key: Vec<(u32, u64)> = belief.iter().map(|(&to, p)| (to, (p / weight * 1e12).round() as u64)).collect();
+                key.sort_unstable();
+                *shared.entry(key).or_default() += weight;
+            }
+        }
+        let mut alone: Vec<(u32, u64)> = alone.into_iter().map(|(to, p)| (to, (p * 1e12).round() as u64)).collect();
+        alone.sort_unstable();
+        let shared = shared.into_iter().map(|(mut key, w)| {
+            key.push((u32::MAX, (w * 1e12).round() as u64));
+            key
+        });
+        (alone, shared.collect(), products)
+    }
+
+    fn need(&mut self, r: usize, s: u32, a: usize, known: bool) {
+        if r == 0 || !self.needed.insert((r, s, a, known)) || r == 1 {
+            return;
+        }
+        for own in if a == usize::MAX { 0..self.side.n } else { a..a + 1 } {
+            for b in 0..self.side.others {
+                for t in self.side.physics.transition(s, self.side.joint(own, b)).iter().filter(|t| t.p > 0.0 && !self.side.physics.terminal(t.to)) {
+                    self.need(r - 1, t.to, a, known);
+                }
+            }
+        }
+    }
+
+    fn products(&mut self) -> u64 {
+        let (n, others) = (self.side.n, self.side.others);
+        let states = |known: bool, least: usize| self.needed.iter().filter(|x| x.0 >= least && (!known || x.3)).map(|x| x.1).collect::<BTreeSet<u32>>();
+        // Rewards by both actions at every state, and once more where they are averaged; then the likelihoods at states with a later step, and
+        // the probabilities of the next states where they are averaged.
+        let mut products = ((states(false, 1).len() + states(true, 1).len()) * n * others) as u64;
+        for known in [false, true] {
+            let entries = if known { 1 } else { others };
+            for s in self.needed.iter().filter(|x| x.0 > 1 && x.3 == known).map(|x| x.1).collect::<BTreeSet<u32>>() {
+                for (a, entry) in (0..n).flat_map(|a| (0..entries).map(move |e| (a, e))) {
+                    if self.law(s, a, entry, known).len() > 1 {
+                        products += self.later(s, a, entry, known).2;
+                    }
+                    if known {
+                        products += (0..others).map(|b| self.law(s, a, b, false).len() as u64).sum::<u64>();
+                    }
+                }
+            }
+        }
+        for (r, s, a, known) in self.needed.clone().into_iter().filter(|x| x.0 > 1) {
+            let entries = if known { 1 } else { others };
+            if a == usize::MAX {
+                let mut different = BTreeSet::new();
+                for (own, entry) in (0..n).flat_map(|a| (0..entries).map(move |e| (a, e))) {
+                    let (alone, shared, _) = self.later(s, own, entry, known);
+                    different.insert((alone, shared));
+                }
+                for (alone, shared) in different {
+                    products += alone.len() as u64;
+                    for belief in shared {
+                        let states: Vec<u32> = belief[..belief.len() - 1].iter().map(|x| x.0).collect();
+                        products += (self.kept(r - 1, &states, known) * states.len()) as u64;
+                    }
+                }
+            } else {
+                let mut laws: Vec<Vec<(u32, f64)>> = Vec::new();
+                for law in (0..entries).map(|entry| self.law(s, a, entry, known)) {
+                    if !laws.contains(&law) {
+                        products += law.len() as u64;
+                        laws.push(law);
+                    }
+                }
+            }
+        }
+        products
+    }
+}
+
+/// One question for each kind of entry, on random domains and on two of the study's: what was made is what the questions need, no product more.
+#[test]
+fn products_counted_a_second_time() {
+    let mut cases: Vec<(Rc<dyn Physics>, usize)> = (0..200).map(|seed| (random(seed), 4)).collect();
+    for (name, horizon) in [("tiger-joint-v1", 4), ("uav-v1", 3), ("rc-cap4-v2", 7), ("pe-r5-v1", 4)] {
+        cases.push((variants::physics(name).unwrap(), horizon));
+    }
+    for (physics, horizon) in cases {
+        for (agent, state) in (0..2).flat_map(|k| physics.initial().iter().map(move |x| (k, x.0)).collect::<Vec<_>>()) {
+            for question in 0..4 {
+                let mut side = Side::new(&physics, agent, GAMMA, horizon);
+                let mut asked = Vec::new();
+                if question != 1 {
+                    side.best(horizon, state, question == 3);
+                    asked.push((usize::MAX, question == 3));
+                }
+                if question != 0 {
+                    side.repeated(horizon, state, question == 3);
+                    asked.extend((0..side.n).map(|a| (a, question == 3)));
+                }
+                let made = side.table_products();
+                let mut count = Count { side: &side, frontier: frontier(&physics, agent), needed: BTreeSet::new() };
+                asked.iter().for_each(|&(a, known)| count.need(horizon, state, a, known));
+                assert_eq!(made, count.products(), "{} agent {agent}, question {question}", physics.name());
+            }
+        }
+    }
+}
