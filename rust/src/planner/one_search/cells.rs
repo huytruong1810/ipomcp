@@ -230,15 +230,15 @@ impl Minds {
 
     /// Every open cell is judged again with what is known now.
     fn judge_all(&mut self, agent: usize) {
-        let solved = self.floor[agent].solved();
+        let (solved, items) = (self.floor[agent].solved(), &self.items);
+        // A cell may have been closed or cut when it was made.
+        self.cells[agent].open.retain(|&x| !items[x as usize].done && items[x as usize].parts.is_none());
         for x in self.cells[agent].open.clone() {
             let (_, id) = self.cell_of(x);
             if self.cells[agent].cells[id].judged != solved {
                 self.judge(x);
             }
         }
-        let items = &self.items;
-        self.cells[agent].open.retain(|&x| !items[x as usize].done && items[x as usize].parts.is_none());
     }
 
     /// The simplices of an open cell are cut as far as it goes for free. What comes out takes the place of the cell: every closed simplex
@@ -246,6 +246,7 @@ impl Minds {
     fn judge(&mut self, x: u32) {
         let (agent, id) = self.cell_of(x);
         let mut todo = std::mem::take(&mut self.cells[agent].cells[id].simplices);
+        assert!(!todo.is_empty(), "This cell has been cut before");
         let whole: f64 = todo.iter().map(|s| s.volume).sum();
         let (mut closed, mut open): (Vec<Simplex>, Vec<(u32, Vec<Simplex>)>) = (Vec::new(), Vec::new());
         while let Some(mut simplex) = todo.pop() {

@@ -403,7 +403,7 @@ fn run_densities(lines: &[&str]) {
 
 #[test]
 fn densities_between_beliefs() {
-    run_densities(&["small 2 2 1 0-59", "small 3 2 1 0-14", "tiger-joint-v1 2 3 0 0-1", "tiger-joint-v3 2 2 2 0-3", "tiger-joint-v2 3 2 1 0-3"]);
+    run_densities(&["small 2 2 1 0-59", "small 2 2 1 922-922", "small 3 2 1 0-14", "tiger-joint-v1 2 3 0 0-1", "tiger-joint-v3 2 2 2 0-3", "tiger-joint-v2 3 2 1 0-3"]);
 }
 
 #[test]
