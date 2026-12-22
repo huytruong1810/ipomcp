@@ -410,10 +410,10 @@ fn check_planner(case: &Case, e: &Engine, t: &Tree, m: &Rc<Model>, what: &str) {
 
 // ---------------------------------------------------------------- the checks
 
-#[test]
-fn small_random_domains() {
+/// Every method on small random domains at levels 1 to 3, in four parts.
+fn random_domains(part: i64) {
     let mut checked = [0; 4];
-    for seed in 0..60 {
+    for seed in (0..60).filter(|seed| seed % 4 == part) {
         let physics = random(seed);
         for (level, horizon) in [(1, 1), (1, 3), (2, 1), (2, 2), (2, 3), (3, 1), (3, 2)] {
             for steps in 0..2 {
@@ -425,25 +425,32 @@ fn small_random_domains() {
         belief::reset();
     }
     println!("problems checked by level: {:?}", &checked[1..]);
-    assert!(checked[1..].iter().all(|&n| n > 50), "{checked:?}");
+    assert!(checked[1..].iter().all(|&n| n > 12), "{checked:?}");
 }
 
 #[test]
-fn a_few_of_every_domain() {
-    for (name, level, horizon, steps, want) in [
-        ("tiger-joint-v1", 1, 3, 1, 3),
-        ("tiger-joint-v2", 2, 2, 2, 3),
-        ("tiger-joint-v3", 2, 3, 1, 2),
-        ("tiger-joint-v4", 3, 2, 1, 2),
-        ("uav-v1", 1, 3, 2, 3),
-        ("uav-v3", 2, 2, 1, 3),
-        ("rc-cap4-v1", 1, 5, 1, 3),
-        ("rc-cap4-v2", 2, 5, 1, 3),
-        ("rc-cap7-v1", 2, 6, 2, 3),
-        ("uav-v2", 3, 1, 1, 2),
-        ("pe-r2-v1", 2, 4, 2, 2),
-        ("pe-r56-v2", 1, 5, 3, 2),
-    ] {
+fn small_random_domains_1() {
+    random_domains(0);
+}
+
+#[test]
+fn small_random_domains_2() {
+    random_domains(1);
+}
+
+#[test]
+fn small_random_domains_3() {
+    random_domains(2);
+}
+
+#[test]
+fn small_random_domains_4() {
+    random_domains(3);
+}
+
+/// Domain, level, horizon, steps of history, beliefs.
+fn a_few(groups: &[(&str, usize, usize, usize, usize)]) {
+    for &(name, level, horizon, steps, want) in groups {
         let mut checked = 0;
         for case in cases(name, &variants::physics(name).unwrap(), level, horizon, steps, want) {
             checked += check(&case, &[&LADDER[..], &OTHERS[..]].concat(), true) as usize;
@@ -451,6 +458,30 @@ fn a_few_of_every_domain() {
         assert!(checked > 0, "no problem of {name} at level {level} was checked");
         belief::reset();
     }
+}
+
+#[test]
+fn a_few_of_tiger_and_uav() {
+    a_few(&[
+        ("tiger-joint-v1", 1, 3, 1, 3),
+        ("tiger-joint-v2", 2, 2, 2, 3),
+        ("tiger-joint-v3", 2, 3, 1, 2),
+        ("tiger-joint-v4", 3, 2, 1, 2),
+        ("uav-v1", 1, 3, 2, 3),
+        ("uav-v3", 2, 2, 1, 3),
+        ("uav-v2", 3, 1, 1, 2),
+    ]);
+}
+
+#[test]
+fn a_few_of_runner_chaser_and_pursuit_evasion() {
+    a_few(&[
+        ("rc-cap4-v1", 1, 5, 1, 3),
+        ("rc-cap4-v2", 2, 5, 1, 3),
+        ("rc-cap7-v1", 2, 6, 2, 3),
+        ("pe-r2-v1", 2, 4, 2, 2),
+        ("pe-r56-v2", 1, 5, 3, 2),
+    ]);
 }
 
 /// Two thousand problems over the five domains at levels 1 to 3 and horizons 1 to the study's. PART=k/n takes every n-th of them.
