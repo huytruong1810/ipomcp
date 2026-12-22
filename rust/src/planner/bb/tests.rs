@@ -12,8 +12,11 @@ use crate::domains::Joint;
 use crate::exact::{build, Exact};
 
 const LADDER: [&str; 9] = ["bb", "s1", "s1r", "s2", "s3", "s4", "s5", "planner-timed", "planner"];
-const OTHERS: [&str; 11] =
-    ["bb-repeat", "bb-shifted", "bb-early", "bb-early-sequences", "bb-early-free", "bb-apart", "hsvi", "hsvi-sequences", "hsvi-early", "hsvi-apart", "exact"];
+const OTHERS: [&str; 13] =
+    ["bb-repeat", "bb-shifted", "bb-early", "bb-early-sequences", "bb-early-free", "bb-apart", "bb-repeat-apart", "bb-early-apart", "hsvi", "hsvi-sequences", "hsvi-early", "hsvi-apart", "exact"];
+
+/// Problems on which an early end needed more products than the late one.
+static LONGER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 // ---------------------------------------------------------------- problems
 
@@ -233,10 +236,13 @@ fn check(case: &Case, methods: &[&str], deep: bool) -> bool {
     if let (Some(x), Some(y)) = (rows.get("planner-timed"), rows.get("planner")) {
         assert!(x <= y, "{}: the timed program needs {x} products, the one before {y}", case.name);
     }
-    // The early ends cut a search short and change nothing else.
-    for (early, late) in [("bb-early", "bb-repeat"), ("bb-early-sequences", "bb"), ("hsvi-early", "hsvi")] {
+    // An early end cuts a search short, so it saves products if each search stands alone: i's own at level 1, those of models that are solved exactly,
+    // and all of them if they are kept apart. Searches that share their histories go on from what the one before has left, so they may take other ways
+    // and need more.
+    for (early, late, alone) in [("bb-early", "bb-repeat", false), ("bb-early-sequences", "bb", false), ("bb-early-apart", "bb-repeat-apart", true), ("hsvi-early", "hsvi", true)] {
         if let (Some(x), Some(y)) = (rows.get(early), rows.get(late)) {
-            assert!(x <= y, "{}: {early} needs {x} products, {late} {y}", case.name);
+            assert!(x <= y || !alone && case.level > 1, "{}: {early} needs {x} products, {late} {y}", case.name);
+            LONGER.fetch_add((x > y) as usize, std::sync::atomic::Ordering::Relaxed);
         }
     }
     if deep && methods.contains(&"bb") && whole_tree(&mut exact, &m, case.horizon, &mut FxHashMap::default()).0 < 100_000 {
@@ -555,7 +561,7 @@ fn two_thousand_problems() {
             }
         }
     }
-    println!("part {part}: problems checked by domain and level {checked:?}, in all {}; no exact answer {left_out:?}", checked.values().sum::<i32>());
+    println!("part {part}: problems checked by domain and level {checked:?}, in all {}; no exact answer {left_out:?}; an early end needed more products on {LONGER:?}", checked.values().sum::<i32>());
 }
 
 /// The example of the dissertation (Figure 5.4): the order of the steps under the printed bounds of three actions.
