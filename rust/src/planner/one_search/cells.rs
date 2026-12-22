@@ -316,11 +316,44 @@ impl Cells {
     pub fn simplices(&self, id: u32) -> &[Simplex] {
         &self.cells[id as usize].simplices
     }
+}
 
-    /// The most by which a plan returns more than the upper value of its first action, at any belief. More than rounding would be a fault.
-    pub fn crossed(&self) -> f64 {
-        let at = |k: &Known| (0..k.returns.len()).map(|p| (p, k.returns[p])).chain([(k.best, k.reach)]).map(|(p, value)| value - k.up[p % k.up.len()]).fold(0.0, max);
-        self.known.values().map(at).fold(0.0, max)
+#[cfg(test)]
+impl Minds {
+    /// No plan returns more than the upper value of its first action, at any belief. And every corner of a cell or of a tile believes what its place
+    /// among the given beliefs says, but for one merge with an equal belief.
+    pub fn check_corners(&self, agent: usize) -> Result<(), String> {
+        let cells = &self.cells[agent];
+        for (belief, k) in &cells.known {
+            let value = |p: usize| if p < k.returns.len() { k.returns[p] } else { k.reach };
+            for p in (0..k.returns.len()).chain([k.best]) {
+                let over = (value(p) - k.up[p % k.up.len()]) / self.largest[agent];
+                if over > 1e-14 {
+                    return Err(format!("belief {belief}: plan {p} returns more than the upper value of its first action, by {over:e} of the largest return"));
+                }
+            }
+        }
+        let off = |belief: u32, parts: Vec<(u32, f64)>| {
+            let mut mass: FxHashMap<u32, f64> = FxHashMap::default();
+            for &(b, w) in &parts {
+                self.floor[agent].support(b).iter().for_each(|&(s, p)| *mass.entry(s).or_default() += w * p);
+            }
+            let total: f64 = mass.values().sum();
+            self.floor[agent].support(belief).iter().for_each(|&(s, p)| *mass.entry(s).or_default() -= p * total);
+            mass.values().map(|x| x.abs()).sum::<f64>() / total
+        };
+        let mut found = 0.0;
+        for cell in &cells.cells {
+            for c in cell.simplices.iter().flat_map(|x| &x.corners).filter(|c| c.belief != NONE) {
+                found = max(found, off(c.belief, cell.given.iter().zip(c.place.iter()).map(|(g, x)| (g.0, g.1 * x)).filter(|x| x.1 > 0.0).collect()));
+            }
+        }
+        for tiles in &cells.charts {
+            for c in tiles.iter().flat_map(|x| &x.corners) {
+                found = max(found, off(c.0, tiles[0].corners.iter().map(|g| (g.0, g.1.iter().zip(c.1.iter()).map(|(x, y)| x * y).sum())).filter(|x: &(u32, f64)| x.1 > 0.0).collect()));
+            }
+        }
+        if found > 1.1 * SAME { Err(format!("a corner is {found:e} away from the belief at its place")) } else { Ok(()) }
     }
 }
 

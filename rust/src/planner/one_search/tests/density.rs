@@ -346,10 +346,7 @@ fn run(problem: &Problem, settle: bool, look: impl FnMut(&mut Minds, &Tree)) -> 
     let mut minds = Minds::new(&problem.physics, problem.horizon, GAMMA, config(settle));
     let mut tree = begin(&mut minds, problem, None).map_err(|e| e.to_string())?;
     let end = decide(&mut minds, &mut tree, look);
-    let crossed = minds.cells[1].crossed() / minds.largest[1];
-    if crossed > 1e-14 {
-        return Err(format!("settled {settle}: a plan returns more than the upper value of its first action, by {crossed:e} of the largest return"));
-    }
+    minds.check_corners(1).map_err(|e| format!("settled {settle}: {e}"))?;
     match end {
         (x, loss, _) if loss <= LOSS => Ok((minds, x)),
         (_, loss, Err(e)) => Err(format!("given up at a loss of {loss}: {e}")),
