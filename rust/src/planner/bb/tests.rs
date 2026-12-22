@@ -406,3 +406,326 @@ fn a_few_of_every_domain() {
         belief::reset();
     }
 }
+
+/// Two thousand problems over the five domains at levels 1 to 3 and horizons 1 to the study's. PART=k/n takes every n-th of them.
+#[test]
+#[ignore]
+fn two_thousand_problems() {
+    let part = std::env::var("PART").unwrap_or("1/1".into());
+    let (k, n) = part.split_once('/').map(|(k, n)| (k.parse::<usize>().unwrap(), n.parse::<usize>().unwrap())).unwrap();
+    assert!(known().is_some(), "KNOWN_BELIEFS=LIST is needed here");
+    let names = |base: &str, last: usize| (1..=last).map(|v| format!("{base}-v{v}")).collect::<Vec<_>>();
+    let pe: Vec<String> = [2, 5, 23, 54, 56, 59].iter().flat_map(|r| names(&format!("pe-r{r}"), 2)).collect();
+    // Domain, its variants, level, horizons, steps, beliefs for each.
+    let mut groups: Vec<(&str, Vec<String>, usize, Vec<usize>, Vec<usize>, usize)> = Vec::new();
+    let mut add = |domain, names: Vec<String>, level, horizons: std::ops::RangeInclusive<usize>, steps: std::ops::RangeInclusive<usize>, want| {
+        groups.push((domain, names, level, horizons.collect(), steps.collect(), want));
+    };
+    add("tiger", names("tiger-joint", 4), 1, 1..=3, 0..=3, 4);
+    add("tiger", names("tiger-joint", 4), 2, 1..=3, 0..=2, 4);
+    add("tiger", names("tiger-joint", 4), 3, 1..=2, 0..=1, 3);
+    add("tiger", names("tiger-joint", 2), 3, 3..=3, 0..=1, 1);
+    add("uav", names("uav", 4), 1, 1..=3, 0..=3, 4);
+    add("uav", names("uav", 4), 2, 1..=2, 0..=2, 4);
+    add("uav", names("uav", 4), 2, 3..=3, 0..=1, 2);
+    add("uav", names("uav", 4), 3, 1..=1, 0..=1, 2);
+    add("uav", names("uav", 2), 3, 2..=2, 0..=0, 1);
+    add("rc", names("rc-cap4", 2), 1, 1..=9, 0..=4, 3);
+    add("rc", names("rc-cap7", 8), 1, 1..=9, 0..=4, 2);
+    add("rc", names("rc-cap4", 2), 2, 1..=9, 0..=3, 3);
+    add("rc", names("rc-cap7", 8), 2, 1..=9, 0..=3, 2);
+    add("rc", names("rc-cap4", 2), 3, 1..=9, 0..=1, 2);
+    add("rc", names("rc-cap7", 4), 3, 1..=9, 0..=1, 1);
+    add("pe", pe.clone(), 1, 1..=6, 0..=3, 2);
+    add("pe", pe.clone(), 2, 1..=6, 0..=3, 2);
+    add("pe", pe, 3, 1..=6, 0..=1, 1);
+    add("wumpus", names("wumpus3", 2), 1, 1..=2, 0..=3, 5);
+    add("wumpus", names("wumpus3", 2), 2, 1..=2, 1..=3, 3);
+    let (mut checked, mut left_out, mut index) = (std::collections::BTreeMap::new(), std::collections::BTreeMap::new(), 0);
+    for (domain, names, level, horizons, steps, want) in groups {
+        for name in names {
+            for &horizon in &horizons {
+                for &steps in &steps {
+                    index += 1;
+                    if index % n != k % n {
+                        continue;
+                    }
+                    for case in cases(&name, &variants::physics(&name).unwrap(), level, horizon, steps, want) {
+                        // The whole tree tells whether a second look at every history can be afforded.
+                        let (mut e, m) = engine(&case, "exact");
+                        e.limit = 150_000;
+                        let small = e.decide(&m, None).0.is_ok();
+                        let done = check(&case, &[&LADDER[..], &OTHERS[..]].concat(), small);
+                        *(if done { &mut checked } else { &mut left_out }).entry((domain, level)).or_insert(0) += 1;
+                    }
+                    belief::reset();
+                }
+            }
+        }
+    }
+    println!("part {part}: problems checked by domain and level {checked:?}, in all {}; no exact answer {left_out:?}", checked.values().sum::<i32>());
+}
+
+/// The example of the dissertation (Figure 5.4): the order of the steps under the printed bounds of three actions.
+#[test]
+fn order_of_the_steps_in_the_published_example() {
+    let physics = variants::physics("tiger-joint-v1").unwrap();
+    let e = Engine::new(physics.clone(), 2, 3, Rules::named("bb").unwrap(), u64::MAX);
+    let plan = e.plans[0];
+    let mut b0 = History {
+        model: build(&physics, 2),
+        r: 3,
+        lo: f64::NEG_INFINITY,
+        hi: f64::INFINITY,
+        q: vec![(150.0, 300.0), (100.0, 175.0), (200.0, 250.0)],
+        dropped: vec![false; 3],
+        solved: false,
+        branches: vec![],
+        opened: vec![false; 3],
+        complete: vec![false; 3],
+    };
+    let step = |b0: &mut History, values, dropped: [bool; 3], next: usize| {
+        e.drop(&plan, b0).unwrap();
+        e.close(&plan, b0).unwrap();
+        assert_eq!(((b0.lo, b0.hi), &b0.dropped[..], b0.solved), (values, &dropped[..], false));
+        assert_eq!((e.choose(b0, true).unwrap(), e.choose(b0, false).unwrap()), (next, next));
+    };
+    step(&mut b0, (200.0, 300.0), [false, true, false], 0);
+    b0.q[0] = (175.0, 225.0);
+    step(&mut b0, (200.0, 250.0), [false, true, false], 2);
+    b0.q[2] = (230.0, 240.0);
+    step(&mut b0, (230.0, 240.0), [true, true, false], 2);
+    b0.q[2] = (236.0, 236.0);
+    e.close(&plan, &mut b0).unwrap();
+    assert!(b0.solved && (b0.lo, b0.hi) == (236.0, 236.0));
+}
+
+/// The tables bound every value of every history with rewards of both signs, for each action of one's own; the printed ones do so only after the
+/// smallest reward has been taken off every step.
+#[test]
+fn tables_bound_values_of_any_sign() {
+    let mut broken = 0;
+    for seed in 100..160 {
+        let physics = random(seed);
+        let mut exact = Exact::new(physics.clone(), 3, GAMMA, REFERENCE_BRANCHES, 200_000);
+        let start = build(&physics, 2);
+        let mut histories = vec![(start, 3)];
+        let mut k = 0;
+        while k < histories.len() {
+            let (m, r) = histories[k].clone();
+            k += 1;
+            for a in 0..physics.n_actions(0) {
+                if r > 1 {
+                    histories.extend(exact.branches(&m, a).unwrap().successors.iter().map(|x| (x.2.clone(), r - 1)));
+                }
+            }
+        }
+        for method in ["bb", "bb-repeat", "bb-shifted", "bb-printed", "s1", "s1r"] {
+            let mut e = Engine::new(physics.clone(), 2, 3, Rules::named(method).unwrap(), u64::MAX);
+            for (m, r) in &histories {
+                let (q, start) = (exact.q_values(m, *r).unwrap(), e.start(m, *r).unwrap());
+                let holds = (0..q.len()).all(|a| inside(q[a], start.q[a]));
+                if method == "bb-printed" {
+                    broken += !holds as usize;
+                } else {
+                    assert!(holds, "random-{seed} {method}: {q:?} outside {:?} with {r} steps to go", start.q);
+                }
+            }
+        }
+        belief::reset();
+    }
+    assert!(broken > 0, "the printed tables should fail for values below zero");
+}
+
+/// The products of a decision counted a second time, from what it computed and by the definition in words.
+#[test]
+fn products_counted_twice() {
+    for (name, level, horizon, steps) in [("tiger-joint-v3", 2, 3, 1), ("tiger-joint-v1", 3, 2, 0), ("uav-v4", 2, 2, 1), ("rc-cap4-v2", 2, 6, 1), ("pe-r5-v1", 2, 4, 2)] {
+        let physics = variants::physics(name).unwrap();
+        for case in cases(name, &physics, level, horizon, steps, 2) {
+            for method in LADDER.iter().chain(&OTHERS) {
+                let (mut e, m) = engine(&case, method);
+                e.decide(&m, None).0.unwrap();
+                let counted = count_again(&e, &m);
+                let both_ways = e.store.opened.keys().any(|&(cid, a)| e.work.iter().any(|w| w.updates > 0) && e.store.successors.keys().any(|k| (k.0, k.1) == (cid, a)));
+                assert!(if both_ways && *method != "exact" { counted <= e.spent } else { counted == e.spent }, "{} {method}: {counted} is not {}", case.name, e.spent);
+            }
+        }
+        belief::reset();
+    }
+}
+
+fn count_again(e: &Engine, start: &Rc<Model>) -> u64 {
+    let mut models: FxHashMap<u32, Rc<Model>> = FxHashMap::default();
+    let mut open = vec![start.clone()];
+    open.extend(e.store.successors.values().cloned());
+    open.extend(e.store.opened.values().flat_map(|x| x.iter().map(|y| y.2.clone())));
+    while let Some(m) = open.pop() {
+        if models.insert(m.cid, m.clone()).is_none() {
+            open.extend(m.belief.iter().flat_map(|b| b.mass.iter().map(|x| x.1.clone())));
+        }
+    }
+    // Every (action of j, next state) of an atom of `m` under `a`: what follows it.
+    let sum = |cid: &u32, a: usize, ended: bool, each: &dyn Fn(u32, Joint, usize, bool) -> usize| -> u64 {
+        let m = &models[cid];
+        let me = m.frame.agent;
+        let mut n = 0;
+        for (state, other, _) in &m.belief.as_ref().unwrap().mass {
+            let law = if other.frame.level == 0 { e.uniform[1 - me].clone() } else { e.store.laws[&other.cid].clone() };
+            for &(b, _) in law.iter() {
+                let joint = joint(me, a, b);
+                let next = e.physics.transition(*state, joint);
+                n += if ended { 1 } else { next.iter().filter(|t| !e.physics.terminal(t.to)).map(|t| each(t.to, joint, me, other.frame.level > 0)).sum::<usize>() };
+            }
+        }
+        n as u64
+    };
+    let seen = |to, joint, agent| e.physics.observe(to, joint, agent);
+    let rewards = e.store.rewards.keys().map(|(cid, a)| sum(cid, *a, true, &|_, _, _, _| 0)).sum::<u64>();
+    let outlooks = e.store.outlooks.keys().map(|(cid, a)| sum(cid, *a, false, &|to, j, me, _| seen(to, j, me).len())).sum::<u64>();
+    let opened = e.store.opened.keys().map(|(cid, a)| sum(cid, *a, false, &|to, j, me, deep| seen(to, j, me).len() * if deep { seen(to, j, 1 - me).len() } else { 1 })).sum::<u64>();
+    let single = e.store.successors.keys().filter(|(cid, a, _)| !e.store.opened.contains_key(&(*cid, *a)) || e.rules.enumerate);
+    let single = single.map(|(cid, a, o)| sum(cid, *a, false, &|to, j, me, deep| 1 + if deep && seen(to, j, me).iter().any(|x| x.0 == *o) { seen(to, j, 1 - me).len() } else { 0 }));
+    rewards + outlooks + opened + single.sum::<u64>()
+}
+
+/// What reaches the limit is shown as unfinished, by every method.
+#[test]
+fn a_limit_ends_every_method() {
+    let physics = variants::physics("tiger-joint-v2").unwrap();
+    let case = &cases("tiger-joint-v2", &physics, 2, 3, 1, 1)[0];
+    for method in LADDER.iter().chain(&OTHERS) {
+        let (mut e, m) = engine(case, method);
+        e.decide(&m, None).0.unwrap();
+        let all = e.spent;
+        for limit in [all, all - 1, all / 2, 100] {
+            let mut e = Engine::new(physics.clone(), 2, 3, Rules::named(method).unwrap(), limit);
+            let end = e.decide(&m, None).0;
+            assert_eq!(end.is_ok(), limit == all, "{method}: {all} products under a limit of {limit}");
+            assert!(limit == all || matches!(end, Err(Error::Budget(_))));
+        }
+    }
+}
+
+// ---------------------------------------------------------------- the made problems
+
+/// A listed belief is refused before i's decision: by the digest in the file, by the digest after the replay, and by the maker of problems.
+#[test]
+fn listed_beliefs_are_refused() {
+    let folder = std::env::temp_dir().join(format!("bb-2017-listed-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let write = |name: &str, text: &str| {
+        let path = folder.join(name);
+        std::fs::write(&path, text).unwrap();
+        path.display().to_string()
+    };
+    let words = |text: String| text.split(' ').map(str::to_string).collect::<Vec<_>>();
+    let other = "0".repeat(64);
+    let free = write("free.tsv", &format!("uav\t2\t3\t{other}\tstudy\n"));
+    let make = |list: &str, name: &str| {
+        let to = folder.join(name);
+        std::fs::create_dir_all(&to).unwrap();
+        main(&words(format!("--make --domain tiger-joint-v1 --level 2 --horizon 2 --steps 1 --seed 1 --tries 9 --want 1 --known {list} --folder {}", to.display()))).unwrap();
+        std::fs::read_dir(&to).unwrap().map(|f| f.unwrap().path()).collect::<Vec<_>>()
+    };
+    let files = make(&free, "a");
+    let file = files[0].display().to_string();
+    let text = std::fs::read_to_string(&file).unwrap();
+    let problem: Map<String, J> = serde_json::from_str(&text).unwrap();
+    let digest = problem["digest"].as_str().unwrap().to_string();
+    // The list names another level and horizon: a belief counts whatever they are.
+    let listed = write("listed.tsv", &format!("uav\t2\t3\t{other}\tstudy\ntiger-joint\t3\t9\t{digest}\tgate\n"));
+    let run = |file: &str, list: &str| main(&words(format!("{file} --method bb,exact --known {list} --out {}", folder.join("rows").display())));
+    run(&file, &free).unwrap();
+    let rows = std::fs::read_to_string(folder.join("rows")).unwrap();
+    assert_eq!(rows.lines().count(), 2);
+    assert!(!rows.contains("second") && !rows.contains("elapsed") && !rows.contains("time"), "a row holds a time");
+    assert!(run(&file, &listed).unwrap_err().contains("KNOWN"));
+    // A file that states another digest is refused after its replay, before the decision.
+    let renamed = write("renamed.json", &text.replace(&digest, &"1".repeat(64)));
+    assert!(run(&renamed, &listed).unwrap_err().contains("KNOWN"));
+    assert!(run(&renamed, &free).unwrap_err().contains("not in the one of the file"));
+    assert_eq!(std::fs::read_to_string(folder.join("rows")).unwrap(), rows, "a refused belief left a row");
+    assert!(make(&listed, "b").iter().all(|f| f.file_name() != files[0].file_name()), "the maker wrote a listed belief");
+    // A list of another form is no list.
+    for (name, bad) in [
+        ("header", format!("domain\tlevel\thorizon\tdigest\tsources\nuav\t2\t3\t{digest}\tstudy\n")),
+        ("order", format!("uav\t2\t{digest}\t3\tstudy\n")),
+        ("fields", format!("uav\t2\t3\t{digest}\n")),
+        ("empty", String::new()),
+    ] {
+        assert!(run(&file, &write(name, &bad)).is_err(), "a list with a wrong {name} was taken");
+    }
+    assert!(main(&words(format!("{file} --method bb"))).unwrap_err().contains("--known"));
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+/// The variants keep the size and the structure of their domains; every start is another one than the study's.
+#[test]
+fn variants_keep_the_structure() {
+    let mut names: Vec<(String, String)> = Vec::new();
+    for (base, last) in [("tiger-joint", 4), ("uav", 4), ("wumpus3", 2), ("rc-cap4", 2), ("rc-cap7", 8)] {
+        names.extend((1..=last).map(|v| (format!("{base}-v{v}"), base.to_string())));
+    }
+    for r in [2, 5, 23, 54, 56, 59] {
+        names.extend((1..=2).map(|v| (format!("pe-r{r}-v{v}"), format!("pe-r{r}-c26"))));
+    }
+    let mut identities = FxHashSet::default();
+    for (name, base) in &names {
+        let (made, study) = (variants::physics(name).unwrap(), variants::physics(base).unwrap());
+        assert_eq!(made.name(), name);
+        assert!(identities.insert(made.identity().1.clone()) && made.identity() != study.identity(), "{name}");
+        let (starts, theirs) = (made.initial(), study.initial());
+        assert_eq!(starts.len(), theirs.len(), "{name}: states at the start");
+        assert!((fsum(starts.iter().map(|x| x.1)) - 1.0).abs() < 1e-12 && starts.iter().all(|x| !made.terminal(x.0)), "{name}");
+        assert_eq!(starts.iter().map(|x| x.0).collect::<FxHashSet<_>>().len(), starts.len(), "{name}: a state twice");
+        for agent in 0..2 {
+            assert_eq!(made.reward_bounds(agent), study.reward_bounds(agent), "{name}");
+            assert_eq!(made.n_actions(agent), study.n_actions(agent), "{name}");
+            let texts = |p: &Rc<dyn Physics>| p.all_observations(agent).iter().map(|&o| p.obs_value(o).repr()).collect::<Vec<_>>();
+            assert_eq!(texts(&made), texts(&study), "{name}: observations");
+        }
+        for &(state, _) in starts.iter() {
+            for a in 0..made.n_actions(0) {
+                for b in 0..made.n_actions(1) {
+                    for t in made.transition(state, [a, b]).iter() {
+                        for agent in 0..2 {
+                            assert!((fsum(made.observe(t.to, [a, b], agent).iter().map(|x| x.1)) - 1.0).abs() < 1e-12, "{name}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(variants::physics("uav-v9").is_err() && variants::physics("pe-r2-v3").is_err() && variants::physics("pe-r3-v1").is_err());
+}
+
+/// A made history is the one that `reference` draws for its seed, with the same belief and the same values.
+#[test]
+fn histories_are_those_of_reference() {
+    let Some(known) = known() else { return };
+    let mut compared = 0;
+    for (name, horizon, steps) in [("tiger-joint", 3, 3), ("rc-cap7", 9, 6), ("pe-r2-c26", 6, 5)] {
+        for seed in 940_000..940_004 {
+            belief::reset();
+            let physics = variants::physics(name).unwrap();
+            let mut bank = Exact::new(physics.clone(), horizon, GAMMA, REFERENCE_BRANCHES, 200_000);
+            let start = build(&physics, 2);
+            let other = start.belief.as_ref().unwrap().mass[0].1.clone();
+            let Some(history) = made::history(&mut bank, other, steps, seed).unwrap() else { continue };
+            let m = history.iter().fold(start, |m, &(a, o)| belief::advance(&mut bank, &m, a, o, Some(false)).unwrap());
+            let digest = belief::digest_of(m.belief.as_ref().unwrap()).to_string();
+            if known.refuse(&digest).is_err() {
+                continue;
+            }
+            let flags = format!("--domain {name} --level 2 --horizon {horizon} --steps {steps} --seed {seed}");
+            let row = crate::exact::reference_command(&crate::run::Args::parse(&flags.split(' ').map(str::to_string).collect::<Vec<_>>())).unwrap();
+            let mine: Vec<J> = history.iter().map(|&(a, o)| json!([physics.action_name(0, a), physics.obs_value(o).to_json()])).collect();
+            assert_eq!((&row["history"], row["digest"].as_str().unwrap()), (&J::Array(mine), &digest[..]), "{flags}");
+            let q = bank.q_values(&m, horizon).unwrap();
+            assert!(q.iter().enumerate().all(|(a, x)| row["q"][physics.action_name(0, a)].as_f64().unwrap().to_bits() == x.to_bits()), "{flags}");
+            compared += 1;
+        }
+    }
+    assert!(compared >= 6, "only {compared} histories compared");
+}
