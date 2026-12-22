@@ -20,6 +20,7 @@ mod command;
 mod floor;
 mod proof;
 mod replay;
+mod sum;
 #[cfg(test)]
 mod tests;
 mod tree;
@@ -282,7 +283,7 @@ pub struct Minds {
     /// The items in the order in which they changed, once for each change.
     changes: Vec<u32>,
     /// For the checks: by how much every sum that is kept is made wrong whenever a part of it changes, in parts of the largest return. Lower
-    /// ends are moved up and upper ends down.
+    /// ends are moved up and upper ends down. After as many changes as there are parts the sums are right again.
     #[cfg(test)]
     pub skew: f64,
     /// For the checks: how many atoms of nested beliefs were read.
