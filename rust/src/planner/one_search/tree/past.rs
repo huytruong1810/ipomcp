@@ -332,9 +332,14 @@ impl Minds {
                     row.iter_mut().zip(ahead.iter()).for_each(|(v, d)| *v += w * d);
                 }
                 self.counts.lookups[t.level] += (late.mass.len() * others) as u64;
-                (if upper { &mut late.up } else { &mut late.lo })[others..].copy_from_slice(&row);
+                let kept = &mut (if upper { &mut late.up } else { &mut late.lo })[others..];
+                // The policy changes somewhere below more often than this row does.
+                let stays = self.config.last && *kept == row[..];
+                kept.copy_from_slice(&row);
                 t.past.late[k as usize] = Some(late);
-                self.measure(t, k);
+                if !stays {
+                    self.measure(t, k);
+                }
             }
         }
     }
