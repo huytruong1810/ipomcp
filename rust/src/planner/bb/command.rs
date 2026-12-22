@@ -1,4 +1,4 @@
-//! `ipomcp search FILE ... --method NAME[,NAME ...] --known LIST [--limit PRODUCTS] [--memory KIB] [--out FILE] [--trace] [--again] [--warm]
+//! `ipomcp search FILE ... --method NAME[,NAME ...] --known LIST [--limit PRODUCTS] [--memory KIB] [--out FILE] [--trace] [--again]
 //! [--clock]`: one JSON line for each problem file and method, with values and counts. `ipomcp search --make ...` writes problem files (`made.rs`).
 //!
 //! - `rows`: products of nested beliefs (openings and updates). `lookups`: products of a mass at one physical state with one entry of a table.
@@ -36,7 +36,6 @@ pub fn main(argv: &[String]) -> Result<(), String> {
     let how = How {
         limit: args.int("limit", i64::MAX) as u64,
         memory: args.int("memory", i64::MAX) as u64,
-        cold: !args.has("warm"),
         trace: args.has("trace"),
         again: args.has("again"),
         clock: args.has("clock"),
@@ -65,14 +64,13 @@ pub fn main(argv: &[String]) -> Result<(), String> {
 pub(super) struct How {
     pub limit: u64,
     pub memory: u64,
-    pub cold: bool,
     pub trace: bool,
     pub again: bool,
     pub clock: bool,
 }
 
-/// i's decision in one problem by one method: the check of the belief, the replay of i's history, the check again, then the decision, cold unless
-/// asked otherwise.
+/// i's decision in one problem by one method: the check of the belief, the replay of i's history, the check again, then the decision, for which
+/// nothing of the replay is left.
 pub(super) fn decision(problem: &Problem, method: &str, rules: Rules, how: How, known: &made::Known) -> Result<Map<String, J>, String> {
     let physics = problem.physics.clone();
     let mut row = Map::new();
@@ -80,7 +78,7 @@ pub(super) fn decision(problem: &Problem, method: &str, rules: Rules, how: How, 
         row.insert(key.into(), problem.json.get(key).cloned().unwrap_or(J::Null));
     }
     row.insert("method".into(), J::from(method));
-    row.insert("cold".into(), J::Bool(how.cold));
+    row.insert("cold".into(), J::Bool(true));
     row.insert("beliefs_refused".into(), known.size());
     for (key, limit) in [("limit", how.limit), ("memory", how.memory)] {
         if limit < i64::MAX as u64 {
@@ -110,9 +108,7 @@ pub(super) fn decision(problem: &Problem, method: &str, rules: Rules, how: How, 
     }
     row.insert("support".into(), J::from(belief.mass.len()));
     row.insert("models".into(), J::from(belief.mass.iter().map(|x| x.1.cid).collect::<FxHashSet<u32>>().len()));
-    if how.cold {
-        row.insert("replay".into(), replay(&mut engine));
-    }
+    row.insert("replay".into(), replay(&mut engine));
     let first = outcome(&mut engine, problem, &model, how)?;
     if how.again && first["proven"] == true {
         engine.restart(Forget::Beliefs);

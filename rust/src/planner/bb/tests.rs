@@ -4,12 +4,15 @@
 
 use std::collections::BTreeSet;
 
+use indexmap::IndexMap;
+
 use super::super::state_tables::tests::random;
 use super::super::{made, variants, Planner};
 use super::*;
-use crate::belief::Belief;
+use crate::belief::Groups;
 use crate::domains::Joint;
 use crate::exact::{build, Exact};
+use crate::rng::PyRandom;
 
 const LADDER: [&str; 9] = ["bb", "s1", "s1r", "s2", "s3", "s4", "s5", "planner-timed", "planner"];
 const OTHERS: [&str; 13] =
@@ -30,6 +33,8 @@ struct Case {
     level: usize,
     horizon: usize,
     history: Vec<(usize, u32)>,
+    /// i's model after it.
+    model: Rc<Model>,
 }
 
 fn known() -> Option<made::Known> {
@@ -57,23 +62,130 @@ fn cases(name: &str, physics: &Rc<dyn Physics>, level: usize, horizon: usize, st
                 known.refuse(&belief::digest_of(m.belief.as_ref().unwrap())).unwrap();
             }
             let name = format!("{name} level {level} horizon {horizon} steps {steps} seed {seed}");
-            out.push(Case { name, physics: physics.clone(), level, horizon, history });
+            out.push(Case { name, physics: physics.clone(), level, horizon, history, model: m });
         }
     }
     out
 }
 
+type Law = Rc<[(usize, f64)]>;
+
+/// What an engine knows, by the content numbers of `belief.rs`.
 impl Engine {
-    fn level_of(&self, cid: u32) -> usize {
-        self.store.first[&cid].frame.level
+    /// The belief in `x` made a second time by `belief.rs`, from the same products: the same atoms in the same order, equal in every bit.
+    pub(super) fn compare(&mut self, level: usize, k: u32, x: &Scratch, o: u32, as_exact: bool) {
+        let mut groups = Groups::new();
+        for (state, next, weight) in x.weights(o, as_exact) {
+            groups.add(state, &self.object(Id { level: level - 1, k: next }), weight);
+        }
+        let b = belief::from_groups(groups).unwrap();
+        let equal = |x: &Atom, y: &(u32, Rc<Model>, f64)| x.state == y.0 && x.mass.to_bits() == y.2.to_bits() && self.object(Id { level: level - 1, k: x.other }).cid == y.1.cid;
+        assert!(b.mass.len() == x.atoms.len() && x.atoms.iter().zip(&b.mass).all(|(x, y)| equal(x, y)), "another belief than that of belief.rs");
+        let m = belief::model(&belief::frame(self.levels[level].agent, level, &self.physics), Some(b));
+        let merge = self.rules.merge;
+        let known = self.levels[level].minds[k as usize].model.get_or_insert_with(|| m.clone());
+        assert!(known.cid == m.cid || merge, "two beliefs under one number");
+    }
+
+    fn object(&self, m: Id) -> Rc<Model> {
+        if m.level == 0 {
+            return belief::model(&belief::frame(self.levels[0].agent, 0, &self.physics), None);
+        }
+        self.mind(m).model.clone().unwrap()
+    }
+
+    /// The number of a model from elsewhere.
+    fn number(&mut self, m: &Rc<Model>) -> Id {
+        self.enter(m, &mut FxHashMap::default()).unwrap().0
+    }
+
+    fn all(&self) -> Vec<Id> {
+        (1..self.levels.len()).flat_map(|level| (0..self.levels[level].minds.len()).map(move |k| Id { level, k: k as u32 })).collect()
+    }
+
+    /// Something that is known of a model, for all of them.
+    fn known<K: std::hash::Hash + Eq, V>(&self, mut each: impl FnMut(Id, u32, &mut FxHashMap<K, V>)) -> FxHashMap<K, V> {
+        let mut out = FxHashMap::default();
+        self.all().into_iter().for_each(|m| each(m, self.object(m).cid, &mut out));
+        out
+    }
+
+    fn uniform(&self, agent: usize) -> Law {
+        let n = self.physics.n_actions(agent);
+        (0..n).map(|a| (a, 1.0 / n as f64)).collect()
+    }
+
+    fn laws(&self) -> FxHashMap<u32, Law> {
+        self.known(|m, cid, out| {
+            let law = self.mind(m).law;
+            if law != 0 {
+                out.insert(cid, bits(law).map(|a| (a, share(law))).collect());
+            }
+        })
+    }
+
+    fn rewards(&self) -> FxHashMap<(u32, usize), f64> {
+        self.known(|m, cid, out| out.extend((0..MOST).map(|a| ((cid, a), self.mind(m).rewards[a])).filter(|x| !x.1.is_nan())))
+    }
+
+    fn outlooks(&self) -> FxHashMap<(u32, usize), Vec<(u32, f64)>> {
+        self.known(|m, cid, out| {
+            let (level, names) = (&self.levels[m.level], self.physics.all_observations(self.agent(m)));
+            let lists = (0..MOST).map(|a| ((cid, a), self.mind(m).outlook[a])).filter(|x| x.1.known());
+            out.extend(lists.map(|(key, list)| (key, level.outlooks[list.range()].iter().map(|x| (names[x.0 as usize], x.1)).collect())));
+        })
+    }
+
+    fn opened(&self) -> FxHashMap<(u32, usize), Vec<(u32, f64, Rc<Model>)>> {
+        self.known(|m, cid, out| {
+            let (level, names) = (&self.levels[m.level], self.physics.all_observations(self.agent(m)));
+            let lists = (0..MOST).map(|a| ((cid, a), self.mind(m).opened[a])).filter(|x| x.1.known());
+            let each = |x: &After| (names[x.seen as usize], x.p, self.object(Id { level: m.level, k: x.next }));
+            out.extend(lists.map(|(key, list)| (key, level.afters[list.range()].iter().map(each).collect())));
+        })
+    }
+
+    /// The models after single observations, also those of whole openings, which the exact solver keeps apart.
+    fn successors(&self) -> FxHashMap<(u32, usize, u32), Rc<Model>> {
+        let mut all = self.known(|m, cid, out| {
+            let (level, names) = (&self.levels[m.level], self.physics.all_observations(self.agent(m)));
+            for a in (0..MOST).filter(|&a| self.mind(m).nexts[a] != NONE) {
+                let block = &level.nexts[self.mind(m).nexts[a] as usize..][..level.observations];
+                let each = block.iter().enumerate().filter(|x| *x.1 != NONE);
+                out.extend(each.map(|(o, &k)| ((cid, a, names[o]), self.object(Id { level: m.level, k }))));
+            }
+        });
+        if !self.rules.enumerate {
+            for ((cid, a), list) in self.opened() {
+                list.into_iter().for_each(|(o, _, next)| {
+                    all.insert((cid, a, o), next);
+                });
+            }
+        }
+        all
+    }
+
+    fn first_bounds(&self) -> FxHashMap<(u32, usize), Rc<Start>> {
+        (1..self.levels.len()).flat_map(|level| self.starts[level].iter().map(move |(x, start)| ((self.object(Id { level, k: x.0 }).cid, x.1 as usize), start.clone()))).collect()
+    }
+
+    fn exact_values(&self) -> FxHashMap<(u32, usize), [f64; MOST]> {
+        (1..self.levels.len()).flat_map(|level| self.values[level].iter().map(move |(x, q)| ((self.object(Id { level, k: x.0 }).cid, x.1 as usize), *q))).collect()
+    }
+
+    fn met(&self, level: usize) -> FxHashSet<u32> {
+        self.all().into_iter().filter(|&m| m.level == level && self.mind(m).met).map(|m| self.object(m).cid).collect()
     }
 }
 
+/// i's history played again: the belief at its end is the exact filter's.
 fn engine(case: &Case, method: &str) -> (Engine, Rc<Model>) {
     let mut e = Engine::new(case.physics.clone(), case.level, case.horizon, Rules::named(method).unwrap(), u64::MAX);
     let m = e.replay(&build(&case.physics, case.level), &case.history).unwrap();
+    let digest = |m: &Rc<Model>| belief::digest_of(m.belief.as_ref().unwrap());
+    assert_eq!(digest(&m), digest(&case.model), "{} {method}: the replay ends in another belief", case.name);
     e.restart(Forget::Everything);
-    (e, m)
+    (e, case.model.clone())
 }
 
 /// i's search; `look` sees the tree after the first bounds and after every round.
@@ -82,8 +194,13 @@ fn search(e: &mut Engine, m: &Rc<Model>, look: impl FnMut(&Tree)) -> Tree {
     follow(e, m, whole_set, look)
 }
 
+fn planted(e: &mut Engine, m: &Rc<Model>, whole_set: bool) -> Tree {
+    let m = e.number(m);
+    e.plant(m, whole_set).unwrap()
+}
+
 fn follow(e: &mut Engine, m: &Rc<Model>, whole_set: bool, mut look: impl FnMut(&Tree)) -> Tree {
-    let mut t = e.plant(m, whole_set).unwrap();
+    let mut t = planted(e, m, whole_set);
     look(&t);
     while !e.ended(&t).unwrap() {
         let before = t.nodes.len();
@@ -123,13 +240,13 @@ fn inside(x: f64, (lo, hi): (f64, f64)) -> bool {
 }
 
 /// A history's intervals and dropped actions against the exact values of its belief.
-fn check_history(h: &History, exact: &mut Exact, what: &str) {
-    let q = exact.q_values(&h.model, h.r).unwrap();
+fn check_history(e: &Engine, h: &History, exact: &mut Exact, what: &str) {
+    let q = exact.q_values(&e.object(h.model), h.r).unwrap();
     let best = best_of(&q);
     assert!(inside(max_first(&q), (h.lo, h.hi)), "{what}: value {} outside [{}, {}] with {} steps to go", max_first(&q), h.lo, h.hi, h.r);
     for a in 0..q.len() {
         assert!(inside(q[a], h.q[a]), "{what}: value {} of action {a} outside {:?} with {} steps to go", q[a], h.q[a], h.r);
-        assert!(!(h.dropped[a] && best[a]), "{what}: a best action was dropped with {} steps to go: {q:?}", h.r);
+        assert!(!(h.dropped & 1 << a != 0 && best[a]), "{what}: a best action was dropped with {} steps to go: {q:?}", h.r);
     }
 }
 
@@ -184,8 +301,7 @@ fn whole_tree(exact: &mut Exact, m: &Rc<Model>, r: usize, different: &mut FxHash
 /// solver has no answer: from level 3 on i can act against j's model of it, and an update of j is then undefined where observations tell it.
 fn check(case: &Case, methods: &[&str], deep: bool) -> bool {
     let mut exact = Exact::new(case.physics.clone(), case.horizon, GAMMA, REFERENCE_BRANCHES, 1_000_000);
-    let m = case.history.iter().fold(build(&case.physics, case.level), |m, &(a, o)| belief::advance(&mut exact, &m, a, o, Some(false)).unwrap());
-    exact.forget();
+    let m = case.model.clone();
     let q = match exact.q_values(&m, case.horizon) {
         Err(Error::Unsupported(_)) if case.level > 2 => return false,
         q => q.unwrap(),
@@ -195,7 +311,6 @@ fn check(case: &Case, methods: &[&str], deep: bool) -> bool {
     for &method in methods {
         let what = format!("{} {method}", case.name);
         let (mut e, start) = engine(case, method);
-        assert_eq!(start.cid, m.cid, "{what}: the replay ends in another belief");
         if method == "exact" {
             let (end, bounds, _) = e.decide(&start, None);
             end.unwrap();
@@ -210,17 +325,17 @@ fn check(case: &Case, methods: &[&str], deep: bool) -> bool {
         let t = search(&mut e, &start, |t| {
             assert!(!(early && proven), "{what}: round {} came after the proof", t.rounds);
             let root = &t.nodes[t.root];
-            proven = proves(&root.q, t.whole_set);
+            proven = proves(&root.q[..q.len()], t.whole_set);
             for a in 0..q.len() {
                 assert!(inside(q[a], root.q[a]), "{what}: round {}: value {} of action {a} outside {:?}", t.rounds, q[a], root.q[a]);
-                assert!(!(root.dropped[a] && best[a]), "{what}: round {}: a best action was dropped: {q:?}", t.rounds);
+                assert!(!(root.dropped & 1 << a != 0 && best[a]), "{what}: round {}: a best action was dropped: {q:?}", t.rounds);
             }
         });
         rows.insert(method, e.spent);
         assert_eq!(e.spent, e.work.iter().flat_map(|w| w.rows).sum::<u64>());
         let root = &t.nodes[t.root];
-        let (certain, plausible) = plausible_sets(&root.q, TIE_TOLERANCE, e.plans[0].rounding).unwrap();
-        let leader = leader(&root.q);
+        let (certain, plausible) = plausible_sets(&root.q[..q.len()], TIE_TOLERANCE, e.plans[0].rounding).unwrap();
+        let leader = leader(&root.q[..q.len()]);
         assert!(best[leader], "{what}: the leader {leader} is not a best action of {q:?}");
         if early {
             let slack = 2e-9 * max(1.0, root.q[leader].0.abs());
@@ -237,7 +352,7 @@ fn check(case: &Case, methods: &[&str], deep: bool) -> bool {
         }
         if deep {
             for h in &t.nodes {
-                check_history(h, &mut exact, &what);
+                check_history(&e, h, &mut exact, &what);
             }
         }
         check_laws(case, &e, &t, &mut exact, &what, deep);
@@ -267,42 +382,44 @@ fn check(case: &Case, methods: &[&str], deep: bool) -> bool {
 
 /// The counters of i's own level against its tree, and the models met against the beliefs of i that were formed.
 fn check_counts(case: &Case, e: &Engine, t: &Tree, what: &str) {
-    let (w, m) = (&e.work[case.level], &t.nodes[t.root].model);
+    let (w, m) = (&e.work[case.level], e.object(t.nodes[t.root].model));
     if e.rules.merge {
         for (level, graph) in e.graphs.iter().enumerate().take(case.level).skip(1) {
-            assert_eq!(e.work[level].histories, if e.rules.exact_models { e.store.values.keys().filter(|x| e.level_of(x.0) == level).count() } else { graph.nodes.len() } as u64, "{what}: histories at level {level}");
+            assert_eq!(e.work[level].histories, if e.rules.exact_models { e.values[level].len() } else { graph.nodes.len() } as u64, "{what}: histories at level {level}");
         }
         let mut kinds = Kinds::default();
-        let models: FxHashMap<u32, Rc<Model>> = e.store.first.values().map(|x| (x.cid, x.clone())).collect();
-        assert_eq!(models.values().map(|x| kinds.of(x)).collect::<FxHashSet<_>>().len(), models.len(), "{what}: two beliefs that are one");
+        let models: Vec<Rc<Model>> = e.all().into_iter().map(|m| e.object(m)).collect();
+        assert_eq!(models.iter().map(|x| kinds.of(x)).collect::<FxHashSet<_>>().len(), models.len(), "{what}: two beliefs that are one");
         // The models met are those in the beliefs of the histories one level up, whatever these beliefs were formed for.
         for level in (2..=case.level).filter(|_| !e.rules.exact_models && !e.rules.two_steps) {
             let nodes = if level == case.level { &t.nodes } else { &e.graphs[level].nodes };
-            let met: FxHashSet<u32> = nodes.iter().flat_map(|h| h.model.belief.as_ref().unwrap().mass.iter().map(|x| x.1.cid)).collect();
-            assert_eq!(met, e.work[level - 1].met, "{what}: models met at level {}", level - 1);
+            let met: FxHashSet<u32> = nodes.iter().flat_map(|h| e.object(h.model).belief.as_ref().unwrap().mass.iter().map(|x| x.1.cid).collect::<Vec<_>>()).collect();
+            assert_eq!((met.len() as u64, met), (e.work[level - 1].met, e.met(level - 1)), "{what}: models met at level {}", level - 1);
         }
     }
-    let opened: usize = t.nodes.iter().map(|h| h.opened.iter().filter(|&&x| x).count()).sum();
+    let opened: u32 = t.nodes.iter().map(|h| h.opened.count_ones()).sum();
     assert_eq!((w.histories, w.openings, w.rounds), (t.nodes.len() as u64, opened as u64, t.rounds), "{what}: histories, openings, rounds");
     assert_eq!(e.spent, e.work.iter().flat_map(|w| w.rows).sum::<u64>(), "{what}: products");
     assert_eq!(e.looks, e.work.iter().map(|w| w.lookups).sum::<u64>(), "{what}: look-ups");
-    let formed = e.store.opened.values().flat_map(|x| x.iter().map(|y| &y.2)).chain(e.store.successors.values());
-    let own: Vec<&Rc<Model>> = formed.filter(|x| x.frame.level == case.level).collect();
+    let formed = e.opened().into_values().flat_map(|x| x.into_iter().map(|y| y.2)).chain(e.successors().into_values());
+    let own: Vec<Rc<Model>> = formed.filter(|x| x.frame.level == case.level).collect();
+    let laws = e.laws();
     let different: FxHashSet<u32> = own.iter().map(|x| x.cid).collect();
     assert!(w.beliefs as usize >= different.len() && w.updates == 0, "{what}: beliefs");
     if case.level == 2 {
-        let met: FxHashSet<u32> = own.iter().copied().chain([m]).flat_map(|x| x.belief.as_ref().unwrap().mass.iter().map(|y| y.1.cid)).collect();
-        assert_eq!(met, e.work[1].met, "{what}: models met");
-        assert!(e.store.laws.keys().all(|cid| met.contains(cid)), "{what}: a model was solved that no belief holds");
+        let met: FxHashSet<u32> = own.iter().chain([&m]).flat_map(|x| x.belief.as_ref().unwrap().mass.iter().map(|y| y.1.cid)).collect();
+        assert_eq!((met.len() as u64, &met), (e.work[1].met, &e.met(1)), "{what}: models met");
+        assert!(laws.keys().all(|cid| met.contains(cid)), "{what}: a model was solved that no belief holds");
     }
-    assert_eq!(e.work[1..case.level].iter().map(|w| w.by_tables + w.searched).sum::<u64>(), e.store.laws.len() as u64, "{what}: models solved");
+    assert_eq!(e.work[1..case.level].iter().map(|w| w.by_tables + w.searched).sum::<u64>(), laws.len() as u64, "{what}: models solved");
 }
 
 /// The actions of every model of j that a search asked for, against the exact solver; with `deep` also every history of their searches, and a search of
 /// each on its own.
 fn check_laws(case: &Case, e: &Engine, t: &Tree, exact: &mut Exact, what: &str, deep: bool) {
     let mut models: IndexMap<u32, Rc<Model>> = IndexMap::new();
-    let mut open: Vec<Rc<Belief>> = t.nodes.iter().map(|h| h.model.belief.clone().unwrap()).collect();
+    let mut open: Vec<Rc<belief::Belief>> = t.nodes.iter().map(|h| e.object(h.model).belief.clone().unwrap()).collect();
+    let laws = e.laws();
     while let Some(b) = open.pop() {
         for (_, other, _) in b.mass.iter().filter(|x| x.1.frame.level > 0) {
             if models.insert(other.cid, other.clone()).is_none() {
@@ -313,28 +430,29 @@ fn check_laws(case: &Case, e: &Engine, t: &Tree, exact: &mut Exact, what: &str, 
     let first: Vec<(u64, u64)> = e.work.iter().map(|w| (w.by_tables, w.searched)).collect();
     let mut again = vec![(0, 0); first.len()];
     for (cid, other) in &models {
-        let Some(law) = e.store.laws.get(cid).cloned() else { continue };
+        let Some(law) = laws.get(cid).cloned() else { continue };
         let right = belief::action_distribution(exact, other).unwrap();
         assert_eq!(law[..], right[..], "{what}: the actions of a model of j at level {}", other.frame.level);
         if deep && !e.rules.exact_models {
             let new = || Engine::new(case.physics.clone(), case.level, case.horizon, e.rules, u64::MAX);
             let mut alone = new();
-            let start = alone.plant(other, true).unwrap();
+            let start = planted(&mut alone, other, true);
             let level = other.frame.level;
-            if alone.ended(&start).unwrap() && !start.nodes[start.root].opened.contains(&true) { again[level].0 += 1 } else { again[level].1 += 1 }
+            if alone.ended(&start).unwrap() && start.nodes[start.root].opened == 0 { again[level].0 += 1 } else { again[level].1 += 1 }
             let (early, mut proven) = (e.rules.early, false);
-            let tree = follow(&mut new(), other, true, |t| {
+            let (mut alone, n) = (new(), case.physics.n_actions(other.frame.agent));
+            let tree = follow(&mut alone, other, true, |t| {
                 assert!(!(early && proven), "{what}: round {} at a model of j came after the proof", t.rounds);
-                proven = proves(&t.nodes[t.root].q, true);
+                proven = proves(&t.nodes[t.root].q[..n], true);
             });
-            tree.nodes.iter().for_each(|h| check_history(h, exact, what));
+            tree.nodes.iter().for_each(|h| check_history(&alone, h, exact, what));
         }
     }
     if deep {
-        e.graphs.iter().flat_map(|graph| &graph.nodes).for_each(|h| check_history(h, exact, what));
+        e.graphs.iter().flat_map(|graph| &graph.nodes).for_each(|h| check_history(e, h, exact, what));
     }
     // The beliefs of the last two steps are no histories of the tree when both are solved at once: their models are not seen here.
-    let all = e.store.laws.keys().all(|cid| models.contains_key(cid));
+    let all = laws.keys().all(|cid| models.contains_key(cid));
     for level in 1..first.len() - 1 {
         if deep && !e.rules.exact_models {
             assert!(again[level].0 <= first[level].0 && again[level].1 <= first[level].1, "{what}: settled by tables or searched at level {level}");
@@ -352,14 +470,14 @@ fn check_without_dropping(case: &Case, exact: &mut Exact, m: &Rc<Model>, q: &[f6
     for (method, all) in [("bb-whole", (different.len(), different.len() * q.len())), ("bb-whole-apart", whole)] {
         let (mut e, start) = engine(case, method);
         let t = search(&mut e, &start, |_| {});
-        assert_eq!((t.nodes.len(), t.nodes.iter().map(|h| h.opened.iter().filter(|&&x| x).count()).sum()), all, "{} {method}: the whole tree", case.name);
+        assert_eq!((t.nodes.len(), t.nodes.iter().map(|h| h.opened.count_ones() as usize).sum()), all, "{} {method}: the whole tree", case.name);
         let root = &t.nodes[t.root];
         assert!(q.iter().zip(&root.q).all(|(&x, b)| inside(x, *b) && b.1 - b.0 <= 1e-9 * max(1.0, x.abs())), "{}: {:?} is not {q:?}", case.name, root.q);
         let (mut b, start) = engine(case, if method == "bb-whole" { "bb" } else { "bb-apart" });
         let cut = search(&mut b, &start, |_| {});
         assert!(cut.nodes.len() <= t.nodes.len() && rows_with_dropping <= e.spent, "{}: more than the whole tree", case.name);
         for (w, all) in b.work.iter().zip(&e.work) {
-            assert!(w.histories <= all.histories && w.openings <= all.openings && w.rounds <= all.rounds && w.met.len() <= all.met.len(), "{} {method}: more than the whole tree", case.name);
+            assert!(w.histories <= all.histories && w.openings <= all.openings && w.rounds <= all.rounds && w.met <= all.met, "{} {method}: more than the whole tree", case.name);
         }
     }
 }
@@ -375,7 +493,9 @@ fn check_planner(case: &Case, e: &Engine, t: &Tree, m: &Rc<Model>, what: &str) {
     p.take_searches();
     let (policy, settled, _, tree) = p.decide().unwrap();
     assert!(settled && p.bank.unresolved.is_empty(), "{what}: our planner did not finish");
-    let (_, plausible) = plausible_sets(&t.nodes[0].q, TIE_TOLERANCE, e.plans[0].rounding).unwrap();
+    let n = e.plans[0].n;
+    let (_, plausible) = plausible_sets(&t.nodes[0].q[..n], TIE_TOLERANCE, e.plans[0].rounding).unwrap();
+    let names = case.physics.all_observations(0);
     assert!((0..plausible.len()).all(|a| plausible[a] == policy.iter().any(|x| x.0 == a)), "{what}: {policy:?} is not {plausible:?}");
     assert_eq!(tree.nodes.len(), t.nodes.len(), "{what}: histories");
     assert_eq!(tree.runs as u64, t.rounds.max(1), "{what}: rounds");
@@ -384,21 +504,23 @@ fn check_planner(case: &Case, e: &Engine, t: &Tree, m: &Rc<Model>, what: &str) {
     while let Some((theirs, mine)) = pairs.pop() {
         let (c, h) = (tree.nodes[theirs].cert.as_ref().unwrap(), &t.nodes[mine]);
         assert_eq!((bits(c.lo.unwrap()), bits(c.hi.unwrap())), (bits(h.lo), bits(h.hi)), "{what}: value");
-        for a in 0..h.q.len() {
+        for a in 0..n {
             assert_eq!((bits(c.q_lo[a]), bits(c.q_hi[a])), (bits(h.q[a].0), bits(h.q[a].1)), "{what}: action {a} with {} steps to go", h.r);
         }
-        assert_eq!((&c.pruned, c.solved), (&h.dropped, h.solved), "{what}: dropped and solved");
-        for (a, branches) in h.branches.iter().enumerate() {
-            for b in branches {
-                assert_eq!(tree.child(theirs, a, b.observation).is_some(), b.child.is_some(), "{what}: children");
-                if let Some(child) = b.child {
-                    pairs.push((tree.child(theirs, a, b.observation).unwrap(), child));
+        assert_eq!((c.pruned.clone(), c.solved), ((0..n).map(|a| h.dropped & 1 << a != 0).collect(), h.solved), "{what}: dropped and solved");
+        for a in (0..n).filter(|&a| h.branches[a].known()) {
+            for b in t.of(mine, a) {
+                let o = names[b.seen as usize];
+                assert_eq!(tree.child(theirs, a, o).is_some(), b.child != NONE, "{what}: children");
+                if b.child != NONE {
+                    pairs.push((tree.child(theirs, a, o).unwrap(), b.child as usize));
                 }
             }
         }
     }
     let bank = &p.bank;
-    assert_eq!(bank.solves, e.store.laws.len() as u64, "{what}: models solved");
+    let (laws, outlooks, starts) = (e.laws(), e.outlooks(), e.first_bounds());
+    assert_eq!(bank.solves, laws.len() as u64, "{what}: models solved");
     for level in 1..case.level {
         let rows: Vec<[u64; 4]> = bank.searches.iter().filter(|x| x.0.0 == level).map(|x| *x.1).collect();
         let w = &e.work[level];
@@ -406,11 +528,11 @@ fn check_planner(case: &Case, e: &Engine, t: &Tree, m: &Rc<Model>, what: &str) {
         assert_eq!(rows.iter().map(|r| r[1]).sum::<u64>(), w.rounds + w.at_start, "{what}: rounds at level {level}");
     }
     for (cid, entry) in &bank.policies {
-        assert_eq!(entry.policy[..], e.store.laws[cid][..], "{what}: the actions of a model");
+        assert_eq!(entry.policy[..], laws[cid][..], "{what}: the actions of a model");
     }
-    assert_eq!(bank.filter.sizes().0, e.store.successors.len(), "{what}: nested beliefs formed");
-    assert_eq!(bank.rewards.values().map(|r| r.len()).sum::<usize>(), e.store.rewards.len(), "{what}: rewards");
-    let (theirs, mine) = (bank.laws.len(), e.store.outlooks.len());
+    assert_eq!(bank.filter.sizes().0, e.successors().len(), "{what}: nested beliefs formed");
+    assert_eq!(bank.rewards.values().map(|r| r.len()).sum::<usize>(), e.rewards().len(), "{what}: rewards");
+    let (theirs, mine) = (bank.laws.len(), outlooks.len());
     let right = match (e.rules.all_outlooks, TIMED) {
         (true, true) => theirs <= mine,
         (false, false) => theirs >= mine,
@@ -419,12 +541,12 @@ fn check_planner(case: &Case, e: &Engine, t: &Tree, m: &Rc<Model>, what: &str) {
     assert!(right, "{what}: {mine} observation probabilities, our planner has {theirs}");
     if !e.rules.all_outlooks {
         // Those of the actions that were followed, at the root also of those that the bounds closed.
-        let own: FxHashSet<u32> = t.nodes.iter().map(|h| h.model.cid).collect();
+        let own: FxHashSet<u32> = t.nodes.iter().map(|h| e.object(h.model).cid).collect();
         let closed = |k: usize, a: usize| k == t.root && t.nodes[k].solved && t.nodes[k].q[a].1 - t.nodes[k].q[a].0 <= e.plans[0].epsilon;
-        let read: FxHashSet<(u32, usize)> = (0..t.nodes.len()).flat_map(|k| (0..e.plans[0].n).filter(move |&a| t.nodes[k].opened[a] || closed(k, a)).map(move |a| (t.nodes[k].model.cid, a))).collect();
-        assert!(e.store.outlooks.keys().all(|k| !own.contains(&k.0) || read.contains(k)), "{what}: observation probabilities that our planner does not read");
+        let read: FxHashSet<(u32, usize)> = (0..t.nodes.len()).flat_map(|k| (0..e.plans[0].n).filter(move |&a| t.nodes[k].opened & 1 << a != 0 || closed(k, a)).map(move |a| (e.object(t.nodes[k].model).cid, a))).collect();
+        assert!(outlooks.keys().all(|k| !own.contains(&k.0) || read.contains(k)), "{what}: observation probabilities that our planner does not read");
     }
-    for (key, mine) in &e.store.outlooks {
+    for (key, mine) in &outlooks {
         let Some(law) = bank.laws.get(key) else {
             assert!(e.rules.all_outlooks && TIMED, "{what}: observation probabilities that our planner has not made");
             continue;
@@ -435,11 +557,11 @@ fn check_planner(case: &Case, e: &Engine, t: &Tree, m: &Rc<Model>, what: &str) {
         let (theirs, mine) = (&bank.frontier[agent], &e.base.frontier[agent]);
         assert_eq!((theirs.kernels.len(), theirs.qbar.len(), theirs.alpha.len()), (mine.kernels.len(), mine.qbar.len(), mine.alpha.len()), "{what}: tables");
         for (key, nb) in &theirs.nodes {
-            let start = &e.store.starts[key];
+            let start = &starts[key];
             assert!((0..nb.q_lo.len()).all(|a| bits(nb.q_lo[a]) == bits(start.q[a].0) && bits(nb.q_hi[a]) == bits(start.q[a].1)), "{what}: first bounds");
         }
     }
-    assert_eq!(bank.frontier.iter().map(|f| f.nodes.len()).sum::<usize>(), e.store.starts.len(), "{what}: first bounds");
+    assert_eq!(bank.frontier.iter().map(|f| f.nodes.len()).sum::<usize>(), starts.len(), "{what}: first bounds");
 }
 
 // ---------------------------------------------------------------- the checks
@@ -580,36 +702,32 @@ fn two_thousand_problems() {
     println!("part {part}: problems checked by domain and level {checked:?}, in all {}; no exact answer {left_out:?}; an early end needed more products on {LONGER:?}", checked.values().sum::<i32>());
 }
 
+/// A history of i with three steps to go and these bounds on its actions.
+fn with_bounds(q: &[(f64, f64)]) -> History {
+    let mut all = [(f64::NAN, f64::NAN); MOST];
+    all[..q.len()].copy_from_slice(q);
+    let (lo, hi) = (f64::NEG_INFINITY, f64::INFINITY);
+    History { model: Id { level: 2, k: 0 }, r: 3, lo, hi, q: all, dropped: 0, opened: 0, complete: 0, solved: false, branches: [Run::NONE; MOST], round: 0 }
+}
+
 /// The example of the dissertation (Figure 5.4): the order of the steps under the printed bounds of three actions.
 #[test]
 fn order_of_the_steps_in_the_published_example() {
     let physics = variants::physics("tiger-joint-v1").unwrap();
     let e = Engine::new(physics.clone(), 2, 3, Rules::named("bb").unwrap(), u64::MAX);
     let plan = e.plans[0];
-    let mut b0 = History {
-        model: build(&physics, 2),
-        r: 3,
-        lo: f64::NEG_INFINITY,
-        hi: f64::INFINITY,
-        q: vec![(150.0, 300.0), (100.0, 175.0), (200.0, 250.0)],
-        dropped: vec![false; 3],
-        solved: false,
-        branches: vec![],
-        opened: vec![false; 3],
-        complete: vec![false; 3],
-        round: 0,
-    };
-    let step = |b0: &mut History, values, dropped: [bool; 3], next: usize| {
+    let mut b0 = with_bounds(&[(150.0, 300.0), (100.0, 175.0), (200.0, 250.0)]);
+    let step = |b0: &mut History, values, dropped: u8, next: usize| {
         e.drop(&plan, b0).unwrap();
         e.close(&plan, b0).unwrap();
-        assert_eq!(((b0.lo, b0.hi), &b0.dropped[..], b0.solved), (values, &dropped[..], false));
+        assert_eq!(((b0.lo, b0.hi), b0.dropped, b0.solved), (values, dropped, false));
         assert_eq!((e.choose(b0, true).unwrap(), e.choose(b0, false).unwrap()), (next, next));
     };
-    step(&mut b0, (200.0, 300.0), [false, true, false], 0);
+    step(&mut b0, (200.0, 300.0), 0b010, 0);
     b0.q[0] = (175.0, 225.0);
-    step(&mut b0, (200.0, 250.0), [false, true, false], 2);
+    step(&mut b0, (200.0, 250.0), 0b010, 2);
     b0.q[2] = (230.0, 240.0);
-    step(&mut b0, (230.0, 240.0), [true, true, false], 2);
+    step(&mut b0, (230.0, 240.0), 0b011, 2);
     b0.q[2] = (236.0, 236.0);
     e.close(&plan, &mut b0).unwrap();
     assert!(b0.solved && (b0.lo, b0.hi) == (236.0, 236.0));
@@ -636,19 +754,7 @@ fn ends_at_given_bounds() {
         for method in ["bb-early", "bb-repeat"] {
             let e = Engine::new(physics.clone(), 2, 3, Rules::named(method).unwrap(), u64::MAX);
             for whole_set in [false, true] {
-                let mut root = History {
-                    model: build(&physics, 2),
-                    r: 3,
-                    lo: f64::NEG_INFINITY,
-                    hi: f64::INFINITY,
-                    q: q.to_vec(),
-                    dropped: vec![false; 3],
-                    solved: false,
-                    branches: vec![],
-                    opened: vec![false; 3],
-                    complete: vec![false; 3],
-                    round: 0,
-                };
+                let mut root = with_bounds(&q);
                 e.drop(&e.plans[0], &mut root).unwrap();
                 e.close(&e.plans[0], &mut root).unwrap();
                 let closed = root.solved;
@@ -664,6 +770,33 @@ fn ends_at_given_bounds() {
             }
         }
     }
+}
+
+/// The two sets of actions are those of `plausible_sets`, also where intervals touch, cross zero or cross each other.
+#[test]
+fn sets_of_actions_are_those_of_the_planner() {
+    let (mut rng, mut counts) = (PyRandom::from_int(8), [0; 3]);
+    for k in 0..200_000 {
+        let n = 1 + (rng.random() * MOST as f64) as usize;
+        let base = [0.0, 1.0, -30.0, 1e6][k % 4];
+        let mut end = || base + [0.0, 1e-9, 2e-9, 1e-3, 1.0][(rng.random() * 5.0) as usize] * (rng.random() * 6.0 - 3.0).round();
+        let mut q: Vec<(f64, f64)> = (0..n).map(|_| (end(), end())).map(|(x, y)| (min(x, y), max(x, y))).collect();
+        if k % 50 == 0 {
+            q[0].0 = q[0].1 + 2e-9;
+        }
+        let rounding = [0.0, 1e-9, 1e-12][k % 3];
+        match (plausible_sets(&q, TIE_TOLERANCE, rounding), plausible(&q, rounding)) {
+            (Err(_), Err(_)) => counts[0] += 1,
+            (Ok((sure, open)), Ok(set)) => {
+                let as_flags = |set: u8| (0..n).map(|a| set & 1 << a != 0).collect::<Vec<_>>();
+                assert_eq!((as_flags(certain(&q, set, rounding)), as_flags(set)), (sure.clone(), open.clone()), "{q:?} {rounding}");
+                counts[1 + (sure == open) as usize] += 1;
+            }
+            (x, y) => panic!("{q:?}: {x:?}, {y:?}"),
+        }
+    }
+    println!("bounds that cross, sets that differ, sets that agree: {counts:?}");
+    assert!(counts.iter().all(|&x| x > 1000));
 }
 
 /// The tables bound every value of every history with rewards of both signs, for each action of one's own; the printed ones do so only after the
@@ -689,7 +822,8 @@ fn tables_bound_values_of_any_sign() {
         for method in ["bb", "bb-repeat", "bb-shifted", "bb-printed", "s1", "s1r"] {
             let mut e = Engine::new(physics.clone(), 2, 3, Rules::named(method).unwrap(), u64::MAX);
             for (m, r) in &histories {
-                let (q, start) = (exact.q_values(m, *r).unwrap(), e.start(m, *r).unwrap());
+                let k = e.number(m);
+                let (q, start) = (exact.q_values(m, *r).unwrap(), e.start(k, *r).unwrap());
                 let holds = (0..q.len()).all(|a| inside(q[a], start.q[a]));
                 if method == "bb-printed" {
                     broken += !holds as usize;
@@ -788,31 +922,26 @@ fn tables_by_their_definitions() {
         let physics = random(seed);
         let n = physics.n_actions(0);
         let states: Vec<u32> = physics.initial().iter().map(|x| x.0).collect();
-        // Unequal weights; half of the states also hold a part whose other agent is at level 0.
-        let mut mass: Mass = Vec::new();
-        for (k, &s) in states.iter().enumerate() {
-            mass.push(((s, false), (k + 1) as f64));
-            if k % 2 == 0 {
-                mass.push(((s, true), 0.5));
-            }
-        }
+        // Unequal weights.
+        let mut mass: Mass = states.iter().enumerate().map(|(k, &s)| (s, (k + 1) as f64)).collect();
         let total: f64 = mass.iter().map(|x| x.1).sum();
         mass.iter_mut().for_each(|x| x.1 /= total);
         for method in ["bb", "bb-repeat", "bb-shifted", "bb-printed"] {
             let mut e = Engine::new(physics.clone(), 2, 3, Rules::named(method).unwrap(), u64::MAX);
             let shift = if method == "bb-shifted" { min(0.0, physics.reward_bounds(0).0) } else { 0.0 };
             let d = Definition { physics: physics.clone(), tables: e.rules.tables, shift };
-            for r in 1..=3 {
-                let back = |known: bool| if known || d.tables == Tables::Joint { 0.0 } else { -d.ended(r) };
-                let bounds = e.by_tables(2, 0, r, &mass).unwrap();
+            // The other agent may do anything, or it is at level 0.
+            for (r, known) in (1..=3).flat_map(|r| [(r, false), (r, true)]) {
+                let back = if known || d.tables == Tables::Joint { 0.0 } else { -d.ended(r) };
+                let bounds = e.by_tables(2, r, known, &mass).unwrap();
                 for a in 0..n {
                     let lines: Vec<Vec<usize>> = if method == "bb-repeat" {
                         vec![vec![a; r]]
                     } else {
                         (0..n.pow(r as u32 - 1)).map(|k| (0..r).map(|t| if t == 0 { a } else { k / n.pow(t as u32 - 1) % n }).collect()).collect()
                     };
-                    let value = |line: &Vec<usize>| mass.iter().map(|&((s, known), w)| w * (d.low(s, line, known) + back(known))).sum::<f64>();
-                    let (x, y) = (lines.iter().map(value).fold(f64::NEG_INFINITY, max), mass.iter().map(|&((s, known), w)| w * (d.high(s, a, r, known) + back(known))).sum::<f64>());
+                    let value = |line: &Vec<usize>| mass.iter().map(|&(s, w)| w * (d.low(s, line, known) + back)).sum::<f64>();
+                    let (x, y) = (lines.iter().map(value).fold(f64::NEG_INFINITY, max), mass.iter().map(|&(s, w)| w * (d.high(s, a, r, known) + back)).sum::<f64>());
                     assert!(near(bounds[a].0, x) && near(bounds[a].1, y), "random-{seed} {method}: action {a} with {r} steps: {:?} is not ({x}, {y})", bounds[a]);
                     compared += 1;
                 }
@@ -831,7 +960,8 @@ fn products_counted_twice() {
             for method in LADDER.iter().chain(&OTHERS) {
                 let (mut e, m) = engine(&case, method);
                 e.decide(&m, None).0.unwrap();
-                let m = e.whole(&m).unwrap();
+                let m = e.number(&m);
+                let m = e.object(m);
                 assert_eq!(count_again(&e, &m), e.spent, "{} {method}: products", case.name);
                 let read = e.work.iter().map(|w| w.bookkeeping.get()).sum::<u64>();
                 assert!(read > 0, "{} {method}: numbers read", case.name);
@@ -850,20 +980,21 @@ fn products_counted_twice() {
 fn count_again(e: &Engine, start: &Rc<Model>) -> u64 {
     let mut models: FxHashMap<u32, Rc<Model>> = FxHashMap::default();
     let mut open = vec![start.clone()];
-    open.extend(e.store.successors.values().cloned());
-    open.extend(e.store.opened.values().flat_map(|x| x.iter().map(|y| y.2.clone())));
+    open.extend(e.successors().into_values());
+    open.extend(e.opened().into_values().flat_map(|x| x.into_iter().map(|y| y.2)));
     while let Some(m) = open.pop() {
         if models.insert(m.cid, m.clone()).is_none() {
             open.extend(m.belief.iter().flat_map(|b| b.mass.iter().map(|x| x.1.clone())));
         }
     }
+    let (laws, opened) = (e.laws(), e.opened());
     // Every (action of j, next state) of an atom of `m` under `a`: what follows it.
     let sum = |cid: &u32, a: usize, ended: bool, each: &dyn Fn(u32, Joint, usize, bool) -> usize| -> u64 {
         let m = &models[cid];
         let me = m.frame.agent;
         let mut n = 0;
         for (state, other, _) in &m.belief.as_ref().unwrap().mass {
-            let law = if other.frame.level == 0 { e.uniform[1 - me].clone() } else { e.store.laws[&other.cid].clone() };
+            let law = if other.frame.level == 0 { e.uniform(1 - me) } else { laws[&other.cid].clone() };
             for &(b, _) in law.iter() {
                 let joint = joint(me, a, b);
                 let next = e.physics.transition(*state, joint);
@@ -873,22 +1004,27 @@ fn count_again(e: &Engine, start: &Rc<Model>) -> u64 {
         n as u64
     };
     let seen = |to, joint, agent| e.physics.observe(to, joint, agent);
-    let rewards = e.store.rewards.keys().map(|(cid, a)| sum(cid, *a, true, &|_, _, _, _| 0)).sum::<u64>();
-    let outlooks = e.store.outlooks.keys().map(|(cid, a)| sum(cid, *a, false, &|to, j, me, _| seen(to, j, me).len())).sum::<u64>();
-    let opened = e.store.opened.keys().map(|(cid, a)| sum(cid, *a, false, &|to, j, me, deep| seen(to, j, me).len() * if deep { seen(to, j, 1 - me).len() } else { 1 })).sum::<u64>();
-    let single = e.store.successors.keys().filter(|(cid, a, _)| !e.store.opened.contains_key(&(*cid, *a)) || e.rules.enumerate);
+    let rewards = e.rewards().keys().map(|(cid, a)| sum(cid, *a, true, &|_, _, _, _| 0)).sum::<u64>();
+    let outlooks = e.outlooks().keys().map(|(cid, a)| sum(cid, *a, false, &|to, j, me, _| seen(to, j, me).len())).sum::<u64>();
+    let whole = opened.keys().map(|(cid, a)| sum(cid, *a, false, &|to, j, me, deep| seen(to, j, me).len() * if deep { seen(to, j, 1 - me).len() } else { 1 })).sum::<u64>();
+    let successors = e.successors();
+    let single = successors.keys().filter(|(cid, a, _)| !opened.contains_key(&(*cid, *a)) || e.rules.enumerate);
     let single = single.map(|(cid, a, o)| sum(cid, *a, false, &|to, j, me, deep| 1 + if deep && seen(to, j, me).iter().any(|x| x.0 == *o) { seen(to, j, 1 - me).len() } else { 0 }));
-    rewards + outlooks + opened + single.sum::<u64>()
+    rewards + outlooks + whole + single.sum::<u64>()
 }
 
 /// The numbers that an enumeration reads beside its products: the values of all actions of every child, and those of every model at its best actions.
 fn read_by_enumeration(e: &Engine) -> u64 {
-    let n = |cid: u32, r: usize| e.store.values[&(cid, r)].len();
+    let (values, opened, laws) = (e.exact_values(), e.opened(), e.laws());
+    let agents: FxHashMap<u32, usize> = e.known(|m, cid, out| {
+        out.insert(cid, e.agent(m));
+    });
+    let n = |cid: u32, r: usize| if values.contains_key(&(cid, r)) { e.physics.n_actions(agents[&cid]) } else { panic!("a value that was read and is not known") };
     let children = |cid: u32, r: usize| -> usize {
-        e.store.opened.iter().filter(|x| x.0.0 == cid).flat_map(|x| x.1.iter()).map(|x| n(x.2.cid, r - 1)).sum()
+        opened.iter().filter(|x| x.0.0 == cid).flat_map(|x| x.1.iter()).map(|x| n(x.2.cid, r - 1)).sum()
     };
-    let inner = e.store.values.keys().filter(|x| x.1 > 1).map(|&(cid, r)| children(cid, r)).sum::<usize>();
-    (inner + e.store.laws.keys().map(|&cid| n(cid, e.horizon)).sum::<usize>()) as u64
+    let inner = values.keys().filter(|x| x.1 > 1).map(|&(cid, r)| children(cid, r)).sum::<usize>();
+    (inner + laws.keys().map(|&cid| n(cid, e.horizon)).sum::<usize>()) as u64
 }
 
 /// The numbers read in the first round of the published method, by hand: an action is opened at the root and nothing else happens.
@@ -898,23 +1034,23 @@ fn numbers_read_in_one_round() {
     for method in ["bb-apart", "bb"] {
         let mut e = Engine::new(physics.clone(), 1, 3, Rules::named(method).unwrap(), u64::MAX);
         let n = e.plans[0].n;
-        let mut t = e.plant(&build(&physics, 1), false).unwrap();
+        let mut t = planted(&mut e, &build(&physics, 1), false);
         // The sums of all sequences are compared where a mass lies at several states, once for each belief.
-        let sums = |t: &Tree, histories: std::ops::RangeInclusive<usize>| -> usize {
-            let beliefs: FxHashMap<u32, &History> = histories.map(|k| (t.nodes[k].model.cid, &t.nodes[k])).collect();
-            beliefs.values().filter(|h| h.r > 1 && h.model.belief.as_ref().unwrap().mass.len() > 1).map(|h| n.pow(h.r as u32)).sum()
+        let sums = |e: &Engine, t: &Tree, histories: std::ops::RangeInclusive<usize>| -> usize {
+            let beliefs: FxHashMap<Id, &History> = histories.map(|k| (t.nodes[k].model, &t.nodes[k])).collect();
+            beliefs.values().filter(|h| h.r > 1 && e.mind(h.model).atoms.len() > 1).map(|h| n.pow(h.r as u32)).sum()
         };
         // A new history: both ends of every action to see what may be dropped, and again for its value.
         let new = 4 * n;
         let before = e.work[1].bookkeeping.get() as usize;
-        assert_eq!(before, new + sums(&t, 0..=0), "{method}: the first bounds");
+        assert_eq!(before, new + sums(&e, &t, 0..=0), "{method}: the first bounds");
         e.round(&mut t).unwrap();
         // Equal children are one history if they are not kept apart.
-        let (children, histories) = (t.nodes[0].branches.iter().map(|x| x.len()).sum::<usize>(), t.nodes.len() - 1);
+        let (children, histories) = (t.branches.len(), t.nodes.len() - 1);
         assert!(histories > 1 && if e.rules.merge { histories < children } else { histories == children });
         // The root's choice; the new histories; the action's interval from its children; what may be dropped at the root, and its value.
         let renewed = 2 * children + 4 * n;
-        let mut round = 4 * n + histories * new + sums(&t, 1..=histories) + renewed;
+        let mut round = 4 * n + histories * new + sums(&e, &t, 1..=histories) + renewed;
         if e.rules.merge {
             // The root is brought up to date once more, in case other ways have led to its children.
             round += renewed;
@@ -931,15 +1067,15 @@ fn a_round_brings_its_histories_up_to_date() {
         for case in cases(name, &variants::physics(name).unwrap(), level, horizon, steps, 2) {
             for method in ["bb", "bb-repeat", "s1", "s2", "s3", "bb-early", "hsvi"] {
                 let (mut e, m) = engine(&case, method);
-                let mut t = e.plant(&m, false).unwrap();
+                let mut t = planted(&mut e, &m, false);
                 while !e.ended(&t).unwrap() {
                     // Before the round: what the children of every open action give.
                     let mut fresh = Vec::new();
                     for (k, h) in t.nodes.iter().enumerate() {
-                        for a in (0..h.q.len()).filter(|&a| h.opened[a] && !h.dropped[a] && !h.branches[a].is_empty()) {
-                            let reward = e.reward(&h.model, a).unwrap();
-                            let ends = |b: &Branch| b.child.map_or((b.lo, b.hi), |c| (b.p * t.nodes[c].lo, b.p * t.nodes[c].hi));
-                            let sum = |end: fn((f64, f64)) -> f64| reward + GAMMA * fsum(h.branches[a].iter().map(|b| end(ends(b))));
+                        for a in bits(h.opened & !h.dropped).filter(|&a| h.branches[a].known() && h.branches[a].len() > 0) {
+                            let reward = e.reward(h.model, a).unwrap();
+                            let ends = |b: &Branch| if b.child == NONE { (b.lo, b.hi) } else { (b.p * t.nodes[b.child as usize].lo, b.p * t.nodes[b.child as usize].hi) };
+                            let sum = |end: fn((f64, f64)) -> f64| reward + GAMMA * fsum(t.of(k, a).iter().map(|b| end(ends(b))));
                             fresh.push((k, a, h.q[a], (sum(|x| x.0), sum(|x| x.1))));
                         }
                     }
@@ -964,20 +1100,21 @@ fn a_round_brings_its_histories_up_to_date() {
 fn lookups_again(e: &Engine, start: &Rc<Model>) -> u64 {
     let mut models: FxHashMap<u32, Rc<Model>> = FxHashMap::default();
     let mut open = vec![start.clone()];
-    open.extend(e.store.successors.values().cloned());
-    open.extend(e.store.opened.values().flat_map(|x| x.iter().map(|y| y.2.clone())));
+    open.extend(e.successors().into_values());
+    open.extend(e.opened().into_values().flat_map(|x| x.into_iter().map(|y| y.2)));
     while let Some(m) = open.pop() {
         if models.insert(m.cid, m.clone()).is_none() {
             open.extend(m.belief.iter().flat_map(|b| b.mass.iter().map(|x| x.1.clone())));
         }
     }
+    let laws = e.laws();
     let entries = |agent: usize, r: usize, mass: &BTreeSet<(u32, bool)>| -> usize {
         let n = e.physics.n_actions(agent);
         let low = if e.rules.sequences && !e.rules.free && mass.len() > 1 { n.pow(r as u32) } else { n };
         mass.len() * if r == 1 && mass.iter().all(|x| x.1) { n } else { low + n }
     };
     let mut looks = 0;
-    for &(cid, r) in e.store.starts.keys() {
+    for &(cid, r) in e.first_bounds().keys() {
         let (m, me) = (&models[&cid], models[&cid].frame.agent);
         let mass = &m.belief.as_ref().unwrap().mass;
         if !e.rules.modeled_step {
@@ -993,7 +1130,7 @@ fn lookups_again(e: &Engine, start: &Rc<Model>) -> u64 {
             if other.frame.level == 0 {
                 behind.insert((*s, None));
             } else {
-                behind.extend(e.store.laws[&other.cid].iter().map(|&(b, _)| (*s, Some(b))));
+                behind.extend(laws[&other.cid].iter().map(|&(b, _)| (*s, Some(b))));
             }
         }
         for a in 0..e.physics.n_actions(me) {
@@ -1127,7 +1264,8 @@ fn a_limit_ends_every_method() {
 #[test]
 fn an_undefined_update_is_named() {
     let physics = variants::physics("rc-cap4-v1").unwrap();
-    let case = Case { name: "rc-cap4-v1 level 3 horizon 5".into(), physics, level: 3, horizon: 5, history: Vec::new() };
+    let model = build(&physics, 3);
+    let case = Case { name: "rc-cap4-v1 level 3 horizon 5".into(), physics, level: 3, horizon: 5, history: Vec::new(), model };
     for method in ["exact", "bb", "bb-early"] {
         let (mut e, m) = engine(&case, method);
         let Err(Error::Unsupported(text)) = e.decide(&m, None).0 else { panic!("{method}: an update of j has an answer") };

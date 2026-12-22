@@ -18,32 +18,32 @@
 //!   commit 90bdba5; `planner-timed` is the one of the timed program, which leaves out products that nothing asks for.
 //! - `exact`: the exact solver of `exact.rs` with its products counted.
 //!
-//! The tables over physical states are those of `state_tables.rs` and `published.rs`; `planner` alone keeps the ones of our planner.
+//! The tables over physical states are those of `state_tables.rs` and `published.rs`; `planner` alone keeps the ones of our planner. The beliefs and their
+//! arithmetic stand in `minds.rs`.
 
 use std::cell::Cell;
 use std::rc::Rc;
 
-use indexmap::IndexMap;
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde_json::{json, Map, Value as J};
 
-use super::state_tables::Side;
-use super::{plausible_sets, pmax, tighten, Bank, Config, Plan, LEVEL0};
-use crate::belief::{self, Error, FilterState, Groups, Model};
+use super::state_tables::{largest, Side};
+use super::{plausible_sets, tighten, Bank, Config, Plan, LEVEL0};
+use crate::belief::{self, Belief, Error, FilterState, Model};
 use crate::exact::{max_first, REFERENCE_BRANCHES, TIE_TOLERANCE};
 use crate::num::{argmax, fsum, max, min};
 use crate::physics::Physics;
 use crate::run::{greedy_policy, GAMMA};
 
 mod command;
+mod minds;
 mod published;
 #[cfg(test)]
 mod tests;
 
 pub use command::main;
+use minds::{bits, same, sum, After, Atom, Id, Level, Mind, Run, Scratch, Steps, Sums, MOST, NONE};
 use published::Published;
-
-type Law = Rc<[(usize, f64)]>;
 
 /// How the tables over physical states choose the actions of j.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -174,7 +174,7 @@ struct Work {
     /// the intervals of actions and children, and sums of look-ups that are compared. Neither a product nor a look-up counts them.
     bookkeeping: Cell<u64>,
     /// Different models of this level in the beliefs formed one level up.
-    met: FxHashSet<u32>,
+    met: u64,
     /// Models whose actions were needed: those whose best actions the tables at their own belief already tell, and the others, in which the search
     /// took at least one step.
     by_tables: u64,
@@ -193,7 +193,7 @@ struct Work {
 impl Work {
     fn json(&self, level: usize) -> J {
         let rows: Map<String, J> = KINDS.iter().zip(self.rows).map(|(k, n)| (k.to_string(), J::from(n))).collect();
-        json!({"level": level, "models_met": self.met.len(), "models_by_tables": self.by_tables, "models_searched": self.searched, "rounds": self.rounds,
+        json!({"level": level, "models_met": self.met, "models_by_tables": self.by_tables, "models_searched": self.searched, "rounds": self.rounds,
                "longest_search": self.longest, "histories": self.histories, "openings": self.openings, "beliefs": self.beliefs, "updates": self.updates,
                "rows": self.rows.iter().sum::<u64>(), "rows_by_kind": rows, "lookups": self.lookups, "bookkeeping": self.bookkeeping.get()})
     }
@@ -201,29 +201,34 @@ impl Work {
 
 // ---------------------------------------------------------------- the tree
 
-/// One observation of an action: its probability, bounds on probability times value from the parent's belief, and the child once it has a
+/// One observation of an action: its place, its probability, bounds on probability times value from the parent's belief, and the child once it has a
 /// belief of its own.
+#[derive(Clone, Copy)]
 struct Branch {
-    observation: u32,
+    seen: u32,
+    child: u32,
     p: f64,
     lo: f64,
     hi: f64,
-    child: Option<usize>,
 }
 
-/// A history: the nested belief it leads to, steps to go, bounds on its value and on every action's.
+/// Bounds by own action; those behind the agent's actions mean nothing.
+type Bounds = [(f64, f64); MOST];
+
+/// A history: the nested belief it leads to, steps to go, bounds on its value and on every action's. Sets of actions have one bit for each.
 struct History {
-    model: Rc<Model>,
+    model: Id,
     r: usize,
     lo: f64,
     hi: f64,
-    q: Vec<(f64, f64)>,
-    dropped: Vec<bool>,
-    solved: bool,
-    branches: Vec<Vec<Branch>>,
-    opened: Vec<bool>,
+    q: Bounds,
+    dropped: u8,
+    opened: u8,
     /// Without dropping: actions whose whole tree is open.
-    complete: Vec<bool>,
+    complete: u8,
+    solved: bool,
+    /// By action its stretch of `Tree::branches`.
+    branches: [Run; MOST],
     /// The last round that came here.
     round: u64,
 }
@@ -232,8 +237,9 @@ struct History {
 #[derive(Default)]
 struct Tree {
     nodes: Vec<History>,
+    branches: Vec<Branch>,
     /// With `Rules::merge`: histories by belief and steps to go.
-    places: FxHashMap<(u32, usize), usize>,
+    places: FxHashMap<(u32, u32), u32>,
     /// The search at work: its root, what it asks, its rounds so far.
     root: usize,
     whole_set: bool,
@@ -244,10 +250,16 @@ struct Tree {
     moved: bool,
 }
 
-/// `NodeBounds` of any table: the first bounds of a history, and per action the bounds on probability times value of every observation (none
-/// if the tables cover the first step).
+impl Tree {
+    fn of(&self, k: usize, a: usize) -> &[Branch] {
+        &self.branches[self.nodes[k].branches[a].range()]
+    }
+}
+
+/// `NodeBounds` of any table: the first bounds of a history, and per action the bounds on probability times value of every observation, by its number in
+/// the physics (none if the tables cover the first step).
 struct Start {
-    q: Vec<(f64, f64)>,
+    q: Bounds,
     branches: Vec<Vec<(u32, f64, f64)>>,
 }
 
@@ -263,25 +275,13 @@ impl Start {
 const SAME: f64 = 1e-13;
 const BINS: f64 = 1e11 * std::f64::consts::FRAC_1_SQRT_2;
 
-/// A mass over physical states; the flag marks the part whose other agent is at level 0, so that its law is known.
-type Mass = Vec<((u32, bool), f64)>;
+/// A mass over physical states.
+type Mass = Vec<(u32, f64)>;
+
+/// One state of a mass: its weight and its lines of the lower and of the upper table.
+type Lines = (f64, Rc<[f64]>, Rc<[f64]>);
 
 // ---------------------------------------------------------------- the engine
-
-/// What one decision has computed, by content of the beliefs. Nothing here outlives a decision.
-#[derive(Default)]
-struct Store {
-    /// With `Rules::merge`: models by level and rounded belief, and for every model met the one that stands for it.
-    alike: FxHashMap<(usize, Box<[(u32, u32, u64)]>), Vec<Rc<Model>>>,
-    first: FxHashMap<u32, Rc<Model>>,
-    laws: FxHashMap<u32, Law>,
-    rewards: FxHashMap<(u32, usize), f64>,
-    outlooks: FxHashMap<(u32, usize), Rc<[(u32, f64)]>>,
-    successors: FxHashMap<(u32, usize, u32), Rc<Model>>,
-    opened: FxHashMap<(u32, usize), Rc<[(u32, f64, Rc<Model>)]>>,
-    starts: FxHashMap<(u32, usize), Rc<Start>>,
-    values: FxHashMap<(u32, usize), Rc<[f64]>>,
-}
 
 pub struct Engine {
     physics: Rc<dyn Physics>,
@@ -296,27 +296,34 @@ pub struct Engine {
     looks: u64,
     reading: u64,
     work: Vec<Work>,
-    store: Store,
+    /// By level the models met and what is known about them, and first bounds and exact values by model and steps to go. Nothing of it outlives a decision.
+    levels: Vec<Level>,
+    starts: Vec<FxHashMap<(u32, u32), Rc<Start>>>,
+    values: Vec<FxHashMap<(u32, u32), [f64; MOST]>>,
+    /// By agent the laws of the physics in lists.
+    steps: [Steps; 2],
     /// Our planner's bank, for its tolerances and, with its habits, its tables over physical states.
     base: Bank,
     plans: [Plan; 2],
-    uniform: [Law; 2],
-    orders: [FxHashMap<u32, usize>; 2],
     side: [Side; 2],
     published: [Published; 2],
     /// By agent, the (state, own action) whose law of the next state and observation against level 0 was made for a first step; the products behind.
     averaged: [FxHashSet<(u32, usize)>; 2],
     averaging: u64,
-    /// By level: the histories that its searches share.
+    /// By level: the histories that its searches share; those of i's last decision.
     graphs: Vec<Tree>,
     /// Products behind the tables that were there when the count began.
     tables_before: u64,
+    /// Room that is used again: by level for new beliefs, for sums, for the lines of the tables.
+    scratch: Vec<Scratch>,
+    sums: Sums,
+    terms: Vec<f64>,
+    lines: Vec<Lines>,
 }
 
-/// What a new count forgets first: nothing; all but the tables over physical states; everything.
+/// What a new count forgets first: all but the tables over physical states; everything.
 #[derive(Clone, Copy, PartialEq)]
 enum Forget {
-    Nothing,
     Beliefs,
     Everything,
 }
@@ -325,11 +332,6 @@ impl Engine {
     pub fn new(physics: Rc<dyn Physics>, level: usize, horizon: usize, rules: Rules, limit: u64) -> Engine {
         let none = Config { simulations: 0, modeled_simulations: 0, pilot: None };
         let base = Bank::new(physics.clone(), horizon, FilterState::exact(REFERENCE_BRANCHES), none, none, (0, level));
-        let uniform = |agent| {
-            let n = physics.n_actions(agent);
-            (0..n).map(|a| (a, 1.0 / n as f64)).collect::<Law>()
-        };
-        let order = |agent| physics.all_observations(agent).iter().enumerate().map(|(k, &o)| (o, k)).collect();
         let plan = |agent| {
             // Two beliefs that are taken as one differ by at most `SAME`, once at every step.
             let (lo, hi) = physics.reward_bounds(agent);
@@ -348,19 +350,33 @@ impl Engine {
             looks: 0,
             reading: 0,
             work: vec![Work::default(); level + 1],
-            store: Store::default(),
+            levels: Self::levels(&physics, level),
+            starts: vec![FxHashMap::default(); level + 1],
+            values: vec![FxHashMap::default(); level + 1],
+            steps: Self::steps(&physics, level),
             plans: [plan(0), plan(1)],
             base,
-            uniform: [uniform(0), uniform(1)],
-            orders: [order(0), order(1)],
             side: [0, 1].map(|agent| Side::new(&physics, agent, GAMMA, horizon)),
             published: Self::published(&physics, rules),
             averaged: Default::default(),
             averaging: 0,
             graphs: (0..=level).map(|_| Tree::default()).collect(),
             tables_before: 0,
+            scratch: (0..=level).map(|_| Scratch::default()).collect(),
+            sums: Sums::default(),
+            terms: Vec::new(),
+            lines: Vec::new(),
             physics,
         }
+    }
+
+    /// i stands at the highest level; below it the agents take turns.
+    fn levels(physics: &Rc<dyn Physics>, top: usize) -> Vec<Level> {
+        (0..=top).map(|level| Level::new(physics, (top - level) % 2, level)).collect()
+    }
+
+    fn steps(physics: &Rc<dyn Physics>, top: usize) -> [Steps; 2] {
+        [0, 1].map(|agent| Steps::new(physics, agent, (2..=top).any(|level| (top - level) % 2 == agent)))
     }
 
     fn published(physics: &Rc<dyn Physics>, rules: Rules) -> [Published; 2] {
@@ -396,316 +412,379 @@ impl Engine {
 
     // ------------------------------------------------------------ nested beliefs
 
-    /// The model that stands for `m`: the first one met whose belief is the same up to rounding.
-    fn one(&mut self, m: Rc<Model>) -> Rc<Model> {
-        if !self.rules.merge {
-            return m;
-        }
-        if let Some(x) = self.store.first.get(&m.cid) {
-            return x.clone();
-        }
-        let atoms = |m: &Model| {
-            let mut atoms: Vec<(u32, u32, f64)> = m.belief.as_ref().unwrap().mass.iter().map(|(s, other, p)| (*s, other.cid, *p)).collect();
-            atoms.sort_unstable_by_key(|x| (x.0, x.1));
-            atoms
-        };
-        let mine = atoms(&m);
-        let alike = self.store.alike.entry((m.frame.level, mine.iter().map(|x| (x.0, x.1, (x.2 * BINS).round() as u64)).collect())).or_default();
-        let near = |x: &&Rc<Model>| atoms(x).iter().zip(&mine).map(|(x, y)| (x.2 - y.2).abs()).sum::<f64>() <= SAME;
-        let x = alike.iter().find(near).cloned().unwrap_or_else(|| {
-            alike.push(m.clone());
-            m.clone()
-        });
-        self.store.first.insert(m.cid, x.clone());
-        x
+    fn mind(&self, m: Id) -> &Mind {
+        &self.levels[m.level].minds[m.k as usize]
     }
 
-    /// The same for a model that comes from elsewhere, with all models inside.
-    fn whole(&mut self, m: &Rc<Model>) -> Result<Rc<Model>, Error> {
-        if !self.rules.merge || m.frame.level == 0 {
-            return Ok(m.clone());
-        }
-        if let Some(x) = self.store.first.get(&m.cid) {
-            return Ok(x.clone());
-        }
-        let (mut groups, mut changed) = (Groups::new(), false);
-        for (state, other, p) in m.belief.clone().unwrap().mass.iter() {
-            let x = self.whole(other)?;
-            changed |= x.cid != other.cid;
-            groups.add(*state, &x, *p);
-        }
-        let x = if changed { belief::model(&m.frame, Some(belief::from_groups(groups)?)) } else { m.clone() };
-        let x = self.one(x);
-        self.store.first.insert(m.cid, x.clone());
-        Ok(x)
+    fn mind_mut(&mut self, m: Id) -> &mut Mind {
+        &mut self.levels[m.level].minds[m.k as usize]
     }
 
-    /// What the agent of `m` does: anything at level 0, else one of the best actions for all `horizon` steps.
-    fn law(&mut self, m: &Rc<Model>) -> Result<Law, Error> {
-        let (agent, level) = (m.frame.agent, m.frame.level);
+    fn agent(&self, m: Id) -> usize {
+        self.levels[m.level].agent
+    }
+
+    /// The number of a model that comes from elsewhere, with all models inside, and whether it is another belief than the one given. With
+    /// `Rules::merge` it is the first one met that is the same up to rounding. `done`: the numbers of those that came before.
+    fn enter(&mut self, m: &Rc<Model>, done: &mut FxHashMap<u32, (u32, bool)>) -> Result<(Id, bool), Error> {
+        let level = m.frame.level;
+        assert_eq!(m.frame.agent, self.levels[level].agent, "a model of the other agent");
         if level == 0 {
-            return Ok(self.uniform[agent].clone());
+            return Ok((Id { level, k: 0 }, false));
         }
-        if let Some(law) = self.store.laws.get(&m.cid) {
-            return Ok(law.clone());
+        if let Some(&(k, changed)) = done.get(&m.cid) {
+            return Ok((Id { level, k }, changed));
         }
-        let law: Law = if self.rules.exact_models {
+        let (mut atoms, mut changed) = (Vec::new(), false);
+        for (state, other, mass) in m.belief.as_ref().unwrap().mass.iter() {
+            assert_eq!(other.frame.level, level - 1, "a belief about models of another level");
+            let (other, differs) = self.enter(other, done)?;
+            changed |= differs;
+            atoms.push(Atom { state: *state, other: other.k, mass: *mass });
+        }
+        let merge = self.rules.merge;
+        let k = if changed {
+            // Models inside have become one, and perhaps atoms with them.
+            let mut x = std::mem::take(&mut self.scratch[level]);
+            x.clear(atoms.len());
+            for atom in &atoms {
+                x.part(atom.state, atom.other, 1.0);
+                x.unit(atom.mass, 1.0, x.parts() - 1, Run::NONE);
+                x.follows(0, 1.0);
+            }
+            x.belief(0, false)?;
+            let k = self.keep(level, &x, 0, false);
+            self.scratch[level] = x;
+            k
+        } else {
+            let k = self.levels[level].one(&atoms, merge);
+            changed = !same(&self.levels[level].minds[k as usize].atoms, &atoms, false);
+            #[cfg(test)]
+            self.levels[level].minds[k as usize].model.get_or_insert_with(|| m.clone());
+            k
+        };
+        done.insert(m.cid, (k, changed));
+        Ok((Id { level, k }, changed))
+    }
+
+    /// The number of the belief that `x` holds after the observation `o`.
+    fn keep(&mut self, level: usize, x: &Scratch, _o: u32, _as_exact: bool) -> u32 {
+        let k = self.levels[level].one(&x.atoms, self.rules.merge);
+        #[cfg(test)]
+        self.compare(level, k, x, _o, _as_exact);
+        k
+    }
+
+    /// What the agent of `m` does, all with the same probability: anything at level 0, else one of the best actions for all `horizon` steps.
+    fn law(&mut self, m: Id) -> Result<u8, Error> {
+        let law = self.mind(m).law;
+        if law != 0 {
+            return Ok(law);
+        }
+        let (agent, n) = (self.agent(m), self.levels[m.level].n);
+        let law = if self.rules.exact_models {
             let q = self.values(m, self.horizon)?;
-            self.read(level, q.len());
-            self.work[level].searched += 1;
-            greedy_policy(&q.iter().copied().enumerate().collect::<Vec<_>>(), TIE_TOLERANCE).into()
+            self.read(m.level, n);
+            self.work[m.level].searched += 1;
+            greedy_policy(&q[..n].iter().copied().enumerate().collect::<Vec<_>>(), TIE_TOLERANCE).iter().fold(0, |set, x| set | 1 << x.0)
         } else {
             let q = self.search(m)?;
-            self.read(level, 2 * q.len());
-            let (_, plausible) = plausible_sets(&q, TIE_TOLERANCE, self.plans[agent].rounding)?;
-            let best: Vec<usize> = (0..plausible.len()).filter(|&a| plausible[a]).collect();
-            best.iter().map(|&a| (a, 1.0 / best.len() as f64)).collect()
+            self.read(m.level, 2 * n);
+            plausible(&q[..n], self.plans[agent].rounding)?
         };
-        self.store.laws.insert(m.cid, law.clone());
+        self.mind_mut(m).law = law;
         Ok(law)
     }
 
     /// The expected reward of `a` at `m`.
-    fn reward(&mut self, m: &Rc<Model>, a: usize) -> Result<f64, Error> {
-        if let Some(&x) = self.store.rewards.get(&(m.cid, a)) {
-            return Ok(x);
+    fn reward(&mut self, m: Id, a: usize) -> Result<f64, Error> {
+        let known = self.mind(m).rewards[a];
+        if !known.is_nan() {
+            return Ok(known);
         }
-        let (physics, me) = (self.physics.clone(), m.frame.agent);
-        let (mut terms, mut rows) = (Vec::new(), 0);
-        for (state, other, mass) in m.belief.clone().unwrap().mass.iter() {
-            for &(b, q) in self.law(other)?.iter() {
-                rows += 1;
-                terms.extend(physics.transition(*state, joint(me, a, b)).iter().map(|t| mass * q * t.p * t.r[me]));
+        let (me, atoms) = (self.agent(m), self.mind(m).atoms.clone());
+        // First what the other agent does: finding it out may need the same room.
+        for atom in atoms.iter() {
+            self.law(Id { level: m.level - 1, k: atom.other })?;
+        }
+        self.terms.clear();
+        let mut rows = 0;
+        for atom in atoms.iter() {
+            let law = self.levels[m.level - 1].minds[atom.other as usize].law;
+            rows += law.count_ones() as u64;
+            let weight = atom.mass * share(law);
+            for b in bits(law) {
+                self.terms.extend(self.steps[me].pays(atom.state, a, b).iter().map(|x| weight * x.0 * x.1));
             }
         }
-        self.count(m.frame.level, REWARD, rows)?;
-        let x = fsum(terms);
-        self.store.rewards.insert((m.cid, a), x);
+        self.count(m.level, REWARD, rows)?;
+        let x = sum(&self.terms);
+        self.mind_mut(m).rewards[a] = x;
         Ok(x)
     }
 
     /// The observations after `a` at `m` while the episode goes on, with their probabilities (`Bank::continuation_law`).
-    fn outlook(&mut self, m: &Rc<Model>, a: usize) -> Result<Rc<[(u32, f64)]>, Error> {
-        if let Some(x) = self.store.outlooks.get(&(m.cid, a)) {
-            return Ok(x.clone());
+    fn outlook(&mut self, m: Id, a: usize) -> Result<Run, Error> {
+        let known = self.mind(m).outlook[a];
+        if known.known() {
+            return Ok(known);
         }
-        let (physics, me) = (self.physics.clone(), m.frame.agent);
-        let mut terms: IndexMap<u32, Vec<f64>> = IndexMap::new();
+        let (level, me, atoms) = (m.level, self.agent(m), self.mind(m).atoms.clone());
+        let mut x = std::mem::take(&mut self.scratch[level]);
+        x.clear(0);
         let mut rows = 0;
-        for (state, other, mass) in m.belief.clone().unwrap().mass.iter() {
-            for &(b, q) in self.law(other)?.iter() {
-                let joint = joint(me, a, b);
-                for t in physics.transition(*state, joint).iter().filter(|t| !physics.terminal(t.to)) {
-                    for &(o, likelihood) in physics.observe(t.to, joint, me).iter() {
-                        rows += 1;
-                        terms.entry(o).or_default().push(mass * q * t.p * likelihood);
-                    }
+        for atom in atoms.iter() {
+            let law = self.law(Id { level: level - 1, k: atom.other })?;
+            for b in bits(law) {
+                let weight = atom.mass * share(law);
+                for step in self.steps[me].after(atom.state, a, b).range() {
+                    let step = self.steps[me].steps[step];
+                    rows += step.own.len() as u64;
+                    x.unit(weight * step.p, 1.0, 0, step.own);
                 }
             }
         }
-        self.count(m.frame.level, OUTLOOK, rows)?;
-        terms.sort_unstable_by_key(|o, _| self.orders[me][o]);
-        let x: Rc<[(u32, f64)]> = terms.into_iter().map(|(o, p)| (o, fsum(p))).filter(|&(_, p)| p > 0.0).collect();
-        self.store.outlooks.insert((m.cid, a), x.clone());
-        Ok(x)
-    }
-
-    /// The model after `a` and `o` while the episode goes on (`belief::advance`), as the belief of a history or inside one (`kind`).
-    fn successor(&mut self, m: &Rc<Model>, a: usize, o: u32, kind: usize) -> Result<Rc<Model>, Error> {
-        if let Some(x) = self.store.successors.get(&(m.cid, a, o)) {
-            return Ok(x.clone());
-        }
-        let (physics, me) = (self.physics.clone(), m.frame.agent);
-        let impossible = || {
-            let (agent, level, action) = (["i", "j"][me], m.frame.level, physics.action_name(me, a));
-            Error::Unsupported(format!("a model of agent {agent} at level {level} gives probability 0 to observation {o} after its own action {action}"))
-        };
-        if kind == MODEL && !self.rules.late_beliefs && !self.rules.enumerate {
-            return self.open(m, a, MODEL)?.iter().find(|x| x.0 == o).map(|x| x.2.clone()).ok_or_else(impossible);
-        }
-        let (mut groups, mut rows) = (Groups::new(), 0);
-        for (state, other, mass) in m.belief.clone().unwrap().mass.iter() {
-            for &(b, q) in self.law(other)?.iter() {
-                let joint = joint(me, a, b);
-                for t in physics.transition(*state, joint).iter().filter(|t| !physics.terminal(t.to)) {
-                    rows += 1;
-                    let likelihood = physics.observe(t.to, joint, me).iter().find(|x| x.0 == o).map_or(0.0, |x| x.1);
-                    if likelihood == 0.0 {
-                        continue;
-                    }
-                    let weight = mass * q * t.p * likelihood;
-                    if other.frame.level == 0 {
-                        groups.add(t.to, other, weight);
-                        continue;
-                    }
-                    for &(seen, p) in physics.observe(t.to, joint, 1 - me).iter() {
-                        rows += 1;
-                        let next = self.successor(other, b, seen, MODEL)?;
-                        groups.add(t.to, &next, weight * p);
-                    }
-                }
+        x.split(&self.steps[me].seen, self.levels[level].observations);
+        self.count(level, OUTLOOK, rows)?;
+        let from = self.levels[level].outlooks.len();
+        for k in 0..x.seen.len() {
+            let p = x.probability(x.seen[k]);
+            if p > 0.0 {
+                self.levels[level].outlooks.push((x.seen[k], p));
             }
         }
-        self.count(m.frame.level, kind, rows)?;
-        if groups.is_empty() {
-            return Err(impossible());
-        }
-        let next = self.one(belief::model(&m.frame, Some(belief::from_groups(groups)?)));
-        self.store.successors.insert((m.cid, a, o), next.clone());
-        self.formed(&next, kind);
-        Ok(next)
+        self.scratch[level] = x;
+        let list = Run::new(from, self.levels[level].outlooks.len());
+        self.mind_mut(m).outlook[a] = list;
+        Ok(list)
     }
 
-    /// Every (observation, probability, model) after `a` at `m`, all of them in one pass over the atoms (Algorithm 4), as the beliefs of histories or
-    /// inside them (`kind`).
-    fn open(&mut self, m: &Rc<Model>, a: usize, kind: usize) -> Result<Rc<[(u32, f64, Rc<Model>)]>, Error> {
-        if let Some(x) = self.store.opened.get(&(m.cid, a)) {
-            return Ok(x.clone());
-        }
-        let (physics, me) = (self.physics.clone(), m.frame.agent);
-        // The exact solver multiplies in another order and does not share these beliefs with the updates of models; both are kept in its count.
-        let as_exact = self.rules.enumerate;
-        let mut parts: IndexMap<u32, (Vec<f64>, Groups)> = IndexMap::new();
+    /// The error of an update that the model does not expect.
+    fn impossible(&self, m: Id, a: usize, o: u32) -> Error {
+        let me = self.agent(m);
+        let (agent, level, o, action) = (["i", "j"][me], m.level, self.physics.all_observations(me)[o as usize], self.physics.action_name(me, a));
+        Error::Unsupported(format!("a model of agent {agent} at level {level} gives probability 0 to observation {o} after its own action {action}"))
+    }
+
+    /// Every (atom, other agent's action, next state that does not end the episode) under `a` at `m` with the models that follow it, into `x`; with
+    /// `only` those that can lead to this observation, and the number of products behind them.
+    fn pour(&mut self, x: &mut Scratch, m: Id, a: usize, only: Option<u32>) -> Result<u64, Error> {
+        let (level, me, atoms) = (m.level, self.agent(m), self.mind(m).atoms.clone());
+        let lists = !self.rules.late_beliefs && !self.rules.enumerate;
+        x.clear(atoms.len());
         let mut rows = 0;
-        for (state, other, mass) in m.belief.clone().unwrap().mass.iter() {
-            for &(b, q) in self.law(other)?.iter() {
-                let joint = joint(me, a, b);
-                for t in physics.transition(*state, joint).iter().filter(|t| !physics.terminal(t.to)) {
-                    let mut nexts = Vec::new();
-                    if other.frame.level > 0 {
-                        for &(seen, p) in physics.observe(t.to, joint, 1 - me).iter() {
-                            nexts.push((self.successor(other, b, seen, MODEL)?, p));
-                        }
-                    }
-                    for &(o, likelihood) in physics.observe(t.to, joint, me).iter() {
+        for atom in atoms.iter() {
+            let other = Id { level: level - 1, k: atom.other };
+            let law = self.law(other)?;
+            for b in bits(law) {
+                let weight = atom.mass * share(law);
+                let mut list = Run::NONE;
+                for step in self.steps[me].after(atom.state, a, b).range() {
+                    let step = self.steps[me].steps[step];
+                    let mut likelihood = 0.0;
+                    if let Some(o) = only {
+                        rows += 1;
+                        likelihood = self.steps[me].seen[step.own.range()].iter().find(|x| x.0 == o).map_or(0.0, |x| x.1);
                         if likelihood == 0.0 {
                             continue;
                         }
-                        let (terms, groups) = parts.entry(o).or_default();
-                        let weight = mass * q * t.p * likelihood;
-                        if other.frame.level == 0 {
-                            rows += 1;
-                            groups.add(t.to, other, weight);
-                            terms.push(weight);
-                            continue;
+                    }
+                    let (from, mut most) = (x.parts(), 0.0);
+                    if level == 1 {
+                        most = 1.0;
+                        x.part(step.to, 0, 1.0);
+                    } else {
+                        if lists && !list.known() && step.other.len() > 0 {
+                            list = self.open(other, b, MODEL)?;
                         }
-                        rows += nexts.len() as u64;
-                        for (next, p) in &nexts {
-                            let each = if as_exact { mass * q * t.p * p * likelihood } else { weight * p };
-                            groups.add(t.to, next, each);
-                            if as_exact {
-                                terms.push(each);
-                            }
+                        let mut near = 0;
+                        for k in step.other.range() {
+                            let (seen, p) = self.steps[me].seen[k];
+                            let next = if lists {
+                                self.levels[level - 1].find(list, seen, &mut near).ok_or_else(|| self.impossible(other, b, seen))?
+                            } else {
+                                self.successor(other, b, seen, MODEL)?
+                            };
+                            x.part(step.to, next, p);
+                            most = max(most, p);
                         }
-                        if !as_exact {
-                            terms.push(weight);
-                        }
+                    }
+                    x.unit(weight * step.p, most, from, step.own);
+                    if let Some(o) = only {
+                        rows += if level == 1 { 0 } else { x.parts() - from } as u64;
+                        x.follows(o, likelihood);
                     }
                 }
             }
         }
-        self.count(m.frame.level, kind, rows)?;
-        parts.sort_unstable_by_key(|o, _| self.orders[me][o]);
-        let mut out = Vec::with_capacity(parts.len());
-        for (o, (terms, groups)) in parts {
-            let next = self.one(belief::model(&m.frame, Some(belief::from_groups(groups)?)));
-            let next = if as_exact { next } else { self.store.successors.entry((m.cid, a, o)).or_insert(next).clone() };
-            self.formed(&next, kind);
-            out.push((o, fsum(terms), next));
-        }
-        let out: Rc<[(u32, f64, Rc<Model>)]> = out.into();
-        self.store.opened.insert((m.cid, a), out.clone());
-        Ok(out)
+        Ok(rows)
     }
 
-    fn formed(&mut self, m: &Rc<Model>, kind: usize) {
-        let work = &mut self.work[m.frame.level];
+    /// The model after `a` and `o` while the episode goes on (`belief::advance`), as the belief of a history or inside one (`kind`).
+    fn successor(&mut self, m: Id, a: usize, o: u32, kind: usize) -> Result<u32, Error> {
+        let (known, list, level) = (self.mind(m).nexts[a], self.mind(m).opened[a], &self.levels[m.level]);
+        if known != NONE && level.nexts[(known + o) as usize] != NONE {
+            return Ok(level.nexts[(known + o) as usize]);
+        }
+        if list.known()
+            && !self.rules.enumerate
+            && let Some(next) = level.find(list, o, &mut 0)
+        {
+            return Ok(next);
+        }
+        let mut x = std::mem::take(&mut self.scratch[m.level]);
+        let rows = self.pour(&mut x, m, a, Some(o))?;
+        self.count(m.level, kind, rows)?;
+        if x.seen.is_empty() {
+            return Err(self.impossible(m, a, o));
+        }
+        x.belief(o, false)?;
+        let next = self.keep(m.level, &x, o, false);
+        self.scratch[m.level] = x;
+        let level = &mut self.levels[m.level];
+        let block = &mut level.minds[m.k as usize].nexts[a];
+        if *block == NONE {
+            *block = level.nexts.len() as u32;
+            level.nexts.resize(level.nexts.len() + level.observations, NONE);
+        }
+        level.nexts[(*block + o) as usize] = next;
+        self.formed(Id { level: m.level, k: next }, kind);
+        Ok(next)
+    }
+
+    /// Every observation after `a` at `m` with its probability and the model after it, all of them in one pass over the atoms (Algorithm 4), as the beliefs
+    /// of histories or inside them (`kind`): a list of `Level::afters`.
+    fn open(&mut self, m: Id, a: usize, kind: usize) -> Result<Run, Error> {
+        let known = self.mind(m).opened[a];
+        if known.known() {
+            return Ok(known);
+        }
+        let (level, me) = (m.level, self.agent(m));
+        let mut x = std::mem::take(&mut self.scratch[level]);
+        self.pour(&mut x, m, a, None)?;
+        let rows = x.split(&self.steps[me].seen, self.levels[level].observations);
+        self.count(level, kind, rows)?;
+        // The exact solver multiplies in another order and does not share these beliefs with the updates of models; both are kept in its count.
+        let as_exact = self.rules.enumerate;
+        let from = self.levels[level].afters.len();
+        for k in 0..x.seen.len() {
+            let seen = x.seen[k];
+            let p = x.belief(seen, as_exact)?;
+            let next = self.keep(level, &x, seen, as_exact);
+            self.formed(Id { level, k: next }, kind);
+            self.levels[level].afters.push(After { seen, next, p });
+        }
+        self.scratch[level] = x;
+        let list = Run::new(from, self.levels[level].afters.len());
+        self.mind_mut(m).opened[a] = list;
+        Ok(list)
+    }
+
+    fn formed(&mut self, m: Id, kind: usize) {
         if kind == MODEL {
-            work.updates += 1;
+            self.work[m.level].updates += 1;
         } else {
-            work.beliefs += 1;
+            self.work[m.level].beliefs += 1;
             self.meet(m);
         }
     }
 
     /// Notes the models that occur in the belief of a history, whether it was formed for this history or for another purpose.
-    fn meet(&mut self, m: &Rc<Model>) {
-        for (_, other, _) in m.belief.as_ref().unwrap().mass.iter() {
-            if other.frame.level > 0 {
-                self.work[other.frame.level].met.insert(other.cid);
-            }
+    fn meet(&mut self, m: Id) {
+        if m.level < 2 || std::mem::replace(&mut self.mind_mut(m).noted, true) {
+            return;
+        }
+        let (below, levels) = self.levels.split_at_mut(m.level);
+        for atom in levels[0].minds[m.k as usize].atoms.iter() {
+            let met = &mut below[m.level - 1].minds[atom.other as usize].met;
+            self.work[m.level - 1].met += !std::mem::replace(met, true) as u64;
         }
     }
 
     // ------------------------------------------------------------ enumeration
 
     /// `Exact::q_values`: every action's value with `r` steps to go, by the whole tree.
-    fn values(&mut self, m: &Rc<Model>, r: usize) -> Result<Rc<[f64]>, Error> {
-        if let Some(q) = self.store.values.get(&(m.cid, r)) {
-            return Ok(q.clone());
+    fn values(&mut self, m: Id, r: usize) -> Result<[f64; MOST], Error> {
+        let (level, n) = (m.level, self.levels[m.level].n);
+        if let Some(q) = self.values[level].get(&(m.k, r as u32)) {
+            return Ok(*q);
         }
-        let level = m.frame.level;
         self.meet(m);
         self.work[level].histories += 1;
-        let mut q = Vec::new();
-        for a in 0..self.plans[m.frame.agent].n {
+        let mut q = [0.0; MOST];
+        for a in 0..n {
             let mut terms = Vec::new();
             if r > 1 {
-                for (_, p, next) in self.open(m, a, HISTORY)?.iter() {
-                    let q = self.values(next, r - 1)?;
-                    self.read(level, q.len());
-                    terms.push(p * max_first(&q));
+                let list = self.open(m, a, HISTORY)?;
+                terms.reserve(list.len());
+                for k in list.range() {
+                    let After { next, p, .. } = self.levels[level].afters[k];
+                    let q = self.values(Id { level, k: next }, r - 1)?;
+                    self.read(level, n);
+                    terms.push(p * max_first(&q[..n]));
                 }
             }
             self.work[level].openings += 1;
-            q.push(self.reward(m, a)? + self.gamma * fsum(terms));
+            q[a] = self.reward(m, a)? + self.gamma * sum(&terms);
         }
-        let q: Rc<[f64]> = q.into();
-        self.store.values.insert((m.cid, r), q.clone());
+        self.values[level].insert((m.k, r as u32), q);
         Ok(q)
     }
 
     // ------------------------------------------------------------ tables over physical states
 
     /// For every own action the bounds that the tables give a mass with `r` steps to go: of the best sequence that begins with it, or of repeating it,
-    /// and of everything that it can begin.
-    fn by_tables(&mut self, level: usize, agent: usize, r: usize, mass: &Mass) -> Result<Vec<(f64, f64)>, Error> {
-        let (physics, n, gamma) = (self.physics.clone(), self.plans[agent].n, self.gamma);
+    /// and of everything that it can begin. `known`: the other agent is at level 0, so that its law is known.
+    fn by_tables(&mut self, level: usize, r: usize, known: bool, mass: &[(u32, f64)]) -> Result<Bounds, Error> {
+        let (agent, n, gamma) = (self.levels[level].agent, self.levels[level].n, self.gamma);
         let alone = mass.len() == 1;
-        let mut shifted = Vec::new();
-        let mut rows: Vec<(f64, Rc<[f64]>, Rc<[f64]>)> = Vec::with_capacity(mass.len());
-        for &((s, known), w) in mass {
+        let mut lines = std::mem::take(&mut self.lines);
+        lines.clear();
+        let mut back = 0.0;
+        for &(s, w) in mass {
             let (side, published) = (&mut self.side[agent], &mut self.published[agent]);
             let (low, high) = if self.rules.habits {
                 let f = &mut self.base.frontier[agent];
-                (f.alpha_lo(&*physics, gamma, r, s, known), f.qbar(&*physics, gamma, r, s, known))
+                (f.alpha_lo(&*self.physics, gamma, r, s, known), f.qbar(&*self.physics, gamma, r, s, known))
             } else if !self.rules.sequences {
                 (side.repeated(r, s, known), side.best(r, s, known))
             } else if known || self.rules.tables == Tables::Joint {
                 let lines = published.lines(side, r, s, known);
                 (if alone { &lines.best } else { &lines.all }.clone(), side.best(r, s, known))
             } else {
-                shifted.push(w);
-                let x = published.printed(side, &physics, r, s);
+                let x = published.printed(side, &self.physics, r, s);
                 (if alone { &x.low.best } else { &x.low.all }.clone(), x.high.clone())
             };
-            rows.push((w, low, high));
+            lines.push((w, low, high));
         }
-        let back = if shifted.is_empty() { 0.0 } else { self.published[agent].ended(r, gamma) * fsum(shifted) };
-        let rest = rows[0].1.len() / n;
+        if !known && self.rules.tables != Tables::Joint {
+            back = self.published[agent].ended(r, gamma) * fsum(mass.iter().map(|x| x.1));
+        }
+        let mut terms = std::mem::take(&mut self.terms);
+        let mut total = |entry: &dyn Fn(&Lines) -> f64| {
+            terms.clear();
+            terms.extend(lines.iter().map(|x| x.0 * entry(x)));
+            sum(&terms)
+        };
+        let rest = lines[0].1.len() / n;
         // With several sequences for each first action the best one is found by plain sums; its value is summed exactly.
         let mut sums = vec![0.0; if rest > 1 { n * rest } else { 0 }];
         if rest > 1 {
-            for (w, low, _) in &rows {
+            for (w, low, _) in &lines {
                 sums.iter_mut().zip(low.iter()).for_each(|(x, v)| *x += w * v);
             }
         }
-        let line = |a: usize| a * rest + if rest > 1 { argmax(sums[a * rest..(a + 1) * rest].iter().copied()).unwrap() } else { 0 };
-        let lows = (0..n).map(line).map(|k| fsum(rows.iter().map(|x| x.0 * x.1[k])) - back);
         // At the last step against level 0's law both tables hold the expected reward.
-        let same = r == 1 && !self.rules.habits && mass.iter().all(|x| x.0.1);
-        let bounds = if same { lows.map(|x| (x, x)).collect() } else { lows.enumerate().map(|(a, x)| (x, fsum(rows.iter().map(|x| x.0 * x.2[a])) - back)).collect() };
-        let looks = rows.iter().map(|x| if self.rules.free { n } else { x.1.len() } + if same { 0 } else { n }).sum::<usize>() as u64;
+        let same = r == 1 && known && !self.rules.habits;
+        let mut bounds = [(0.0, 0.0); MOST];
+        for (a, bound) in bounds[..n].iter_mut().enumerate() {
+            let k = a * rest + if rest > 1 { argmax(sums[a * rest..(a + 1) * rest].iter().copied()).unwrap() } else { 0 };
+            let low = total(&|x| x.1[k]) - back;
+            *bound = (low, if same { low } else { total(&|x| x.2[a]) - back });
+        }
+        let looks = lines.iter().map(|x| if self.rules.free { n } else { x.1.len() } + if same { 0 } else { n }).sum::<usize>() as u64;
+        lines.clear();
+        (self.lines, self.terms) = (lines, terms);
         self.work[level].lookups += looks;
         self.looks += looks;
         self.read(level, if self.rules.free { 0 } else { sums.len() });
@@ -732,128 +811,138 @@ impl Engine {
     }
 
     /// The first bounds of a history (Algorithm 2), once for each belief and number of steps.
-    fn start(&mut self, m: &Rc<Model>, r: usize) -> Result<Rc<Start>, Error> {
-        if let Some(x) = self.store.starts.get(&(m.cid, r)) {
+    fn start(&mut self, m: Id, r: usize) -> Result<Rc<Start>, Error> {
+        if let Some(x) = self.starts[m.level].get(&(m.k, r as u32)) {
             return Ok(x.clone());
         }
-        let (agent, level, belief) = (m.frame.agent, m.frame.level, m.belief.clone().unwrap());
-        let n = self.plans[agent].n;
+        let (agent, level, n, atoms) = (self.agent(m), m.level, self.levels[m.level].n, self.mind(m).atoms.clone());
+        let known = level == 1;
+        let mut sums = std::mem::take(&mut self.sums);
         let start = if !self.rules.modeled_step {
             // Tables from the first step on: j's models are not asked for anything.
-            let mut parts: IndexMap<(u32, bool), Vec<f64>> = IndexMap::new();
-            for (state, other, mass) in belief.mass.iter() {
-                parts.entry((*state, other.frame.level == 0)).or_default().push(*mass);
+            let mut mass: Mass = Vec::with_capacity(atoms.len());
+            if known {
+                mass.extend(atoms.iter().map(|x| (x.state, x.mass)));
+            } else {
+                sums.clear(atoms.len());
+                atoms.iter().for_each(|x| sums.add(x.state as u64, x.mass));
+                sums.each(|state, w| mass.push((state as u32, w)));
             }
-            let mass: Mass = parts.into_iter().map(|(s, w)| (s, fsum(w))).collect();
-            Start { q: self.by_tables(level, agent, r, &mass)?, branches: vec![] }
+            Start { q: self.by_tables(level, r, known, &mass)?, branches: vec![] }
         } else if r == 1 {
-            let mut q = Vec::with_capacity(n);
-            for a in 0..n {
+            let mut q = [(0.0, 0.0); MOST];
+            for (a, q) in q[..n].iter_mut().enumerate() {
                 let x = self.reward(m, a)?;
-                q.push((x, x));
+                *q = (x, x);
             }
             Start { q, branches: vec![] }
         } else {
             // `Bank::node_bounds`: j's modeled actions now, the tables afterwards, the best line of the tables for each observation.
-            let mut parts: IndexMap<(u32, usize), Vec<f64>> = IndexMap::new();
-            for (state, other, mass) in belief.mass.iter() {
-                if other.frame.level == 0 {
-                    parts.entry((*state, LEVEL0)).or_default().push(*mass);
-                    continue;
+            let mut parts: Vec<((u32, usize), f64)> = Vec::new();
+            if known {
+                parts.extend(atoms.iter().map(|x| ((x.state, LEVEL0), x.mass)));
+            } else {
+                for atom in atoms.iter() {
+                    self.law(Id { level: level - 1, k: atom.other })?;
                 }
-                for &(b, q) in self.law(other)?.iter() {
-                    parts.entry((*state, b)).or_default().push(mass * q);
+                sums.clear(atoms.len());
+                for atom in atoms.iter() {
+                    let law = self.levels[level - 1].minds[atom.other as usize].law;
+                    bits(law).for_each(|b| sums.add((atom.state as u64) << 32 | b as u64, atom.mass * share(law)));
                 }
+                sums.each(|key, w| parts.push((((key >> 32) as u32, key as u32 as usize), w)));
+                parts.retain(|x| x.1 != 0.0);
             }
-            let parts: Vec<((u32, usize), f64)> = parts.into_iter().map(|(k, w)| (k, fsum(w))).filter(|x| x.1 != 0.0).collect();
-            let (mut q, mut branches) = (Vec::with_capacity(n), Vec::with_capacity(n));
-            for a in 0..n {
-                let mut after: IndexMap<u32, IndexMap<(u32, bool), Vec<f64>>> = IndexMap::new();
+            let (mut q, mut branches) = ([(0.0, 0.0); MOST], Vec::with_capacity(n));
+            for (a, q) in q[..n].iter_mut().enumerate() {
                 let mut looks = 0;
+                sums.clear(parts.len());
                 for &((state, b), weight) in &parts {
                     self.first_steps(agent, state, a, b, |o, s, p| {
                         looks += 1;
-                        after.entry(o).or_default().entry((s, b == LEVEL0)).or_default().push(weight * p);
+                        sums.add((o as u64) << 32 | s as u64, weight * p);
                     });
                 }
                 self.work[level].lookups += looks;
                 self.looks += looks;
+                // The observations in the order in which they are first met, each with its mass over the next states.
+                let mut after: Vec<(u32, Mass)> = Vec::new();
+                sums.each(|key, w| {
+                    let (o, s) = ((key >> 32) as u32, key as u32);
+                    let k = after.iter().position(|x| x.0 == o).unwrap_or_else(|| {
+                        after.push((o, Vec::new()));
+                        after.len() - 1
+                    });
+                    after[k].1.push((s, w));
+                });
                 let mut each = Vec::with_capacity(after.len());
-                for (o, to) in after {
-                    let mass: Mass = to.into_iter().map(|(s, w)| (s, fsum(w))).collect();
+                for (o, mass) in after {
                     if fsum(mass.iter().map(|x| x.1)) <= 0.0 {
                         continue;
                     }
-                    let bounds = self.by_tables(level, agent, r - 1, &mass)?;
+                    let bounds = self.by_tables(level, r - 1, known, &mass)?;
                     // The best of n, below and above, and their part in the sum over the observations.
                     self.read(level, 2 * n + 2);
-                    each.push((o, pmax(bounds.iter().map(|x| x.0)), pmax(bounds.iter().map(|x| x.1))));
+                    each.push((o, largest(bounds[..n].iter().map(|x| x.0)), largest(bounds[..n].iter().map(|x| x.1))));
                 }
                 let reward = self.reward(m, a)?;
-                q.push((reward + self.gamma * fsum(each.iter().map(|b| b.1)), reward + self.gamma * fsum(each.iter().map(|b| b.2))));
+                *q = (reward + self.gamma * fsum(each.iter().map(|b| b.1)), reward + self.gamma * fsum(each.iter().map(|b| b.2)));
                 branches.push(each);
             }
             Start { q, branches }
         };
+        self.sums = sums;
         let start = Rc::new(start);
-        self.store.starts.insert((m.cid, r), start.clone());
+        // Where equal histories are one, their first bounds are asked for once, unless they hold bounds for observations.
+        if cfg!(test) || !self.rules.merge || self.rules.modeled_step {
+            self.starts[level].insert((m.k, r as u32), start.clone());
+        }
         Ok(start)
     }
 
     // ------------------------------------------------------------ the search
 
     /// A new history with belief `m` and `r` steps to go; `within` holds what its parent's bounds already say about its value.
-    fn begin(&mut self, t: &mut Tree, m: Rc<Model>, r: usize, within: (f64, f64)) -> Result<usize, Error> {
-        let plan = self.plans[m.frame.agent];
+    fn begin(&mut self, t: &mut Tree, m: Id, r: usize, within: (f64, f64)) -> Result<u32, Error> {
+        let plan = self.plans[self.agent(m)];
         let n = plan.n;
         t.moved = true;
         if self.rules.merge {
-            if let Some(&k) = t.places.get(&(m.cid, r)) {
-                let h = &mut t.nodes[k];
+            let new = t.nodes.len() as u32;
+            let k = *t.places.entry((m.k, r as u32)).or_insert(new);
+            if k != new {
+                let h = &mut t.nodes[k as usize];
                 (h.lo, h.hi) = tighten(within, (h.lo, h.hi), plan.gap)?;
                 h.solved |= self.rules.drop && h.hi - h.lo <= plan.epsilon;
                 return Ok(k);
             }
-            t.places.insert((m.cid, r), t.nodes.len());
         }
-        self.meet(&m);
-        let start = self.start(&m, r)?;
-        self.work[m.frame.level].histories += 1;
-        let mut h = History {
-            r,
-            lo: within.0,
-            hi: within.1,
-            q: start.q.clone(),
-            dropped: vec![false; n],
-            solved: false,
-            branches: (0..n).map(|_| vec![]).collect(),
-            opened: vec![false; n],
-            complete: vec![false; n],
-            round: 0,
-            model: m.clone(),
-        };
+        self.meet(m);
+        let q = self.start(m, r)?.q;
+        self.work[m.level].histories += 1;
+        let mut h = History { model: m, r, lo: within.0, hi: within.1, q, dropped: 0, opened: 0, complete: 0, solved: false, branches: [Run::NONE; MOST], round: 0 };
         if self.rules.modeled_step && r == 1 {
             // The last step's rewards are exact.
-            let best = pmax(h.q.iter().map(|x| x.0));
+            let best = largest(h.q[..n].iter().map(|x| x.0));
             (h.lo, h.hi) = tighten(within, (best, best), plan.gap)?;
             h.solved = true;
-            h.complete = vec![true; n];
+            h.complete = every(n);
         } else {
             if self.rules.all_outlooks {
                 for a in 0..n {
-                    self.outlook(&m, a)?;
+                    self.outlook(m, a)?;
                 }
             }
             self.drop(&plan, &mut h)?;
-            let kept: Vec<usize> = (0..n).filter(|&a| !h.dropped[a]).collect();
-            if self.rules.two_steps && r == 2 && kept.iter().any(|&a| h.q[a].0 != h.q[a].1) {
-                for &a in &kept {
-                    let x = self.two_steps(&m, a)?;
+            let kept = every(n) & !h.dropped;
+            if self.rules.two_steps && r == 2 && bits(kept).any(|a| h.q[a].0 != h.q[a].1) {
+                for a in bits(kept) {
+                    let x = self.two_steps(m, a)?;
                     h.q[a] = (x, x);
-                    h.opened[a] = true;
-                    self.work[m.frame.level].openings += 1;
+                    h.opened |= 1 << a;
+                    self.work[m.level].openings += 1;
                 }
-                let best = pmax(kept.iter().map(|&a| h.q[a].0));
+                let best = largest(bits(kept).map(|a| h.q[a].0));
                 (h.lo, h.hi) = tighten(within, (best, best), plan.gap)?;
                 h.solved = true;
             } else {
@@ -861,62 +950,64 @@ impl Engine {
             }
         }
         t.nodes.push(h);
-        Ok(t.nodes.len() - 1)
+        Ok(t.nodes.len() as u32 - 1)
     }
 
     /// The exact value of `a` with two steps to go: every belief after it is formed and its best reward taken.
-    fn two_steps(&mut self, m: &Rc<Model>, a: usize) -> Result<f64, Error> {
-        let mut terms = Vec::new();
-        for &(o, p) in self.outlook(m, a)?.iter() {
-            let next = self.successor(m, a, o, HISTORY)?;
-            self.meet(&next);
-            let mut rewards = Vec::new();
-            for b in 0..self.plans[m.frame.agent].n {
-                rewards.push(self.reward(&next, b)?);
+    fn two_steps(&mut self, m: Id, a: usize) -> Result<f64, Error> {
+        let (mut terms, n) = (Vec::new(), self.levels[m.level].n);
+        for k in self.outlook(m, a)?.range() {
+            let (o, p) = self.levels[m.level].outlooks[k];
+            let next = Id { level: m.level, k: self.successor(m, a, o, HISTORY)? };
+            self.meet(next);
+            let mut rewards = [0.0; MOST];
+            for (b, x) in rewards[..n].iter_mut().enumerate() {
+                *x = self.reward(next, b)?;
             }
-            self.read(m.frame.level, rewards.len());
-            terms.push(p * pmax(rewards));
+            self.read(m.level, n);
+            terms.push(p * max_first(&rewards[..n]));
         }
-        Ok(self.reward(m, a)? + self.gamma * fsum(terms))
+        Ok(self.reward(m, a)? + self.gamma * sum(&terms))
     }
 
     /// Drops the actions that can no longer be best (Algorithm 2, lines 7 to 9; Algorithm 3, lines 13 to 15), by the test of our planner.
     fn drop(&self, plan: &Plan, h: &mut History) -> Result<(), Error> {
         if self.rules.drop {
-            self.read(h.model.frame.level, 2 * h.q.len());
-            let (_, plausible) = plausible_sets(&h.q, TIE_TOLERANCE, plan.rounding)?;
-            for (dropped, plausible) in h.dropped.iter_mut().zip(plausible) {
-                *dropped |= !plausible;
-            }
+            self.read(h.model.level, 2 * plan.n);
+            h.dropped |= every(plan.n) & !plausible(&h.q[..plan.n], plan.rounding)?;
         }
         Ok(())
     }
 
     /// The history's two values from its actions'; it is solved once they are equal, up to the planner's epsilon.
     fn close(&self, plan: &Plan, h: &mut History) -> Result<(), Error> {
-        self.read(h.model.frame.level, 2 * h.q.len());
-        let values = (pmax(h.q.iter().map(|x| x.0)), pmax(h.q.iter().map(|x| x.1)));
+        self.read(h.model.level, 2 * plan.n);
+        let values = (largest(h.q[..plan.n].iter().map(|x| x.0)), largest(h.q[..plan.n].iter().map(|x| x.1)));
         (h.lo, h.hi) = tighten((h.lo, h.hi), values, plan.gap)?;
-        h.solved = if self.rules.drop { h.solved || h.hi - h.lo <= plan.epsilon } else { h.complete.iter().all(|&x| x) };
+        h.solved = if self.rules.drop { h.solved || h.hi - h.lo <= plan.epsilon } else { h.complete == every(plan.n) };
         Ok(())
     }
 
     /// The action of a round: the largest upper value; of equal ones the widest. A root takes only actions that may be best and are open.
     fn choose(&self, h: &History, root: bool) -> Result<usize, Error> {
-        let plan = &self.plans[h.model.frame.agent];
-        self.read(h.model.frame.level, 2 * plan.n * if root && self.rules.drop { 2 } else { 1 });
+        let plan = &self.plans[self.agent(h.model)];
+        self.read(h.model.level, 2 * plan.n * if root && self.rules.drop { 2 } else { 1 });
         let width = |a: usize| h.q[a].1 - h.q[a].0;
-        let mut kept: Vec<usize> = (0..plan.n).filter(|&a| if self.rules.drop { !h.dropped[a] } else { !h.complete[a] }).collect();
+        let mut kept = every(plan.n) & !if self.rules.drop { h.dropped } else { h.complete };
         if root && self.rules.drop {
-            let (_, plausible) = plausible_sets(&h.q, TIE_TOLERANCE, plan.rounding)?;
-            let open: Vec<usize> = (0..plan.n).filter(|&a| plausible[a] && width(a) > plan.epsilon).collect();
-            if !open.is_empty() {
+            let open = bits(plausible(&h.q[..plan.n], plan.rounding)?).filter(|&a| width(a) > plan.epsilon).fold(0, |set, a| set | 1 << a);
+            if open != 0 {
                 kept = open;
             }
         }
-        let best = pmax(kept.iter().map(|&a| h.q[a].1));
-        kept.retain(|&a| h.q[a].1 == best);
-        Ok(kept[argmax(kept.iter().map(|&a| width(a))).unwrap()])
+        let best = largest(bits(kept).map(|a| h.q[a].1));
+        let mut widest: Option<usize> = None;
+        for a in bits(kept).filter(|&a| h.q[a].1 == best) {
+            if widest.is_none_or(|w| width(a) > width(w)) {
+                widest = Some(a);
+            }
+        }
+        Ok(widest.unwrap())
     }
 
     /// One round below a history that is not solved (Algorithm 3).
@@ -932,98 +1023,126 @@ impl Engine {
             }
         }
         let a = self.choose(&t.nodes[k], k == t.root)?;
-        let (m, r) = (t.nodes[k].model.clone(), t.nodes[k].r);
-        let level = m.frame.level;
-        if !t.nodes[k].opened[a] {
+        let (m, r) = (t.nodes[k].model, t.nodes[k].r);
+        let (level, me) = (m.level, self.agent(m));
+        let new = t.nodes[k].opened & 1 << a == 0;
+        if new {
             t.moved = true;
             self.work[level].openings += 1;
             if self.rules.late_beliefs {
-                let start = self.start(&m, r)?;
-                let branches = self.outlook(&m, a)?.iter().map(|&(observation, p)| {
-                    let (lo, hi) = start.branch(a, observation);
-                    Branch { observation, p, lo, hi, child: None }
-                }).collect();
-                t.nodes[k].branches[a] = branches;
+                let start = self.start(m, r)?;
+                let (names, from) = (self.physics.all_observations(me), t.branches.len());
+                for x in self.outlook(m, a)?.range() {
+                    let (seen, p) = self.levels[level].outlooks[x];
+                    let (lo, hi) = start.branch(a, names[seen as usize]);
+                    t.branches.push(Branch { seen, child: NONE, p, lo, hi });
+                }
+                t.nodes[k].branches[a] = Run::new(from, t.branches.len());
             }
         }
         if r == 1 {
-            let x = self.reward(&m, a)?;
-            t.nodes[k].q[a] = tighten(t.nodes[k].q[a], (x, x), self.plans[m.frame.agent].gap)?;
-            t.nodes[k].complete[a] = true;
-        } else if !self.rules.late_beliefs && !t.nodes[k].opened[a] {
+            let x = self.reward(m, a)?;
+            t.nodes[k].q[a] = tighten(t.nodes[k].q[a], (x, x), self.plans[me].gap)?;
+            t.nodes[k].complete |= 1 << a;
+        } else if !self.rules.late_beliefs && new {
             // Algorithm 4: a child with its nested belief for every observation.
-            let start = self.start(&m, r)?;
-            for (o, p, next) in self.open(&m, a, HISTORY)?.iter() {
-                let (lo, hi) = if self.rules.modeled_step { start.branch(a, *o) } else { (f64::NEG_INFINITY, f64::INFINITY) };
-                let child = self.begin(t, next.clone(), r - 1, (lo / p, hi / p))?;
-                t.nodes[k].branches[a].push(Branch { observation: *o, p: *p, lo, hi, child: Some(child) });
+            let start = if self.rules.modeled_step { Some((self.start(m, r)?, self.physics.all_observations(me))) } else { None };
+            let (list, from) = (self.open(m, a, HISTORY)?, t.branches.len());
+            for x in list.range() {
+                let After { seen, next, p } = self.levels[level].afters[x];
+                let (lo, hi) = start.as_ref().map_or((f64::NEG_INFINITY, f64::INFINITY), |(start, names)| start.branch(a, names[seen as usize]));
+                let child = self.begin(t, Id { level, k: next }, r - 1, (lo / p, hi / p))?;
+                t.branches.push(Branch { seen, child, p, lo, hi });
             }
+            t.nodes[k].branches[a] = Run::new(from, t.branches.len());
         } else if !self.rules.one_branch {
             // Of every child: is it solved?
-            self.read(level, t.nodes[k].branches[a].len());
-            for b in 0..t.nodes[k].branches[a].len() {
-                let child = t.nodes[k].branches[a][b].child.expect("a child for every observation");
+            let branches = t.nodes[k].branches[a];
+            self.read(level, branches.len());
+            for x in branches.range() {
+                let child = t.branches[x].child as usize;
                 if !t.nodes[child].solved {
                     self.visit(t, child)?;
                 }
             }
         } else {
-            self.read(level, 2 * t.nodes[k].branches[a].len());
+            let branches = t.nodes[k].branches[a];
+            self.read(level, 2 * branches.len());
             let mut widest: Option<(usize, f64)> = None;
-            for (b, branch) in t.nodes[k].branches[a].iter().enumerate() {
-                let gap = match branch.child {
-                    None => branch.hi - branch.lo,
-                    Some(c) if t.nodes[c].solved => continue,
-                    Some(c) => branch.p * (t.nodes[c].hi - t.nodes[c].lo),
+            for x in branches.range() {
+                let branch = &t.branches[x];
+                let gap = if branch.child == NONE {
+                    branch.hi - branch.lo
+                } else {
+                    let child = &t.nodes[branch.child as usize];
+                    if child.solved {
+                        continue;
+                    }
+                    branch.p * (child.hi - child.lo)
                 };
                 if gap > 0.0 && widest.is_none_or(|w| gap > w.1) {
-                    widest = Some((b, gap));
+                    widest = Some((x, gap));
                 }
             }
-            if let Some((b, _)) = widest {
-                let Branch { observation, p, lo, hi, child } = t.nodes[k].branches[a][b];
-                if let Some(child) = child {
-                    self.visit(t, child)?;
+            if let Some((x, _)) = widest {
+                let Branch { seen, child, p, lo, hi } = t.branches[x];
+                if child != NONE {
+                    self.visit(t, child as usize)?;
                 } else {
-                    let next = self.successor(&m, a, observation, HISTORY)?;
-                    t.nodes[k].branches[a][b].child = Some(self.begin(t, next, r - 1, (lo / p, hi / p))?);
+                    let next = self.successor(m, a, seen, HISTORY)?;
+                    t.branches[x].child = self.begin(t, Id { level, k: next }, r - 1, (lo / p, hi / p))?;
                 }
             }
         }
-        t.nodes[k].opened[a] = true;
+        t.nodes[k].opened |= 1 << a;
         self.back_up(t, k, a)
     }
 
     /// The two values of `a` from its children (Algorithm 5), then the history's.
     fn back_up(&mut self, t: &mut Tree, k: usize, a: usize) -> Result<(), Error> {
         self.gather(t, k, a)?;
-        let plan = self.plans[t.nodes[k].model.frame.agent];
+        let plan = self.plans[self.agent(t.nodes[k].model)];
         self.drop(&plan, &mut t.nodes[k])?;
         self.close(&plan, &mut t.nodes[k])
     }
 
     fn gather(&mut self, t: &mut Tree, k: usize, a: usize) -> Result<(), Error> {
-        let (m, r) = (t.nodes[k].model.clone(), t.nodes[k].r);
+        let (m, r) = (t.nodes[k].model, t.nodes[k].r);
         if r == 1 {
             return Ok(());
         }
-        let reward = self.reward(&m, a)?;
-        let ends = |b: &Branch| b.child.map_or((b.lo, b.hi), |c| (b.p * t.nodes[c].lo, b.p * t.nodes[c].hi));
-        let branches = &t.nodes[k].branches[a];
-        self.read(m.frame.level, 2 * branches.len());
-        let values = (reward + self.gamma * fsum(branches.iter().map(|b| ends(b).0)), reward + self.gamma * fsum(branches.iter().map(|b| ends(b).1)));
-        let complete = branches.iter().all(|b| b.child.is_some_and(|c| t.nodes[c].solved));
-        let q = tighten(t.nodes[k].q[a], values, self.plans[m.frame.agent].gap)?;
-        t.moved |= (q, complete) != (t.nodes[k].q[a], t.nodes[k].complete[a]);
-        (t.nodes[k].q[a], t.nodes[k].complete[a]) = (q, complete);
+        let reward = self.reward(m, a)?;
+        let branches = t.of(k, a);
+        self.read(m.level, 2 * branches.len());
+        let ends = |b: &Branch| match t.nodes.get(b.child as usize) {
+            Some(child) => (b.p * child.lo, b.p * child.hi, child.solved),
+            None => (b.lo, b.hi, false),
+        };
+        let mut complete = true;
+        let mut total = |high: bool| {
+            self.terms.clear();
+            for b in branches {
+                let (lo, hi, solved) = ends(b);
+                complete &= solved;
+                self.terms.push(if high { hi } else { lo });
+            }
+            sum(&self.terms)
+        };
+        let values = (reward + self.gamma * total(false), reward + self.gamma * total(true));
+        let q = tighten(t.nodes[k].q[a], values, self.plans[self.agent(m)].gap)?;
+        let h = &mut t.nodes[k];
+        t.moved |= (q, complete) != (h.q[a], h.complete & 1 << a != 0);
+        h.q[a] = q;
+        h.complete = h.complete & !(1 << a) | (complete as u8) << a;
         Ok(())
     }
 
     /// Brings a history up to date with its children, which other ways may have led to. This takes no products.
     fn renew(&mut self, t: &mut Tree, k: usize) -> Result<(), Error> {
-        let plan = self.plans[t.nodes[k].model.frame.agent];
+        let plan = self.plans[self.agent(t.nodes[k].model)];
         for a in 0..plan.n {
-            if t.nodes[k].opened[a] && !t.nodes[k].dropped[a] && !t.nodes[k].branches[a].is_empty() {
+            let h = &t.nodes[k];
+            if h.opened & !h.dropped & 1 << a != 0 && h.branches[a].known() && h.branches[a].len() > 0 {
                 self.gather(t, k, a)?;
             }
         }
@@ -1032,11 +1151,10 @@ impl Engine {
     }
 
     /// The search of `m` with its first bounds.
-    fn plant(&mut self, m: &Rc<Model>, whole_set: bool) -> Result<Tree, Error> {
-        let m = self.whole(m)?;
-        let mut t = if self.rules.merge { std::mem::take(&mut self.graphs[m.frame.level]) } else { Tree::default() };
+    fn plant(&mut self, m: Id, whole_set: bool) -> Result<Tree, Error> {
+        let mut t = if self.rules.merge { std::mem::take(&mut self.graphs[m.level]) } else { Tree::default() };
         (t.whole_set, t.rounds) = (whole_set, 0);
-        t.root = self.begin(&mut t, m, self.horizon, (f64::NEG_INFINITY, f64::INFINITY))?;
+        t.root = self.begin(&mut t, m, self.horizon, (f64::NEG_INFINITY, f64::INFINITY))? as usize;
         Ok(t)
     }
 
@@ -1044,17 +1162,18 @@ impl Engine {
     /// rule of our planner, `Bank::resolved`). `early`: what is asked is known, whatever the width of the best action's own value.
     fn ended(&self, t: &Tree) -> Result<bool, Error> {
         let root = &t.nodes[t.root];
-        let plan = &self.plans[root.model.frame.agent];
+        let plan = &self.plans[self.agent(root.model)];
         if !self.rules.drop || !(t.whole_set || self.rules.early) || (self.rules.habits && t.rounds == 0 && !root.solved) {
             return Ok(root.solved);
         }
-        let read = |times: usize| self.read(root.model.frame.level, times * 2 * plan.n);
+        let read = |times: usize| self.read(root.model.level, times * 2 * plan.n);
         read(1);
-        if root.solved && (!t.whole_set || (0..plan.n).all(|a| root.dropped[a] || root.q[a].1 - root.q[a].0 <= plan.epsilon)) {
+        let mut q = root.q;
+        if root.solved && (!t.whole_set || bits(every(plan.n) & !root.dropped).all(|a| q[a].1 - q[a].0 <= plan.epsilon)) {
             return Ok(true);
         }
-        let (certain, plausible) = plausible_sets(&root.q, TIE_TOLERANCE, plan.rounding)?;
-        if certain == plausible {
+        let plausible = plausible(&q[..plan.n], plan.rounding)?;
+        if certain(&q[..plan.n], plausible, plan.rounding) == plausible {
             return Ok(true);
         }
         if !self.rules.early {
@@ -1062,14 +1181,14 @@ impl Engine {
         }
         if t.whole_set {
             // One action is left: it is the set. Actions that may tie have to be closed.
-            return Ok(plausible.iter().filter(|&&p| p).count() == 1);
+            return Ok(plausible.count_ones() == 1);
         }
         // The leader against all others, its own upper value left out.
         read(1);
-        let leader = leader(&root.q);
-        let mut q = root.q.clone();
+        let leader = leader(&q[..plan.n]);
         q[leader].1 = q[leader].0;
-        Ok(plausible_sets(&q, TIE_TOLERANCE, plan.rounding)?.0[leader])
+        let q = &q[..plan.n];
+        Ok(certain(q, self::plausible(q, plan.rounding)?, plan.rounding) & 1 << leader != 0)
     }
 
     /// One round from the root. A round that changes nothing would be repeated for ever.
@@ -1088,15 +1207,15 @@ impl Engine {
     }
 
     /// The search of a model of j, up to the bounds of its actions that tell the best ones.
-    fn search(&mut self, m: &Rc<Model>) -> Result<Vec<(f64, f64)>, Error> {
+    fn search(&mut self, m: Id) -> Result<Bounds, Error> {
         let mut t = self.plant(m, true)?;
         while !self.ended(&t)? {
             self.round(&mut t)?;
         }
         self.finish(&t)?;
-        let q = t.nodes[t.root].q.clone();
+        let q = t.nodes[t.root].q;
         if self.rules.merge {
-            self.graphs[m.frame.level] = t;
+            self.graphs[m.level] = t;
         }
         Ok(q)
     }
@@ -1109,15 +1228,15 @@ impl Engine {
         if !self.rules.habits || self.rules.all_outlooks || root.r == 1 || !root.solved {
             return Ok(());
         }
-        let (m, start) = (root.model.clone(), self.start(&root.model, root.r)?);
-        for a in 0..root.q.len() {
-            if root.opened[a] || root.q[a].1 - root.q[a].0 > self.plans[m.frame.agent].epsilon {
+        let (m, plan, start) = (root.model, self.plans[self.agent(root.model)], self.start(root.model, root.r)?);
+        for a in 0..plan.n {
+            if root.opened & 1 << a != 0 || root.q[a].1 - root.q[a].0 > plan.epsilon {
                 continue;
             }
             if root.r > 2 {
-                self.outlook(&m, a)?;
+                self.outlook(m, a)?;
             } else if start.q[a].0 != start.q[a].1 {
-                self.two_steps(&m, a)?;
+                self.two_steps(m, a)?;
             }
         }
         Ok(())
@@ -1127,11 +1246,11 @@ impl Engine {
     fn finish(&mut self, t: &Tree) -> Result<(), Error> {
         self.score(t)?;
         let root = &t.nodes[t.root];
-        let work = &mut self.work[root.model.frame.level];
+        let work = &mut self.work[root.model.level];
         work.rounds += t.rounds;
         work.longest = work.longest.max(t.rounds);
         work.at_start += (t.rounds == 0) as u64;
-        if t.rounds == 0 && !root.opened.contains(&true) {
+        if t.rounds == 0 && root.opened == 0 {
             work.by_tables += 1;
         } else {
             work.searched += 1;
@@ -1144,9 +1263,32 @@ impl Engine {
     /// i's model after its history, with every belief as the exact filter gives it.
     fn replay(&mut self, start: &Rc<Model>, history: &[(usize, u32)]) -> Result<Rc<Model>, Error> {
         let merge = std::mem::replace(&mut self.rules.merge, false);
-        let end = history.iter().try_fold(start.clone(), |m, &(a, o)| self.successor(&m, a, o, HISTORY));
+        let end = self.enter(start, &mut FxHashMap::default()).and_then(|(start, _)| {
+            history.iter().try_fold(start, |m, &(a, o)| {
+                let o = self.steps[self.agent(m)].place(o).expect("an observation of the agent");
+                Ok(Id { level: m.level, k: self.successor(m, a, o, HISTORY)? })
+            })
+        });
         self.rules.merge = merge;
-        end
+        Ok(self.model(end?, &mut FxHashMap::default()))
+    }
+
+    /// The model as an object of `belief.rs`. Its content numbers are its own, apart from those that count up there.
+    fn model(&self, m: Id, made: &mut FxHashMap<Id, Rc<Model>>) -> Rc<Model> {
+        static OWN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1 << 31);
+        if let Some(x) = made.get(&m) {
+            return x.clone();
+        }
+        let frame = belief::frame(self.agent(m), m.level, &self.physics);
+        let x = if m.level == 0 {
+            belief::model(&frame, None)
+        } else {
+            let mass = self.mind(m).atoms.iter().map(|x| (x.state, self.model(Id { level: m.level - 1, k: x.other }, made), x.mass)).collect();
+            let cid = OWN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Rc::new(Model { frame, belief: Some(Rc::new(Belief { mass, cid })), cid })
+        };
+        made.insert(m, x.clone());
+        x
     }
 
     /// The products that made tables over physical states since the count began, every entry once. They depend on the physics alone.
@@ -1172,14 +1314,18 @@ impl Engine {
         products
     }
 
-    /// Begins a new count: of a cold decision, of a later one, or of what comes on top.
+    /// Begins a new count: of a cold decision, or of a later one.
     fn restart(&mut self, forget: Forget) -> Vec<Work> {
+        let top = self.work.len() - 1;
         (self.spent, self.looks, self.reading) = (0, 0, 0);
-        if forget != Forget::Nothing {
-            self.store = Store::default();
-            self.graphs.iter_mut().for_each(|x| *x = Tree::default());
-        }
+        self.levels = Self::levels(&self.physics, top);
+        self.starts.iter_mut().for_each(|x| *x = FxHashMap::default());
+        self.values.iter_mut().for_each(|x| *x = FxHashMap::default());
+        self.graphs.iter_mut().for_each(|x| *x = Tree::default());
+        self.scratch.iter_mut().for_each(|x| *x = Scratch::default());
+        self.sums = Sums::default();
         if forget == Forget::Everything {
+            self.steps = Self::steps(&self.physics, top);
             self.side = [0, 1].map(|agent| Side::new(&self.physics, agent, self.gamma, self.horizon));
             self.published = Self::published(&self.physics, self.rules);
             self.averaged = Default::default();
@@ -1191,15 +1337,19 @@ impl Engine {
             }
         }
         self.tables_before = self.tables();
-        let levels = self.work.len();
-        std::mem::replace(&mut self.work, vec![Work::default(); levels])
+        std::mem::replace(&mut self.work, vec![Work::default(); top + 1])
     }
 
     /// i's decision at `m`; `trace` gets a line for the first bounds and one after every round. `Err(Budget)` is a run that reached the limit.
     fn decide(&mut self, m: &Rc<Model>, mut trace: Option<&mut Vec<J>>) -> (Result<(), Error>, Vec<(f64, f64)>, u64) {
+        let n = self.plans[0].n;
+        let m = match self.enter(m, &mut FxHashMap::default()) {
+            Ok((m, _)) => m,
+            Err(e) => return (Err(e), vec![], 0),
+        };
         if self.rules.enumerate {
             return match self.values(m, self.horizon) {
-                Ok(q) => (Ok(()), q.iter().map(|&x| (x, x)).collect(), 0),
+                Ok(q) => (Ok(()), q[..n].iter().map(|&x| (x, x)).collect(), 0),
                 Err(e) => (Err(e), vec![], 0),
             };
         }
@@ -1221,19 +1371,24 @@ impl Engine {
             }
         };
         let end = end.and_then(|_| self.finish(&t));
-        (end, t.nodes[t.root].q.clone(), t.rounds)
+        let (q, rounds) = (t.nodes[t.root].q[..n].to_vec(), t.rounds);
+        // Kept until the next count begins: to give the room of a tree back takes time.
+        self.graphs[m.level] = t;
+        (end, q, rounds)
     }
 
     /// One line of the trace: the leader, what choosing it can cost at most, and the counters.
     fn line(&self, t: &Tree) -> J {
         let root = &t.nodes[t.root];
-        let leader = leader(&root.q);
-        let rival = root.q.iter().enumerate().filter(|x| x.0 != leader).map(|x| x.1.1).fold(f64::NEG_INFINITY, max);
+        let n = self.levels[root.model.level].n;
+        let q = &root.q[..n];
+        let leader = leader(q);
+        let rival = q.iter().enumerate().filter(|x| x.0 != leader).map(|x| x.1.1).fold(f64::NEG_INFINITY, max);
         let levels = &self.work[1..];
-        json!({"round": t.rounds, "leader": self.physics.action_name(0, leader), "regret": max(0.0, rival - root.q[leader].0), "value": [root.lo, root.hi],
-               "kept": root.dropped.iter().filter(|&&d| !d).count(), "rows": self.spent,
+        json!({"round": t.rounds, "leader": self.physics.action_name(0, leader), "regret": max(0.0, rival - q[leader].0), "value": [root.lo, root.hi],
+               "kept": (every(n) & !root.dropped).count_ones(), "rows": self.spent,
                "lookups": self.looks,
-               "models_met": levels.iter().map(|w| w.met.len()).collect::<Vec<_>>(), "models_by_tables": levels.iter().map(|w| w.by_tables).collect::<Vec<_>>(),
+               "models_met": levels.iter().map(|w| w.met).collect::<Vec<_>>(), "models_by_tables": levels.iter().map(|w| w.by_tables).collect::<Vec<_>>(),
                "models_searched": levels.iter().map(|w| w.searched).collect::<Vec<_>>(), "beliefs": levels.iter().map(|w| w.beliefs).collect::<Vec<_>>(),
                "histories": levels.iter().map(|w| w.histories).collect::<Vec<_>>(), "openings": levels.iter().map(|w| w.openings).collect::<Vec<_>>()})
     }
@@ -1241,8 +1396,36 @@ impl Engine {
 
 /// The action that a decision takes: the largest lower value; of equal ones the one that may be worth most.
 fn leader(q: &[(f64, f64)]) -> usize {
-    let best = pmax(q.iter().map(|x| x.0));
+    let best = largest(q.iter().map(|x| x.0));
     argmax(q.iter().map(|x| if x.0 == best { x.1 } else { f64::NEG_INFINITY })).unwrap()
+}
+
+/// The set of all actions.
+fn every(n: usize) -> u8 {
+    ((1u32 << n) - 1) as u8
+}
+
+/// The probability of each of the actions in a set.
+fn share(law: u8) -> f64 {
+    1.0 / law.count_ones() as f64
+}
+
+/// The second set of `plausible_sets`: the actions that may be best.
+fn plausible(q: &[(f64, f64)], rounding: f64) -> Result<u8, Error> {
+    if !q.iter().all(|b| b.0 <= b.1 + rounding) {
+        plausible_sets(q, TIE_TOLERANCE, rounding)?;
+    }
+    let (lo, hi) = (largest(q.iter().map(|b| b.0)), largest(q.iter().map(|b| b.1)));
+    let tau = TIE_TOLERANCE * max(max(1.0, lo.abs()), hi.abs());
+    Ok(q.iter().enumerate().fold(0, |set, (a, b)| set | ((b.1 >= lo - tau - rounding) as u8) << a))
+}
+
+/// The first set of `plausible_sets`, given the second: the actions that are best whatever the values are.
+fn certain(q: &[(f64, f64)], plausible: u8, rounding: f64) -> u8 {
+    let (lo, hi) = (largest(q.iter().map(|b| b.0)), largest(q.iter().map(|b| b.1)));
+    let tau = if lo <= 0.0 && 0.0 <= hi { TIE_TOLERANCE } else { TIE_TOLERANCE * max(1.0, min(lo.abs(), hi.abs())) };
+    let sure = |a: usize| q[a].0 >= hi - tau && q.iter().enumerate().all(|(other, o)| other == a || q[a].0 >= o.1 - tau + rounding);
+    bits(plausible).filter(|&a| sure(a)).fold(0, |set, a| set | 1 << a)
 }
 
 fn joint(me: usize, own: usize, other: usize) -> [usize; 2] {
