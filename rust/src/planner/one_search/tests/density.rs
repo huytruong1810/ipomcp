@@ -3,8 +3,9 @@
 //! - One model of the density is followed through its cells: at every history exactly one simplex holds it, what it believes there is what
 //!   the corners say, and its exact set of best actions is what a closed cell claims, or inside what an open one leaves possible.
 //! - A simplex has the part of the prior that its corners span, and the parts of a cell add up to it.
-//! - Between two beliefs of the other agent the ends of all cells, over all its histories, divide the line into pieces on which a model
-//!   does the same in every history. So the exact solver with one model for each piece has the exact values of the density: every round is held against them.
+//! - Between two or three beliefs of the other agent the simplices of all cells, over all its histories, divide the line or the triangle into
+//!   pieces on which a model does the same in every history. So the exact solver with one model for each piece has the exact values of the
+//!   density: every round is held against them.
 //!
 //! `DENSITY_CHECK="DOMAIN CORNERS HORIZON STEPS SEEDS;..."` (SEEDS as FIRST-LAST) runs other problems with `cargo test ... more_densities`.
 
@@ -223,12 +224,54 @@ fn within(minds: &Minds, item: u32, place: &[f64]) -> bool {
     minds.cells[1].simplices(id).iter().any(|s| parts_at(s, place).is_some_and(|p| p.iter().all(|&v| v >= 0.0)))
 }
 
-/// By family: the ends of all cells between two corners, over every history of the other agent up to the last step that counts. And the
-/// volume of the cells that stay open, too small to be cut.
-fn all_ends(problem: &Problem) -> Result<(Vec<Vec<f64>>, f64), String> {
+/// The part of a convex polygon (of a line, with two corners) where a linear function is not negative.
+fn clipped(polygon: &[Vec<f64>], value: impl Fn(&[f64]) -> f64) -> Vec<Vec<f64>> {
+    let mut out: Vec<Vec<f64>> = Vec::new();
+    for (k, p) in polygon.iter().enumerate() {
+        let q = &polygon[(k + 1) % polygon.len()];
+        let (v, w) = (value(p), value(q));
+        if v >= 0.0 {
+            out.push(p.clone());
+        }
+        if (v > 0.0 && w < 0.0 || v < 0.0 && w > 0.0) && (polygon.len() > 2 || k == 0) {
+            out.push(p.iter().zip(q).map(|(x, y)| x + v / (v - w) * (y - x)).collect());
+        }
+    }
+    out
+}
+
+/// The part of all mixtures of two or three beliefs that lies in a line or a polygon.
+fn part_of_all(polygon: &[Vec<f64>]) -> f64 {
+    if polygon.len() < polygon.first().map_or(1, |p| p.len()) {
+        return 0.0;
+    }
+    if polygon[0].len() == 2 {
+        return (polygon[0][0] - polygon[1][0]).abs();
+    }
+    let cross = |p: &[f64], q: &[f64]| p[0] * q[1] - p[1] * q[0];
+    (0..polygon.len()).map(|k| cross(&polygon[k], &polygon[(k + 1) % polygon.len()])).sum::<f64>().abs()
+}
+
+/// The simplices of an item, or of what has taken its place; None if it is one model.
+fn simplices_of(minds: &Minds, item: u32) -> Option<Vec<Simplex>> {
+    if let Some(parts) = &minds.items[item as usize].parts {
+        return Some(parts.iter().flat_map(|p| simplices_of(minds, p.0).unwrap()).collect());
+    }
+    let Kind::Cell(id) = minds.items[item as usize].kind else { return None };
+    Some(minds.cells[1].simplices(id).to_vec())
+}
+
+/// Pieces on which a model does the same after every history: a mixture inside, and the part of all mixtures.
+type Pieces = Vec<(Vec<f64>, f64)>;
+
+/// By family: the pieces into which all cells divide the mixtures, over every history of the other agent up to the last step that counts. And
+/// the volume of the cells that stay open, too small to be cut, with what rounding loses.
+fn all_pieces(problem: &Problem) -> Result<(Vec<Pieces>, f64), String> {
     let mut minds = Minds::new(&problem.physics, problem.horizon, GAMMA, config(true));
-    let (mut ends, mut open) = (vec![vec![0.0, 1.0]; problem.families.len()], 0.0);
-    for (family, ends) in problem.families.iter().zip(&mut ends) {
+    let (mut out, mut open) = (Vec::new(), 0.0);
+    for family in &problem.families {
+        let corners = family.corners.len();
+        let mut pieces = vec![(0..corners).map(|k| vertex(corners, k).to_vec()).collect::<Vec<_>>()];
         let mut todo = vec![(whole(&mut minds, family)?, problem.history.len() + problem.horizon)];
         let mut seen: FxHashMap<u32, usize> = FxHashMap::default();
         while let Some((x, left)) = todo.pop() {
@@ -236,28 +279,39 @@ fn all_ends(problem: &Problem) -> Result<(Vec<Vec<f64>>, f64), String> {
                 continue;
             }
             seen.insert(x, left);
-            minds.close(x).map_err(|e| e.to_string())?;
-            if let Some(parts) = minds.items[x as usize].parts.clone() {
-                todo.extend(parts.iter().map(|p| (p.0, left)));
-                continue;
+            minds.meet_parts(x).map_err(|e| e.to_string())?;
+            if let Some(simplices) = simplices_of(&minds, x) {
+                // What came before has divided the mixtures already, so a piece lies in these simplices or outside.
+                let inside = |piece: Vec<Vec<f64>>| {
+                    let within = |s: &Simplex| (0..corners).fold(piece.clone(), |p, k| clipped(&p, |place| parts_at(s, place).map_or(-1.0, |w| w[k])));
+                    let parts: Vec<_> = simplices.iter().map(within).filter(|p| part_of_all(p) > 1e-13).collect();
+                    let found: f64 = parts.iter().map(|p| part_of_all(p)).sum();
+                    if found < 0.5 * part_of_all(&piece) { vec![piece] } else { parts }
+                };
+                pieces = pieces.into_iter().flat_map(inside).collect();
             }
-            if let Kind::Cell(id) = minds.items[x as usize].kind {
-                if !minds.items[x as usize].done {
-                    open += minds.cells[1].simplices(id).iter().map(|s| s.volume).sum::<f64>();
-                }
-                ends.extend(minds.cells[1].simplices(id).iter().flat_map(|s| s.corners.iter().map(|c| c.place[1])));
-            }
-            if minds.items[x as usize].done {
-                for a in bits(minds.items[x as usize].possible) {
-                    // This makes all that can come after `a`; no observation has this name.
-                    let _ = minds.advance(x, a, u32::MAX);
-                    todo.extend(minds.items[x as usize].next.iter().filter(|x| x.0.0 == a).map(|x| (*x.1, left - 1)));
+            let mut parts = vec![x];
+            while let Some(x) = parts.pop() {
+                let item = &minds.items[x as usize];
+                if let Some(next) = &item.parts {
+                    parts.extend(next.iter().map(|p| p.0));
+                } else if !item.done {
+                    open += simplices_of(&minds, x).iter().flatten().map(|s| s.volume).sum::<f64>();
+                } else {
+                    for a in bits(item.possible) {
+                        // This makes all that can come after `a`; no observation has this name.
+                        let _ = minds.advance(x, a, u32::MAX);
+                        todo.extend(minds.items[x as usize].next.iter().filter(|x| x.0.0 == a).map(|x| (*x.1, left - 1)));
+                    }
                 }
             }
         }
+        let middle = |p: &Vec<Vec<f64>>| (0..corners).map(|d| p.iter().map(|c| c[d]).sum::<f64>() / p.len() as f64).collect();
+        let pieces: Pieces = pieces.iter().map(|p| (middle(p), part_of_all(p))).collect();
+        open += (1.0 - pieces.iter().map(|p| p.1).sum::<f64>()).abs();
+        out.push(pieces);
     }
-    ends.iter_mut().for_each(|x| x.sort_by(f64::total_cmp));
-    Ok((ends, open))
+    Ok((out, open))
 }
 
 /// The item of all models of a family.
@@ -267,17 +321,14 @@ fn whole(minds: &mut Minds, family: &Family) -> Result<u32, String> {
     minds.region(1, given, vec![((0..k).map(|c| vertex(k, c)).collect(), 1.0)]).map_err(|e| e.to_string())
 }
 
-/// The exact values of the own actions at the decision and the probability of what the agent has seen, from one model for each piece of the
-/// line between two corners; `ends` by family.
-fn exact_values(problem: &Problem, ends: &[Vec<f64>]) -> Result<(Vec<f64>, f64, usize), String> {
+/// The exact values of the own actions at the decision and the probability of what the agent has seen, from one model for each piece, by family.
+fn exact_values(problem: &Problem, pieces: &[Pieces]) -> Result<(Vec<f64>, f64), String> {
     let mut others = Others::new(&problem.physics, problem.horizon);
-    let (mut rows, mut pieces) = (Vec::new(), 0);
-    for (family, ends) in problem.families.iter().zip(ends) {
-        for pair in ends.windows(2).filter(|p| p[1] - p[0] > 1e-13) {
-            let middle = (pair[0] + pair[1]) / 2.0;
-            let model = others.model(&mixture(&family.corners, &[1.0 - middle, middle]));
-            rows.extend(family.prior.iter().map(|&(s, w)| (s, model.clone(), w * (pair[1] - pair[0]))));
-            pieces += 1;
+    let mut rows = Vec::new();
+    for (family, pieces) in problem.families.iter().zip(pieces) {
+        for (place, part) in pieces {
+            let model = others.model(&mixture(&family.corners, place));
+            rows.extend(family.prior.iter().map(|&(s, w)| (s, model.clone(), w * part)));
         }
     }
     let mut own = belief::model(&belief::frame(0, 2, &problem.physics), Some(belief::from_rows(rows).unwrap()));
@@ -288,7 +339,7 @@ fn exact_values(problem: &Problem, ends: &[Vec<f64>]) -> Result<(Vec<f64>, f64, 
         (own, probability) = (next.2.clone(), probability * next.1);
     }
     let q = others.exact.q_values(&own, problem.horizon).map_err(|e| e.to_string())?;
-    Ok((q.to_vec(), probability, pieces))
+    Ok((q.to_vec(), probability))
 }
 
 fn run(problem: &Problem, settle: bool, look: impl FnMut(&mut Minds, &Tree)) -> Result<(Minds, usize), String> {
@@ -313,11 +364,12 @@ fn examine_density(problem: &Problem, seed: u64) -> Result<(u64, u64), String> {
             seen += follow(&mut minds, &mut others, problem, &mut rng)?;
         }
     }
-    if problem.families[0].corners.len() != 2 {
+    if problem.families[0].corners.len() > 3 {
         return Ok((seen, rounds));
     }
-    let (ends, left_open) = all_ends(problem)?;
-    let (q, probability, pieces) = exact_values(problem, &ends)?;
+    let (pieces, left_open) = all_pieces(problem)?;
+    let (q, probability) = exact_values(problem, &pieces)?;
+    let pieces: usize = pieces.iter().map(|p| p.len()).sum();
     for settle in [true, false] {
         let mut wrong = None;
         let largest = Minds::new(&problem.physics, problem.horizon, GAMMA, config(settle)).largest[0];

@@ -7,7 +7,7 @@
 //!
 //! In its belief the value of a first action is convex, and what a plan returns is linear. So with upper values and plans at the corners (they
 //! come from single beliefs at which the other agent's problem was solved, `floor/shared.rs`):
-//! - an action is out if one plan returns at least its upper value at every corner, and more at one;
+//! - an action is out if one plan returns more than its upper value at every corner;
 //! - an action is best everywhere if a plan that begins with it reaches the largest upper value at every corner;
 //! - a simplex is closed if one action is left, or if all that are left are best everywhere.
 //!
@@ -22,7 +22,7 @@
 //!
 //! A density gives no weight to the models for which two actions tie by chance, so here an action is best only if no other is better: the
 //! tolerance for ties of the single models plays no part. Rounding does: an action that is behind at one corner, and level with the best up to
-//! rounding at the others, may still be best near these. So a sliver around them is cut off, which stays open.
+//! rounding at another, may still be best near the second one. So a sliver around it is cut off, which stays open.
 
 use std::rc::Rc;
 
@@ -263,6 +263,16 @@ fn crossing(value: &[f64]) -> Vec<f64> {
     at[l] = value[k] / (value[k] - value[l]);
     at[k] = 1.0 - at[l];
     at
+}
+
+/// A plan is this much ahead of an action at the corners, or at least level with it up to an error of `near`. Between a corner where it is ahead and
+/// one where it is level: the cut from which on it is ahead by more than the error. Only a sliver around the second corner is left.
+fn sliver(over: &[f64], near: f64) -> Option<Vec<f64>> {
+    let (ahead, level) = (argmax(over.iter().copied()).unwrap(), argmin(over.iter().copied()).unwrap());
+    let part = 4.0 * near / (over[ahead] + near);
+    let mut at = vec![0.0; over.len()];
+    (at[ahead], at[level]) = (part, 1.0 - part);
+    (part < 0.5).then_some(at)
 }
 
 /// Where the best plans of two corners meet, each as far ahead of the other as possible at some corner. `returns` by corner and plan.
@@ -510,36 +520,24 @@ impl Minds {
         self.counts.asked[1] += (plans.len() * at.iter().map(|a| a.parts.len()).sum::<usize>()) as u64;
         self.counts.reads[1] += (plans.len() * live.len() * n) as u64;
         let (corners, small) = (0..live.len(), self.small());
-        let (mut possible, mut sliver) = (x.possible, None);
+        let (mut possible, mut level) = (x.possible, None);
         for y in bits(x.possible) {
             let mut around = None;
             let out = (0..plans.len()).any(|p| {
                 let over: Vec<f64> = corners.clone().map(|k| returns[k][p] - up[k][y]).collect();
-                if over.iter().any(|&d| d < -near) {
-                    return false;
+                if around.is_none() && over.iter().all(|&d| d >= -near) {
+                    let part_of_volume = |at: &[f64]| {
+                        let of = |k: usize| at[k] / x.corners[live[k]].weight;
+                        of(argmax(over.iter().copied()).unwrap()) / corners.clone().map(of).sum::<f64>()
+                    };
+                    around = sliver(&over, near).filter(|at| part_of_volume(at) * x.volume < small);
                 }
-                // With rounding the plan may be behind by twice as much at a corner. So where the action is better, a corner at which the plan
-                // is ahead has less than this part in the belief.
-                let part: Vec<f64> = over.iter().map(|&d| 2.0 * near / (max(d, 0.0) + near)).collect();
-                if part.iter().sum::<f64>() < 1.0 {
-                    return true;
-                }
-                // Else it may still be best around the corners that are level.
-                let (ahead, level) = (argmin(part.iter().copied()).unwrap(), argmax(part.iter().copied()).unwrap());
-                let mut at = vec![0.0; live.len()];
-                at[ahead] = (live.len() + 1) as f64 * part[ahead];
-                at[level] = 1.0 - at[ahead];
-                let of_volume = |k: usize| at[k] / x.corners[live[k]].weight;
-                let share = of_volume(ahead) / (of_volume(ahead) + of_volume(level));
-                if around.is_none() && at[level] > 0.5 && share * x.volume < small {
-                    around = Some(at);
-                }
-                false
+                over.iter().all(|&d| d > near)
             });
             if out {
                 possible &= !(1 << y);
             } else {
-                sliver = sliver.or(around);
+                level = level.or(around);
             }
         }
         assert!(possible != 0, "An action is always left");
@@ -549,7 +547,7 @@ impl Minds {
             live.iter().zip(cut).for_each(|(&k, w)| at[k] = w);
             Next::Cut(at)
         };
-        if let Some(cut) = sliver.filter(|_| x.volume >= small) {
+        if let Some(cut) = level.filter(|_| x.volume >= small) {
             return whole(cut);
         }
         let top: Vec<f64> = up.iter().map(|up| bits(possible).fold(f64::NEG_INFINITY, |m, y| max(m, up[y]))).collect();
