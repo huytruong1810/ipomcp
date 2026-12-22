@@ -16,12 +16,13 @@ use std::rc::Rc;
 use indexmap::IndexMap;
 use rustc_hash::FxHashMap;
 
-use super::{bits, undecided, verdict, Atom, Item, Kind, Minds, Order, Verdict};
+use super::{bits, by_item, quantized, same, undecided, verdict, Atom, Item, Kind, Minds, Order, Verdict};
 use crate::belief::Error;
 use crate::exact::TIE_TOLERANCE;
 use crate::num::{argmax, argmin};
 
 /// The mass of one item at one history.
+#[derive(Clone)]
 pub struct Entry {
     pub item: u32,
     /// Only at the root: how many own steps ago the mass waits; 0 is now.
@@ -48,17 +49,20 @@ type Flow = Vec<Option<(f64, Vec<(u32, Box<[f64]>)>)>>;
 pub const NOW: usize = 0;
 
 /// The return of the lower policy from one state after one joint action, against the worst that the other does later: the part behind each
-/// own observation, as (history, its policy when the part was computed, part).
+/// own observation, as (observation, the policy of the history behind it when the part was computed, part).
 type Parts = Vec<(u32, u32, f64)>;
 
+/// What a history is, whatever its scale: the steps to go and (item, state, weight).
+type Key = (usize, Box<[(u32, u32, u64)]>);
+
 /// One own action at one history.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Act {
     pub opened: bool,
     /// The expected reward of the mass that went on.
     pub reward: f64,
-    /// (own observation, history).
-    pub kids: Vec<(u32, u32)>,
+    /// (own observation, history, the mass here for a mass of 1 there): every history has a scale of its own.
+    pub kids: Vec<(u32, u32, f64)>,
     /// By (state, the other's action now).
     returns: FxHashMap<(u32, usize), Parts>,
     /// Lower and upper value of the mass that went on.
@@ -67,11 +71,14 @@ pub struct Act {
     wide: Option<(f64, Work)>,
 }
 
+#[derive(Clone)]
 pub struct Node {
     /// Steps to go.
     pub r: usize,
-    pub parent: u32,
-    pub by: usize,
+    /// The ways to this history: (history, its action), one for each observation that leads here.
+    pub above: Vec<(u32, usize)>,
+    /// All mass that has come here: its key, its atoms scaled to total 1, and their total.
+    whole: Option<Box<(Key, Vec<Atom>, f64)>>,
     pub entries: Vec<Entry>,
     at: FxHashMap<u32, u32>,
     pub acts: Vec<Act>,
@@ -80,7 +87,7 @@ pub struct Node {
     /// The first action of the lower policy, and the action with the largest upper value.
     pub act_lo: usize,
     pub act_up: usize,
-    /// Counts the changes of the lower policy from here on.
+    /// The name of the lower policy from here on; a changed one gets a new name.
     policy: u32,
     /// Own actions whose interval must be computed again; whose entries need the policy's return again; whose policy changed below.
     dirty: u32,
@@ -107,9 +114,14 @@ pub struct Tree {
     touched: Vec<u64>,
     fresh: Vec<u64>,
     pub nodes: Vec<Node>,
+    /// With `Config::merge`: the histories by what they are.
+    index: FxHashMap<Key, u32>,
+    /// The names given to policies so far.
+    policies: u32,
     /// The items that are not settled yet: the version of each that the bounds use, and the histories where it waits.
     places: IndexMap<u32, (u32, Vec<u32>)>,
-    heap: BinaryHeap<u32>,
+    /// The histories to bring up to date, by their depth: the deepest first.
+    heap: BinaryHeap<(usize, u32)>,
     epoch: u64,
     /// `[x * n + b]`: the largest proven lower bound so far on value(x) - value(b) at the root.
     pub margin: Vec<f64>,
@@ -132,7 +144,8 @@ pub enum Work {
 /// What is open in a plan, with its width.
 #[derive(Default)]
 struct Open {
-    own: Vec<(f64, u32, usize)>,
+    /// Settled mass that waits, by (history, action).
+    own: IndexMap<(u32, usize), f64>,
     /// (width, the action of the item that would hurt most at its widest place, the width there).
     items: IndexMap<u32, (f64, usize, f64)>,
     looks: u64,
@@ -202,7 +215,7 @@ impl Minds {
     pub fn plant(&mut self, agent: usize, level: usize, mass: Vec<(u32, Vec<(u32, f64)>)>) -> Result<Tree, Error> {
         let mut t = self.sprout(agent, level, Vec::new());
         for (item, mass) in mass {
-            self.arrive(&mut t, 0, item, mass);
+            self.arrive(&mut t, 0, item, mass)?;
         }
         t.arrived = 1.0;
         self.settle(&mut t)?;
@@ -213,7 +226,7 @@ impl Minds {
     pub fn plant_later(&mut self, agent: usize, level: usize, past: Vec<(usize, u32)>, mass: Vec<(usize, u32, Vec<(u32, f64)>)>) -> Result<Tree, Error> {
         let mut t = self.sprout(agent, level, past);
         for (since, item, mass) in mass {
-            self.arrive_at(&mut t, since, item, mass);
+            self.arrive_at(&mut t, since, item, mass)?;
         }
         self.settle(&mut t)?;
         Ok(t)
@@ -232,6 +245,8 @@ impl Minds {
             touched: vec![1; n],
             fresh: vec![0; n * n],
             nodes: Vec::new(),
+            index: FxHashMap::default(),
+            policies: 0,
             places: IndexMap::new(),
             heap: BinaryHeap::new(),
             epoch: self.epoch,
@@ -239,7 +254,7 @@ impl Minds {
             latest: vec![f64::NEG_INFINITY; n * n],
             verdict: Verdict { possible: (1 << n) - 1, certain: 0 },
         };
-        self.new_node(&mut t, self.horizon, u32::MAX, 0);
+        self.new_node(&mut t, self.horizon, Vec::new());
         self.counts.nodes[level] += 1;
         t
     }
@@ -247,7 +262,8 @@ impl Minds {
     // ------------------------------------------------------------ the past
 
     /// New mass of one item, `since` own steps ago.
-    fn arrive_at(&mut self, t: &mut Tree, since: usize, item: u32, mass: Vec<(u32, f64)>) {
+    fn arrive_at(&mut self, t: &mut Tree, since: usize, item: u32, mass: Vec<(u32, f64)>) -> Result<(), Error> {
+        self.meet(item)?;
         if since == NOW {
             t.arrived += mass.iter().map(|x| x.1).sum::<f64>();
             return self.arrive(t, 0, item, mass);
@@ -282,6 +298,7 @@ impl Minds {
             }
         }
         Self::mark(t, 0, (1 << n) - 1);
+        Ok(())
     }
 
     /// From state `s`, `since` steps ago, by what the other did then: a bound on the return of own action `x` now less that of `b`, times the
@@ -414,7 +431,7 @@ impl Minds {
                 }
             }
             for (next, mass) in after {
-                self.arrive_at(t, since - 1, next, merged(mass, Vec::new()));
+                self.arrive_at(t, since - 1, next, merged(mass, Vec::new()))?;
             }
             Self::mark(t, 0, (1 << self.side[t.agent].n) - 1);
         }
@@ -431,12 +448,13 @@ impl Minds {
 
     // ------------------------------------------------------------ the tree
 
-    fn new_node(&mut self, t: &mut Tree, r: usize, parent: u32, by: usize) -> u32 {
+    fn new_node(&mut self, t: &mut Tree, r: usize, above: Vec<(u32, usize)>) -> u32 {
         let n = self.side[t.agent].n;
+        t.policies += 1;
         t.nodes.push(Node {
             r,
-            parent,
-            by,
+            above,
+            whole: None,
             entries: Vec::new(),
             at: FxHashMap::default(),
             acts: (0..n).map(|_| Act::default()).collect(),
@@ -444,7 +462,7 @@ impl Minds {
             up: vec![0.0; n],
             act_lo: 0,
             act_up: 0,
-            policy: 0,
+            policy: t.policies,
             dirty: 0,
             renew: 0,
             moved: 0,
@@ -454,15 +472,17 @@ impl Minds {
     }
 
     fn mark(t: &mut Tree, n: u32, actions: u32) {
+        let depth = t.nodes[0].r - t.nodes[n as usize].r;
         let node = &mut t.nodes[n as usize];
         if node.dirty == 0 {
-            t.heap.push(n);
+            t.heap.push((depth, n));
         }
         node.dirty |= actions;
     }
 
     /// New mass of one item at a history.
-    fn arrive(&mut self, t: &mut Tree, n: u32, item: u32, mass: Vec<(u32, f64)>) {
+    fn arrive(&mut self, t: &mut Tree, n: u32, item: u32, mass: Vec<(u32, f64)>) -> Result<(), Error> {
+        self.meet(item)?;
         let (done, version, level) = (self.items[item as usize].done, self.items[item as usize].version, self.items[item as usize].level);
         let side = &mut self.side[t.agent];
         let (own, others) = (side.n, side.others);
@@ -509,6 +529,7 @@ impl Minds {
         let opened = (0..own).filter(|&a| t.nodes[n as usize].acts[a].opened).fold(0, |m, a| m | 1 << a);
         t.nodes[n as usize].renew |= opened;
         Self::mark(t, n, (1 << own) - 1);
+        Ok(())
     }
 
     /// The settled mass that waits at history `n` goes on through own action `a`.
@@ -548,25 +569,19 @@ impl Minds {
             t.nodes[n as usize].entries[e].passed |= 1 << a;
         }
         flat.sort_by_key(|x| (x.0, x.1, x.2));
-        for group in flat.chunk_by(|x, y| (x.0, x.1) == (y.0, y.1)) {
-            let mut mass: Vec<(u32, f64)> = Vec::with_capacity(group.len());
-            for &(_, _, s, w) in group {
-                match mass.last_mut() {
-                    Some(last) if last.0 == s => last.1 += w,
-                    _ => mass.push((s, w)),
+        for behind in flat.chunk_by(|x, y| x.0 == y.0) {
+            let mut arriving: Vec<(u32, Vec<(u32, f64)>)> = Vec::new();
+            for group in behind.chunk_by(|x, y| x.1 == y.1) {
+                let mut mass: Vec<(u32, f64)> = Vec::with_capacity(group.len());
+                for &(_, _, s, w) in group {
+                    match mass.last_mut() {
+                        Some(last) if last.0 == s => last.1 += w,
+                        _ => mass.push((s, w)),
+                    }
                 }
+                arriving.push((group[0].1, mass));
             }
-            let (o, item) = (group[0].0, group[0].1);
-            let kid = match t.nodes[n as usize].acts[a].kids.iter().find(|k| k.0 == o) {
-                Some(k) => k.1,
-                None => {
-                    let kid = self.new_node(t, r - 1, n, a);
-                    t.nodes[n as usize].acts[a].kids.push((o, kid));
-                    kid
-                }
-            };
-            self.counts.nodes[t.level] += t.nodes[kid as usize].entries.is_empty() as u64;
-            self.arrive(t, kid, item, mass);
+            self.deliver(t, n, a, behind[0].0, arriving)?;
         }
         let node = &mut t.nodes[n as usize];
         node.acts[a].reward += reward;
@@ -578,6 +593,109 @@ impl Minds {
         }
         Self::mark(t, n, 1 << a);
         Ok(())
+    }
+
+    /// New mass, by item, comes to the history behind own action `a` at history `n` and observation `o`. If all mass there is then that of a
+    /// history known already, up to a factor, the way leads to that one from now on.
+    fn deliver(&mut self, t: &mut Tree, n: u32, a: usize, o: u32, mut arriving: Vec<(u32, Vec<(u32, f64)>)>) -> Result<(), Error> {
+        let way = t.nodes[n as usize].acts[a].kids.iter().position(|k| k.0 == o);
+        let (old, factor) = way.map_or((None, 1.0), |k| (Some(t.nodes[n as usize].acts[a].kids[k].1), t.nodes[n as usize].acts[a].kids[k].2));
+        arriving.iter_mut().flat_map(|x| x.1.iter_mut()).for_each(|x| x.1 /= factor);
+        let mut whole = None;
+        if self.config.merge {
+            let mut atoms: Vec<Atom> = arriving.iter().flat_map(|(item, mass)| mass.iter().map(|&(s, w)| (s, *item, w))).collect();
+            atoms.extend(old.iter().flat_map(|&kid| t.nodes[kid as usize].entries.iter()).flat_map(|e| e.mass.iter().map(|&(s, w)| (s, e.item, w))));
+            let total: f64 = atoms.iter().map(|x| x.2).sum();
+            let flat = by_item(atoms).0;
+            let key: Key = (t.nodes[n as usize].r - 1, flat.iter().map(|&(s, m, w)| (m, s, quantized(w))).collect());
+            if let Some(&known) = t.index.get(&key) {
+                let there = t.nodes[known as usize].whole.as_ref().expect("a history in the index");
+                if same(&there.1, &flat) {
+                    let new = (o, known, factor * total / there.2);
+                    match way {
+                        Some(k) => t.nodes[n as usize].acts[a].kids[k] = new,
+                        None => t.nodes[n as usize].acts[a].kids.push(new),
+                    }
+                    if old != Some(known) {
+                        t.nodes[known as usize].above.push((n, a));
+                        if let Some(old) = old {
+                            Self::leave(t, old, (n, a));
+                        }
+                        // Another policy than before is used there.
+                        let node = &mut t.nodes[n as usize];
+                        node.renew |= 1 << a;
+                        node.moved |= 1 << a;
+                    }
+                    return Ok(());
+                }
+            }
+            whole = Some(Box::new((key, flat, total)));
+        }
+        let kid = match old {
+            // The mass comes by one of several ways: this one leads to a history of its own from now on.
+            Some(kid) if t.nodes[kid as usize].above.len() > 1 => self.split(t, kid, (n, a), way.unwrap()),
+            Some(kid) => kid,
+            None => {
+                let kid = self.new_node(t, t.nodes[n as usize].r - 1, vec![(n, a)]);
+                t.nodes[n as usize].acts[a].kids.push((o, kid, 1.0));
+                kid
+            }
+        };
+        self.counts.nodes[t.level] += (t.nodes[kid as usize].entries.is_empty() || old.is_some_and(|x| x != kid)) as u64;
+        for (item, mass) in arriving {
+            self.arrive(t, kid, item, mass)?;
+        }
+        if let Some(whole) = whole {
+            Self::forget(t, kid);
+            t.index.entry(whole.0.clone()).or_insert(kid);
+            t.nodes[kid as usize].whole = Some(whole);
+        }
+        Ok(())
+    }
+
+    /// A copy of history `n` for the way `from`, whose kid number `k` it becomes.
+    fn split(&mut self, t: &mut Tree, n: u32, from: (u32, usize), k: usize) -> u32 {
+        let copy = t.nodes.len() as u32;
+        let mut node = t.nodes[n as usize].clone();
+        (node.above, node.whole, node.dirty) = (vec![from], None, 0);
+        for (a, act) in node.acts.iter().enumerate() {
+            act.kids.iter().for_each(|x| t.nodes[x.1 as usize].above.push((copy, a)));
+        }
+        for entry in &node.entries {
+            if let Some(place) = t.places.get_mut(&entry.item) {
+                place.1.push(copy);
+            }
+        }
+        t.nodes.push(node);
+        t.nodes[from.0 as usize].acts[from.1].kids[k].1 = copy;
+        Self::leave(t, n, from);
+        copy
+    }
+
+    /// One way to history `n` is gone. Without any the history is gone as well, and so are the ways that go on from it.
+    fn leave(t: &mut Tree, n: u32, from: (u32, usize)) {
+        let above = &mut t.nodes[n as usize].above;
+        above.swap_remove(above.iter().position(|x| *x == from).expect("a way to this history"));
+        if !above.is_empty() {
+            return;
+        }
+        Self::forget(t, n);
+        let node = &mut t.nodes[n as usize];
+        node.entries.clear();
+        node.at.clear();
+        let acts: Vec<Act> = node.acts.iter_mut().map(std::mem::take).collect();
+        for (a, act) in acts.iter().enumerate() {
+            act.kids.iter().for_each(|x| Self::leave(t, x.1, (n, a)));
+        }
+    }
+
+    /// Takes a history out of the index.
+    fn forget(t: &mut Tree, n: u32) {
+        if let Some(whole) = t.nodes[n as usize].whole.take()
+            && t.index.get(&whole.0) == Some(&n)
+        {
+            t.index.remove(&whole.0);
+        }
     }
 
     /// From state `s` at history `n`, the other playing `b` now: the return of the lower policy that begins with `a`, against the worst
@@ -594,12 +712,11 @@ impl Minds {
                 let mut parts: Parts = Vec::new();
                 for x in event.next.iter() {
                     for &(o, _) in x.own.iter() {
-                        let kid = match t.nodes[n as usize].acts[a].kids.iter().find(|k| k.0 == o) {
-                            Some(k) => k.1,
-                            None => self.blind(t, n, a, o, x.to),
-                        };
-                        if !parts.iter().any(|p| p.0 == kid) {
-                            parts.push((kid, u32::MAX, 0.0));
+                        if !t.nodes[n as usize].acts[a].kids.iter().any(|k| k.0 == o) {
+                            self.blind(t, n, a, o, x.to);
+                        }
+                        if !parts.iter().any(|p| p.0 == o) {
+                            parts.push((o, 0, 0.0));
                         }
                     }
                 }
@@ -607,15 +724,15 @@ impl Minds {
             }
         };
         for part in parts.iter_mut() {
-            let policy = t.nodes[part.0 as usize].policy;
+            let kid = t.nodes[n as usize].acts[a].kids.iter().find(|k| k.0 == part.0).expect("a history of this action").1;
+            let policy = t.nodes[kid as usize].policy;
             if part.1 == policy {
                 continue;
             }
-            let o = t.nodes[n as usize].acts[a].kids.iter().find(|k| k.1 == part.0).expect("a history of this action").0;
             let mut value = 0.0;
             for x in event.next.iter() {
-                for &(_, p) in x.own.iter().filter(|y| y.0 == o) {
-                    value += x.p * p * self.worst(t, part.0, x.to);
+                for &(_, p) in x.own.iter().filter(|y| y.0 == part.0) {
+                    value += x.p * p * self.worst(t, kid, x.to);
                     self.counts.vectors[t.level] += 1;
                 }
             }
@@ -644,14 +761,13 @@ impl Minds {
 
     /// An observation that only waiting mass can cause: what the agent does after it is fixed once for the history. Here it is the action
     /// whose repetition is best for the first state that asks.
-    fn blind(&mut self, t: &mut Tree, n: u32, a: usize, o: u32, s: u32) -> u32 {
+    fn blind(&mut self, t: &mut Tree, n: u32, a: usize, o: u32, s: u32) {
         let r = t.nodes[n as usize].r - 1;
-        let kid = self.new_node(t, r, n, a);
+        let kid = self.new_node(t, r, vec![(n, a)]);
         let side = &mut self.side[t.agent];
         let (others, pair) = (side.others, side.pair(r, s));
         t.nodes[kid as usize].act_lo = argmax((0..side.n).map(|x| worst_of(&pair.lo[x * others..(x + 1) * others]))).unwrap();
-        t.nodes[n as usize].acts[a].kids.push((o, kid));
-        kid
+        t.nodes[n as usize].acts[a].kids.push((o, kid, 1.0));
     }
 
     /// Brings every interval, the root's margins and the verdict up to date.
@@ -682,7 +798,7 @@ impl Minds {
             }
         }
         let mut changed = 0;
-        while let Some(n) = t.heap.pop() {
+        while let Some((_, n)) = t.heap.pop() {
             let node = &mut t.nodes[n as usize];
             let (dirty, renew, moved) = (std::mem::take(&mut node.dirty), std::mem::take(&mut node.renew), std::mem::take(&mut node.moved));
             if n == 0 {
@@ -702,18 +818,22 @@ impl Minds {
                 node.act_lo = best;
             }
             let other_policy = node.act_lo != before || moved >> node.act_lo & 1 == 1;
-            node.policy += other_policy as u32;
+            if other_policy {
+                t.policies += 1;
+                node.policy = t.policies;
+            }
             if n == 0 {
                 changed = dirty;
                 continue;
             }
-            let (parent, by) = (node.parent, node.by);
-            if other_policy {
-                let up = &mut t.nodes[parent as usize];
-                up.renew |= 1 << by;
-                up.moved |= 1 << by;
+            for (parent, by) in node.above.clone() {
+                if other_policy {
+                    let up = &mut t.nodes[parent as usize];
+                    up.renew |= 1 << by;
+                    up.moved |= 1 << by;
+                }
+                Self::mark(t, parent, 1 << by);
             }
-            Self::mark(t, parent, 1 << by);
         }
         if changed != 0 {
             t.now += 1;
@@ -798,8 +918,8 @@ impl Minds {
         }
         // By own observation: S and T.
         let mut below: IndexMap<u32, (Vec<f64>, Vec<f64>)> = IndexMap::new();
-        for &(o, kid) in &node.acts[a].kids {
-            let up = t.nodes[kid as usize].up.clone();
+        for &(o, kid, factor) in &node.acts[a].kids {
+            let up: Vec<f64> = t.nodes[kid as usize].up.iter().map(|u| factor * u).collect();
             below.insert(o, (up.clone(), up));
         }
         let mut whole = 0.0;
@@ -871,12 +991,12 @@ impl Minds {
         let act = &t.nodes[n as usize].acts[a];
         let mut went = (act.reward, act.reward);
         let (mut waiting, mut wide, mut looks) = (0.0, None, act.kids.len());
-        for &(_, kid) in &act.kids {
+        for &(_, kid, factor) in &act.kids {
             let kid = &t.nodes[kid as usize];
-            went.0 += gamma * kid.lo[kid.act_lo];
-            went.1 += gamma * kid.up[kid.act_up];
+            went.0 += gamma * factor * kid.lo[kid.act_lo];
+            went.1 += gamma * factor * kid.up[kid.act_up];
             if let Some((width, place)) = kid.acts[kid.act_up].wide {
-                widest(&mut wide, gamma * width, place);
+                widest(&mut wide, gamma * factor * width, place);
             }
         }
         let node = &mut t.nodes[n as usize];
@@ -974,32 +1094,53 @@ impl Minds {
         }
     }
 
+    /// The histories of the plan that begins with own action `a` at the root and goes on with the largest upper values, or with the lower
+    /// policy: each once and after all that lead to it, as (history, its action, the sum of the weights of the ways to it). A way has the
+    /// probability of its observations as its weight, times `gamma` for each step.
+    pub fn plan(t: &Tree, a: usize, upper: bool, gamma: f64) -> Vec<(u32, usize, f64)> {
+        let mut out = vec![(0, a, 1.0)];
+        let mut at: FxHashMap<u32, usize> = FxHashMap::default();
+        let mut k = 0;
+        while k < out.len() {
+            let (n, a, weight) = out[k];
+            for &(_, kid, factor) in &t.nodes[n as usize].acts[a].kids {
+                let below = &t.nodes[kid as usize];
+                if below.entries.is_empty() {
+                    continue;
+                }
+                let i = *at.entry(kid).or_insert_with(|| {
+                    out.push((kid, if upper { below.act_up } else { below.act_lo }, 0.0));
+                    out.len() - 1
+                });
+                out[i].2 += weight * gamma * factor;
+            }
+            k += 1;
+        }
+        out
+    }
+
     /// The parts of the present plan below own action `a` that are still open: settled mass that waits, and items that are not settled.
-    fn walk(&self, t: &Tree, n: u32, a: usize, weight: f64, rival: bool, open: &mut Open) {
+    fn walk(&self, t: &Tree, a: usize, rival: bool, open: &mut Open) {
         let others = self.side[t.agent].others;
-        let node = &t.nodes[n as usize];
-        let mut waiting = 0.0;
-        for entry in &node.entries {
-            if entry.passed >> a & 1 == 1 || entry.since > NOW {
-                continue;
+        for (n, a, weight) in Self::plan(t, a, true, self.gamma) {
+            let node = &t.nodes[n as usize];
+            let mut waiting = 0.0;
+            for entry in &node.entries {
+                if entry.passed >> a & 1 == 1 || entry.since > NOW {
+                    continue;
+                }
+                open.looks += 2 * others as u64;
+                let item = &self.items[entry.item as usize];
+                let (l, u) = (&entry.lo[a * others..(a + 1) * others], &entry.up[a * others..(a + 1) * others]);
+                if item.done {
+                    waiting += mean(u, item.possible) - mean(l, item.possible);
+                } else if n > 0 {
+                    let threat = if rival { worst_action(|b| -u[b], item) } else { worst_action(|b| l[b], item) };
+                    open.item(entry.item, weight * (extremes(|b| u[b], item).1 - extremes(|b| l[b], item).0), threat);
+                }
             }
-            open.looks += 2 * others as u64;
-            let item = &self.items[entry.item as usize];
-            let (l, u) = (&entry.lo[a * others..(a + 1) * others], &entry.up[a * others..(a + 1) * others]);
-            if item.done {
-                waiting += mean(u, item.possible) - mean(l, item.possible);
-            } else if n > 0 {
-                let threat = if rival { worst_action(|b| -u[b], item) } else { worst_action(|b| l[b], item) };
-                open.item(entry.item, weight * (extremes(|b| u[b], item).1 - extremes(|b| l[b], item).0), threat);
-            }
-        }
-        if waiting > 0.0 && node.r > 1 {
-            open.own.push((weight * waiting, n, a));
-        }
-        for &(_, kid) in &node.acts[a].kids {
-            let below = &t.nodes[kid as usize];
-            if !below.entries.is_empty() {
-                self.walk(t, kid, below.act_up, weight * self.gamma, rival, open);
+            if waiting > 0.0 && node.r > 1 {
+                *open.own.entry((n, a)).or_insert(0.0) += weight * waiting;
             }
         }
     }
@@ -1023,9 +1164,9 @@ impl Minds {
             open.item(entry.item, width, threat);
             open.looks += 2 * others as u64;
         }
-        self.walk(t, 0, x, 1.0, false, &mut open);
+        self.walk(t, x, false, &mut open);
         if let Some(b) = b {
-            self.walk(t, 0, b, 1.0, true, &mut open);
+            self.walk(t, b, true, &mut open);
         }
         open
     }
@@ -1100,12 +1241,12 @@ impl Minds {
             }
             let open = self.open_parts(t, x, b);
             self.counts.looks[t.level] += open.looks;
-            let own = argmax(open.own.iter().map(|o| o.0)).map(|k| open.own[k]).filter(|o| o.0 > narrow);
+            let own = argmax(open.own.values().copied()).map(|k| open.own.get_index(k).unwrap()).filter(|o| *o.1 > narrow);
             let item = argmax(open.items.values().map(|m| m.0)).map(|k| open.items.get_index(k).unwrap()).filter(|m| m.1.0 > narrow);
             match (own, item) {
                 (None, None) => continue,
-                (Some(own), None) => return vec![Work::Own(own.1, own.2)],
-                (Some(own), Some(item)) if self.config.own_first || own.0 >= item.1.0 => return vec![Work::Own(own.1, own.2)],
+                (Some((&(n, a), _)), None) => return vec![Work::Own(n, a)],
+                (Some((&(n, a), &width)), Some(item)) if self.config.own_first || width >= item.1.0 => return vec![Work::Own(n, a)],
                 (_, Some(item)) if self.config.half => {
                     return open.items.iter().filter(|m| m.1.0 >= 0.5 * item.1.0).map(|(&x, m)| Work::Item(x, m.1)).collect();
                 }
@@ -1135,15 +1276,15 @@ impl Minds {
         if waiting > best && node.r > 1 {
             (best, work) = (waiting, Some(Work::Own(n, a)));
         }
-        for &(_, kid) in &node.acts[a].kids {
-            let below = &t.nodes[kid as usize];
-            let width = weight * self.gamma * (below.up[below.act_up] - below.lo[below.act_lo]);
+        for &(_, kid, factor) in &node.acts[a].kids {
+            let (below, weight) = (&t.nodes[kid as usize], weight * self.gamma * factor);
+            let width = weight * (below.up[below.act_up] - below.lo[below.act_lo]);
             if width > best {
-                (best, down) = (width, Some(kid));
+                (best, down) = (width, Some((kid, weight)));
             }
         }
         match down {
-            Some(kid) => self.follow(t, kid, t.nodes[kid as usize].act_up, weight * self.gamma, narrow).or(work),
+            Some((kid, weight)) => self.follow(t, kid, t.nodes[kid as usize].act_up, weight, narrow).or(work),
             None => work,
         }
     }
@@ -1151,18 +1292,14 @@ impl Minds {
     /// Before an item is worked on: the places of these plans where its mass waits and was not carried on yet.
     fn unseen(&self, t: &Tree, x: u32, plans: &[(usize, Option<usize>)]) -> Vec<Work> {
         let mut out = Vec::new();
-        let mut stack: Vec<(u32, usize)> = plans.iter().flat_map(|p| [Some(p.0), p.1]).flatten().map(|a| (0, a)).collect();
-        while let Some((n, a)) = stack.pop() {
+        for (n, a, _) in plans.iter().flat_map(|p| [Some(p.0), p.1]).flatten().flat_map(|a| Self::plan(t, a, true, 1.0)) {
             let node = &t.nodes[n as usize];
-            if node.r == 1 {
-                continue;
-            }
             for (e, entry) in node.entries.iter().enumerate() {
-                if entry.item == x && entry.since == NOW && entry.passed >> a & 1 == 0 && entry.flows.get(a).is_none_or(|f| f.is_none()) {
+                let open = entry.item == x && entry.since == NOW && entry.passed >> a & 1 == 0 && entry.flows.get(a).is_none_or(|f| f.is_none());
+                if open && node.r > 1 && !out.contains(&Work::Flow(n, e, a)) {
                     out.push(Work::Flow(n, e, a));
                 }
             }
-            stack.extend(node.acts[a].kids.iter().filter(|k| !t.nodes[k.1 as usize].entries.is_empty()).map(|&(_, kid)| (kid, t.nodes[kid as usize].act_up)));
         }
         out
     }
@@ -1271,8 +1408,8 @@ impl Minds {
             t.nodes[0].entries.iter().filter(|e| e.passed >> a & 1 == 0).map(|e| (e.since + 1, e.item, e.mass.clone())).collect();
         let (agent, level) = (t.agent, t.level);
         let mut kids: Vec<(u32, Vec<Atom>)> = Vec::new();
-        for &(o, kid) in &t.nodes[0].acts[a].kids {
-            let atoms: Vec<Atom> = t.nodes[kid as usize].entries.iter().flat_map(|e| e.mass.iter().map(|&(s, w)| (s, e.item, w))).collect();
+        for &(o, kid, factor) in &t.nodes[0].acts[a].kids {
+            let atoms: Vec<Atom> = t.nodes[kid as usize].entries.iter().flat_map(|e| e.mass.iter().map(|&(s, w)| (s, e.item, w * factor))).collect();
             if !atoms.is_empty() {
                 kids.push((o, atoms));
             }

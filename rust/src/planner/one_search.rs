@@ -97,8 +97,12 @@ pub struct Config {
     pub branch: bool,
     /// The widest open part at one place, not the sum over all places of a model in the plans.
     pub single: bool,
+    /// The control: every model of the other agent, at every level, is worked on until its set is known as soon as the search meets it.
+    pub settle_first: bool,
     /// Models of level 1 share one graph of beliefs.
     pub share: bool,
+    /// Histories of one search with the same steps to go and the same mass up to a factor, waiting mass included, are one history.
+    pub merge: bool,
     /// In that graph an update that is known is applied at every point of its belief, whether a search goes there or not.
     pub reuse: bool,
     /// An open item is charged with the actions already proven best among those that it plays.
@@ -123,7 +127,9 @@ impl Default for Config {
             own_first: false,
             branch: false,
             single: false,
+            settle_first: false,
             share: true,
+            merge: false,
             reuse: false,
             proven: false,
             joint: false,
@@ -238,8 +244,8 @@ impl Minds {
     pub fn new(physics: &Rc<dyn Physics>, horizon: usize, gamma: f64, config: Config) -> Minds {
         let bounds = [physics.reward_bounds(0), physics.reward_bounds(1)];
         let largest = bounds.map(|b| (0..horizon).fold(0.0, |x, _| 1.0 + gamma * x) * max(b.0.abs(), b.1.abs()));
-        // Rounding, and the return that a belief can lose by being merged with its equal.
-        let rounding = [0, 1].map(|k| rounding_allowance(bounds[k], gamma, horizon) + SAME * largest[k]);
+        // Rounding, and the return that a belief can lose by being merged with its equal, at every step.
+        let rounding = [0, 1].map(|k| rounding_allowance(bounds[k], gamma, horizon) + horizon as f64 * SAME * largest[k]);
         let mut minds = Minds {
             horizon,
             gamma,
@@ -340,7 +346,7 @@ impl Minds {
         let key: Box<[(u32, u32, u64)]> = flat.iter().map(|&(s, m, w)| (s, m, quantized(w))).collect();
         if let Some(found) = self.trees.get(&(agent, level, key.clone())) {
             for (item, atoms) in found {
-                if atoms.iter().zip(&flat).map(|(x, y)| (x.2 - y.2).abs()).sum::<f64>() <= SAME {
+                if same(atoms, &flat) {
                     return Ok(*item);
                 }
             }
@@ -424,6 +430,11 @@ impl Minds {
         Ok(())
     }
 
+    /// The mass of an item comes to a history.
+    fn meet(&mut self, x: u32) -> Result<(), Error> {
+        if self.config.settle_first { self.close(x) } else { Ok(()) }
+    }
+
     /// The item after its own action and private observation.
     pub fn advance(&mut self, x: u32, action: usize, observation: u32) -> Result<u32, Error> {
         if let Some(&next) = self.items[x as usize].next.get(&(action, observation)) {
@@ -446,6 +457,11 @@ impl Minds {
             Error::Unsupported(format!("A model of level {level} meets an observation that it holds impossible after action {action}"))
         })
     }
+}
+
+/// Whether two lists of merged atoms of total 1 are the same belief.
+fn same(x: &[Atom], y: &[Atom]) -> bool {
+    x.len() == y.len() && x.iter().zip(y).all(|(x, y)| (x.0, x.1) == (y.0, y.1)) && x.iter().zip(y).map(|(x, y)| (x.2 - y.2).abs()).sum::<f64>() <= SAME
 }
 
 /// Atoms merged, scaled to total 1 and sorted by (item, state); the same as one mass over states for each item.

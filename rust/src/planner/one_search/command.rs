@@ -2,7 +2,7 @@
 //!
 //! - `--budget N`: stop after the first round at which the work reaches N products, and return the leader with its certified regret.
 //! - `--trace`: one line for the state before the first round and after every round, so that one run holds the whole curve.
-//! - `--top pair|upper|both`, `--inside RULE,...` (levels 1, 2, ...; also `threat`), `--half`, `--own-first`, `--branch`, `--no-share`, `--reuse`,
+//! - `--top pair|upper|both`, `--inside RULE,...` (levels 1, 2, ...; also `threat`), `--half`, `--own-first`, `--branch`, `--settle`, `--no-share`, `--merge`, `--reuse`,
 //!   `--proven`, `--single`, `--joint`, `--open-past`, `--set`: see `Config`.
 //! - `--from-start`: the search begins at the start of the game and also does the work of agent i's own updates; `past_work` is the part of
 //!   the work that was done before the first round of the decision.
@@ -89,6 +89,7 @@ fn config(args: &Args) -> Result<Config, String> {
     }
     (c.half, c.own_first, c.branch, c.set) = (args.has("half"), args.has("own-first"), args.has("branch"), args.has("set"));
     (c.share, c.reuse, c.proven, c.single) = (!args.has("no-share"), args.has("reuse"), args.has("proven"), args.has("single"));
+    (c.settle_first, c.merge) = (args.has("settle"), args.has("merge"));
     (c.joint, c.open_past) = (args.has("joint"), args.has("open-past"));
     Ok(c)
 }
@@ -135,25 +136,22 @@ impl Minds {
         let models = self.items.iter().filter(|x| x.level + 1 == t.level && x.agent != t.agent && !x.done);
         let (open, free) = models.fold((0, 0), |(open, free), x| (open + 1, free + (x.possible == all) as u64));
         let mut by_step = vec![[0.0; 2]; self.horizon];
-        let mut histories = vec![(0, 0)];
         let (leader, whole) = (self.standing(t).0, self.reach(t).1);
-        while let Some((n, step)) = histories.pop() {
+        for (n, _, weight) in Self::plan(t, leader, false, 1.0) {
             let node = &t.nodes[n as usize];
-            let a = if n == 0 { leader } else { node.act_lo };
             for entry in &node.entries {
                 let item = &self.items[entry.item as usize];
                 if !item.done {
                     // Of mass that waits in the past at most what the agent's observations since can leave of it.
                     let mass = if entry.since == NOW { entry.mass.iter().map(|x| x.1).sum() } else { bits(item.possible).map(|k| entry.up[k]).fold(0.0, max) };
-                    let mass: f64 = mass / whole;
+                    let mass: f64 = weight * mass / whole;
                     // What is open at one step stays open at all later ones.
-                    for later in &mut by_step[step..] {
+                    for later in &mut by_step[self.horizon - node.r..] {
                         later[0] += mass;
                         later[1] += if item.possible == all { mass } else { 0.0 };
                     }
                 }
             }
-            histories.extend(node.acts[a].kids.iter().map(|&(_, kid)| (kid, step + 1)));
         }
         let column = |k: usize| by_step.iter().map(|x| x[k]).collect::<Vec<f64>>();
         json!({"models": open, "free_models": free, "probability_by_step": column(0), "free_probability_by_step": column(1)})
@@ -231,7 +229,7 @@ fn search(problem: &Problem, model: &Model, args: &Args) -> Result<Map<String, J
     let inside: Vec<&str> = config.inside[1..problem.level.max(2)].iter().map(|&o| name(o)).collect();
     row.insert(
         "options".into(),
-        json!({"top": name(config.top), "inside": inside, "half": config.half, "own_first": config.own_first, "branch": config.branch, "share": config.share, "reuse": config.reuse, "proven": config.proven, "single": config.single, "joint": config.joint, "open_past": config.open_past, "set": config.set}),
+        json!({"top": name(config.top), "inside": inside, "half": config.half, "own_first": config.own_first, "branch": config.branch, "settle": config.settle_first, "share": config.share, "merge": config.merge, "reuse": config.reuse, "proven": config.proven, "single": config.single, "joint": config.joint, "open_past": config.open_past, "set": config.set}),
     );
     let searching = if clock { cpu_seconds() } else { 0.0 };
     let mut minds = Minds::new(&physics, problem.horizon, GAMMA, config);
