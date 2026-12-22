@@ -3,6 +3,8 @@
 //!
 //! `ONE_SEARCH_CHECK="DOMAIN LEVEL HORIZON STEPS SEEDS;..."` (SEEDS as FIRST-LAST) runs other problems with `cargo test ... more_problems`.
 
+use std::collections::HashSet;
+
 use super::command::{known_digests, refuse_known};
 use super::*;
 use crate::num::argmax;
@@ -419,12 +421,18 @@ fn settings() -> Vec<Config> {
     out
 }
 
-fn examine_all(domain: &str, level: usize, horizon: usize, steps: usize, seeds: impl Iterator<Item = u64>) -> (u64, u64, Vec<String>) {
+/// `met`: the problems so far, since two seeds may lead to the same one. Those of the list `ONE_SEARCH_KNOWN` are left out.
+fn examine_all(domain: &str, level: usize, horizon: usize, steps: usize, seeds: impl Iterator<Item = u64>, met: &mut HashSet<String>) -> (u64, u64, Vec<String>) {
     let (settings, mut problems, mut rounds, mut wrong) = (settings(), 0, 0, Vec::new());
+    let known = std::env::var("ONE_SEARCH_KNOWN").map_or(HashSet::new(), |x| known_digests(&std::fs::read_to_string(x).unwrap()).unwrap());
     for seed in seeds {
         belief::reset();
         let physics = physics_of(domain, seed);
         let Some(case) = played(&physics, level, horizon, steps, seed) else { continue };
+        let digest = belief::digest_of(case.model.belief.as_ref().unwrap()).to_string();
+        if known.contains(&digest) || !met.insert(format!("{} {level} {horizon} {digest}", physics.name())) {
+            continue;
+        }
         // From level 3 on a model may meet an observation that it holds impossible: then the exact solver has no value either.
         if let Err(Error::Unsupported(_)) = Exact::new(physics.clone(), horizon, GAMMA, REFERENCE_BRANCHES, usize::MAX).q_values(&case.model, horizon) {
             assert!(level > 2, "{domain} level {level} seed {seed}: no exact value");
@@ -450,13 +458,13 @@ fn examine_all(domain: &str, level: usize, horizon: usize, steps: usize, seeds: 
 fn run_lines(lines: &[&str]) {
     let lines: Vec<String> = lines.iter().map(|x| x.to_string()).collect();
     let run = move || {
-        let (mut all, mut all_rounds, mut all_wrong) = (0, 0, Vec::new());
+        let (mut all, mut all_rounds, mut all_wrong, mut met) = (0, 0, Vec::new(), HashSet::new());
         for line in &lines {
             let words: Vec<&str> = line.split_whitespace().collect();
             let number = |k: usize| words[k].parse::<usize>().unwrap();
             let (first, last) = words[4].split_once('-').unwrap();
             let seeds = first.parse::<u64>().unwrap()..=last.parse::<u64>().unwrap();
-            let (problems, rounds, wrong) = examine_all(words[0], number(1), number(2), number(3), seeds);
+            let (problems, rounds, wrong) = examine_all(words[0], number(1), number(2), number(3), seeds, &mut met);
             println!("{line}: {problems} problems, {rounds} rounds checked, {} wrong", wrong.len());
             for text in wrong.iter().take(3) {
                 println!("  WRONG {}", text.chars().take(600).collect::<String>());
