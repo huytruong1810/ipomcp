@@ -101,8 +101,9 @@ pub struct Config {
     pub single: bool,
     /// The control: every model of the other agent, at every level, is worked on until its set is known as soon as the search meets it.
     pub settle_first: bool,
-    /// A model that is met is not looked at: until the first step of work on it every action is possible for it, and none of its tables is read.
-    pub late: bool,
+    /// A model is looked at as soon as it is met. Else every action is possible for it until the first step of work on it, and none of its tables
+    /// is read before.
+    pub eager: bool,
     /// Models of level 1 share one graph of beliefs.
     pub share: bool,
     /// Histories of one search with the same steps to go and the same mass up to a factor, waiting mass included, are one history.
@@ -134,7 +135,7 @@ impl Default for Config {
             branch: false,
             single: false,
             settle_first: false,
-            late: false,
+            eager: false,
             share: true,
             shared: false,
             merge: true,
@@ -241,7 +242,7 @@ enum Kind {
     Point { belief: u32, point: u32 },
     /// A model of level 2 and above: a search of its own over its histories. None while that search runs.
     Tree(Option<Box<Tree>>),
-    /// With `Config::late`: a model that nobody has looked at.
+    /// A model that nobody has looked at.
     Met(Met),
 }
 
@@ -433,7 +434,7 @@ impl Minds {
 
     /// Whether the models of an agent are looked at only when there is work to do on them. One with a single action is settled when it is met.
     fn puts_off(&self, agent: usize) -> bool {
-        self.config.late && self.side[agent].n > 1
+        !self.config.eager && self.side[agent].n > 1
     }
 
     /// A model that is met and not looked at: every action is possible for it.

@@ -415,7 +415,7 @@ fn examine_with(physics: &Rc<dyn Physics>, horizon: usize, case: &Case, config: 
         // Whatever was not looked at may still do everything.
         let unseen = minds.items.iter().filter(|x| x.level == level && matches!(x.kind, Kind::Met(_)));
         let (count, untouched) = unseen.fold((0, true), |(k, all), x| (k + 1, all && x.version == 0 && x.possible.count_ones() as usize == minds.side[x.agent].n));
-        if !untouched || count + minds.counts.looked[level] != minds.counts.met[level] || (count > 0 && !config.late) {
+        if !untouched || count + minds.counts.looked[level] != minds.counts.met[level] || (count > 0 && config.eager) {
             return Err(format!("level {level}: {count} models were not looked at, {} were, {} were met", minds.counts.looked[level], minds.counts.met[level]));
         }
     }
@@ -450,7 +450,7 @@ fn settings() -> Vec<Config> {
                 branch: (k + 2 * j) % 4 == 3,
                 single: (2 * k + j) % 4 == 1,
                 settle_first: k == 2 && j == 2,
-                late: (k + j) % 2 == 1 || k == 1,
+                eager: (k + j) % 2 == 0 && k != 1,
                 share: k != 2 || j == 0,
                 shared: (k != 2 || j == 0) && (k + j) % 2 == 0,
                 merge: j != k,
@@ -487,11 +487,11 @@ fn examine_all(domain: &str, level: usize, horizon: usize, steps: usize, seeds: 
         let other = &settings[1 + (seed as usize + steps + level) % (settings.len() - 1)];
         let open = Config { open_past: true, ..settings[(seed as usize + 2 * steps + level) % settings.len()].clone() };
         // The control in its strongest form.
-        let control = Config { settle_first: true, shared: true, late: seed % 2 == 0, ..Config::default() };
-        // Models that nobody looks at before there is work to do on them: from i's belief, and with one of the settings and the past open.
-        let late = Config { late: true, ..Config::default() };
-        let open_late = Config { late: !open.late, ..open.clone() };
-        for (config, from_start) in [(&settings[0], false), (other, seed % 2 == 0), (&open, true), (&open_late, true), (&control, false), (&late, seed % 3 == 0)] {
+        let control = Config { settle_first: true, shared: true, eager: seed % 2 == 0, ..Config::default() };
+        // Models that are looked at when they are met: from i's belief, and what the setting with the open past does not do in this.
+        let eager = Config { eager: true, ..Config::default() };
+        let other_look = Config { eager: !open.eager, ..open.clone() };
+        for (config, from_start) in [(&settings[0], false), (other, seed % 2 == 0), (&open, true), (&other_look, true), (&control, false), (&eager, seed % 3 == 0)] {
             match examine(&physics, horizon, &case, config, from_start) {
                 Ok(checked) => rounds += checked,
                 Err(text) => wrong.push(format!("{domain} level {level} H {horizon} steps {steps} seed {seed} from start {from_start} {config:?}: {text}")),
@@ -609,11 +609,11 @@ fn two_forms_of_the_verdict() {
     assert!(kinds.iter().all(|&k| k > 10_000), "{kinds:?}");
 }
 
-/// The default from i's exact belief: its counts as they are without the order of the work in an open past (`Minds::past_first`). (Work, rounds,
-/// histories, models worked on) by problem.
+/// From i's exact belief: the counts as they are without the order of the work in an open past (`Minds::past_first`), those with `Config::eager`
+/// from before the late look was the default. (Work, rounds, histories, models worked on) by problem.
 #[test]
 fn the_default_is_the_same_search_as_before() {
-    let mut found = Vec::new();
+    let mut found = [Vec::new(), Vec::new()];
     for (domain, level, horizon, steps) in
         [("tiger-joint-v1", 2, 3, 2), ("tiger-joint-v4", 2, 3, 3), ("tiger-joint-v2", 3, 2, 2), ("uav-v2", 2, 2, 2), ("uav-v3", 2, 3, 1), ("rc-cap4-v1", 2, 5, 2), ("pe-r23-v2", 2, 3, 2), ("wumpus3-v1", 2, 2, 1)]
     {
@@ -621,19 +621,26 @@ fn the_default_is_the_same_search_as_before() {
             belief::reset();
             let physics = variants::physics(domain).unwrap();
             let Some(case) = played(&physics, level, horizon, steps, seed) else { continue };
-            let mut minds = Minds::new(&physics, horizon, GAMMA, Config::default());
-            let mut tree = minds.root_of(&case.model).unwrap();
-            minds.run(&mut tree, u64::MAX, |_, _| ()).unwrap();
-            let sum = |x: &[u64; LEVELS]| x.iter().sum::<u64>();
-            found.push((minds.counts.work(), sum(&minds.counts.rounds), sum(&minds.counts.nodes), sum(&minds.counts.worked)));
+            for (eager, found) in [true, false].into_iter().zip(&mut found) {
+                let mut minds = Minds::new(&physics, horizon, GAMMA, Config { eager, ..Config::default() });
+                let mut tree = minds.root_of(&case.model).unwrap();
+                minds.run(&mut tree, u64::MAX, |_, _| ()).unwrap();
+                let sum = |x: &[u64; LEVELS]| x.iter().sum::<u64>();
+                found.push((minds.counts.work(), sum(&minds.counts.rounds), sum(&minds.counts.nodes), sum(&minds.counts.worked)));
+            }
         }
     }
-    let known = [
+    let eager = [
         [(774, 8, 18, 2), (774, 8, 18, 2), (774, 8, 18, 2), (39334, 3, 377, 0), (1200, 0, 26, 0), (1200, 0, 26, 0), (12020, 12, 72, 7), (1068, 0, 12, 0)],
         [(12020, 12, 72, 7), (7922, 40, 58, 5), (6778, 29, 50, 4), (1320, 0, 13, 0), (102428, 1010, 700, 32), (119634, 1234, 852, 41), (31485, 326, 221, 13), (1124, 32, 23, 6)],
         [(771, 18, 15, 3), (1124, 32, 23, 6), (2576, 1, 34, 0), (2576, 1, 34, 0), (2576, 1, 34, 0), (237776, 11, 20, 2), (78336, 0, 17, 0), (51636, 0, 9, 0)],
     ];
-    assert!(found == known.concat(), "{found:?}");
+    let late = [
+        [(1994, 17, 18, 3), (1994, 17, 18, 3), (702, 10, 12, 2), (34570, 64, 79, 5), (4862, 10, 11, 0), (4862, 10, 11, 0), (4298, 16, 33, 7), (108, 0, 1, 0)],
+        [(4298, 16, 33, 7), (8471, 74, 64, 5), (7601, 66, 59, 4), (1320, 12, 13, 0), (118489, 1214, 805, 39), (120561, 1286, 857, 41), (31203, 342, 216, 13), (1124, 38, 23, 6)],
+        [(731, 21, 14, 3), (1124, 38, 23, 6), (1184, 6, 7, 0), (1184, 6, 7, 0), (1184, 6, 7, 0), (207686, 14, 15, 2), (24000, 0, 1, 0), (3960, 0, 1, 0)],
+    ];
+    assert!(found == [eager.concat(), late.concat()], "{found:?}");
 }
 
 /// `--proof`: whatever the setting, a file comes out whose claim is right and whose parts fit together. Whether it proves the claim is for the second
