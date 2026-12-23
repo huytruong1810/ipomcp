@@ -9,7 +9,7 @@
 //!   `--reuse`, `--proven`, `--single`, `--joint`, `--open-past`, `--set`: see `Config`.
 //! - `--from-start`: the search begins at the start of the game and also does the work of agent i's own updates; `past_products` and
 //!   `past_work` are the parts done before the first round of the decision.
-//! - `--limit N`, `--memory-kib N`: give the decision up, anywhere inside a search, when the work and the making of the tables together reach N
+//! - `--limit N`, `--memory-kib N` (or `--memory N`): give the decision up, anywhere inside a search, when the work and the making of the tables together reach N
 //!   products, or the process this size. The row then says `proven: false` and holds the counts and the certified regret reached, null if the
 //!   decision itself had not begun.
 //! - `--replay search|exact|both`: the sets of best actions behind agent i's own updates come from this search (the default) or from the exact
@@ -19,9 +19,11 @@
 //! - `--sizes`: what the searches hold at the end, and the memory of the process then and at its largest.
 //! - `--batch`: the decision by whole models, in rounds (`batch.rs`). With it go `--settle`, `--settle-late`, `--every-level`, `--set`, `--no-share` and
 //!   `--shared`, and of the switches above all but `--sizes`; `--proof` not with `--every-level`. `--last N`: models of level 1 are looked up and solved by
-//!   `LevelOne`, which works out the last N of their steps once for all of them (not with `--no-share` and `--shared`). The search is given up as soon as its work reaches the
-//!   budget or a cap, anywhere inside a round, and what it returns then is the answer of the last pass. `--trace`: one line for the end of every round,
-//!   with the interval of each action's value and how the batch was chosen. `--widths`: the largest width of every model that was open in a round.
+//!   `LevelOne`, which works out the last N of their steps once for all of them (not with `--no-share` and `--shared`). `--share N` (for
+//!   `Config::part` = 1/N), `--paid`, `--on-the-way`, `--keep`: see `Config`. The search is given up as soon as its work reaches the budget or a cap,
+//!   anywhere inside a round, and what it returns then is the answer of the last pass. `--trace`: one line for the end of every round, with the interval
+//!   of each action's value, the models solved on the way, and how the batch was chosen. `--widths`: the largest width of every model that was open in a
+//!   round.
 //! - `--known FILE`: the beliefs that must not be run; the command refuses them. Only `--registered` lifts this.
 //! - `--clock`: CPU seconds in the row and in the trace. Without it no clock is read.
 
@@ -107,6 +109,13 @@ fn config(args: &Args) -> Result<Config, String> {
     (c.batch, c.every_level, c.settle_late) = (args.has("batch"), args.has("every-level"), args.has("settle-late"));
     c.record = c.batch && (args.has("trace") || args.has("widths"));
     c.last = numbers(args, "last")?.pop().map(|last| last as usize);
+    (c.keep, c.on_the_way, c.paid) = (args.has("keep"), args.has("on-the-way"), args.has("paid"));
+    if let Some(share) = numbers(args, "share")?.pop() {
+        if share < 2 {
+            return Err("--share N, the part 1/N of the open widths, needs an N from 2 on".into());
+        }
+        c.part = 1.0 / share as f64;
+    }
     if c.shared && !c.share {
         return Err("--shared needs the shared graph of level-1 beliefs".into());
     }
@@ -114,8 +123,8 @@ fn config(args: &Args) -> Result<Config, String> {
     if let Some(flag) = others.iter().find(|flag| c.batch && args.has(flag)) {
         return Err(format!("--{flag} does not go with --batch"));
     }
-    if !c.batch && (c.every_level || c.settle_late || c.last.is_some() || args.has("widths")) {
-        return Err("--every-level, --settle-late, --last and --widths need --batch".into());
+    if !c.batch && (c.every_level || c.settle_late || c.last.is_some() || ["widths", "keep", "on-the-way", "paid", "share"].iter().any(|flag| args.has(flag))) {
+        return Err("--every-level, --settle-late, --last, --share, --paid, --on-the-way, --keep and --widths need --batch".into());
     }
     if c.last.is_some() && (c.shared || !c.share) {
         return Err("--last goes with none of --shared and --no-share".into());
@@ -293,10 +302,10 @@ fn peak_kib() -> u64 {
     status.lines().find_map(|line| line.strip_prefix("VmHWM:")?.split_whitespace().next()?.parse().ok()).unwrap_or(0)
 }
 
-/// `--limit` and `--memory-kib`.
+/// `--limit`, and `--memory-kib` or `--memory`, as `search` calls it.
 fn cap(args: &Args) -> Result<Cap, String> {
     let one = |flag: &str| Ok::<u64, String>(numbers(args, flag)?.pop().unwrap_or(u64::MAX));
-    Ok(Cap { products: one("limit")?, memory_kib: one("memory-kib")? })
+    Ok(Cap { products: one("limit")?, memory_kib: one("memory-kib")?.min(one("memory")?) })
 }
 
 fn search(problem: &Problem, start: &Start, args: &Args) -> Result<Map<String, J>, String> {
@@ -316,7 +325,8 @@ fn search(problem: &Problem, start: &Start, args: &Args) -> Result<Map<String, J
     if config.batch {
         row.insert(
             "options".into(),
-            json!({"batch": true, "settle": config.settle_first, "settle_late": config.settle_late, "every_level": config.every_level, "last": config.last, "share": config.share, "shared": config.shared, "set": config.set}),
+            json!({"batch": true, "settle": config.settle_first, "settle_late": config.settle_late, "every_level": config.every_level, "last": config.last, "part": config.part, "paid": config.paid, "on_the_way": config.on_the_way, "keep": config.keep,
+                   "share": config.share, "shared": config.shared, "set": config.set}),
         );
     }
     row.insert("replay".into(), J::from(start.replay.as_str()));
@@ -371,6 +381,11 @@ fn in_batches(minds: &mut Minds, problem: &Problem, model: &Model, args: &Args, 
         line
     };
     let standing = minds.batch.standing;
+    // As the command `search` names it.
+    let stopped = match &decided {
+        Err(Error::Budget(what)) => J::from(what.split(',').next().unwrap()),
+        _ => J::Null,
+    };
     let end = match decided {
         Ok(v) if v.certain == v.possible => "set".to_string(),
         Ok(_) => "decision".to_string(),
@@ -383,6 +398,7 @@ fn in_batches(minds: &mut Minds, problem: &Problem, model: &Model, args: &Args, 
     let verdict = standing.map_or(Verdict { possible: (1 << physics.n_actions(0)) - 1, certain: 0 }, |s| s.verdict);
     row.insert("proven".into(), J::Bool(!end.starts_with("unfinished")));
     row.insert("end".into(), J::from(end));
+    row.insert("stopped_by".into(), stopped);
     row.insert("best_actions".into(), names(verdict.certain));
     row.insert("possible_actions".into(), names(verdict.possible));
     row.insert("loss".into(), standing.map_or(J::Null, |s| loss(&**physics, &[(s.leader, 1.0)], &problem.q)));
@@ -400,8 +416,9 @@ fn in_batches(minds: &mut Minds, problem: &Problem, model: &Model, args: &Args, 
         let rounds = minds.batch.rounds.iter().map(|round| {
             let mut line = state(&round.counts, round.made, Some(round.standing), round.clock);
             line.insert("values".into(), J::Object(round.values.iter().enumerate().map(|(a, v)| (physics.action_name(0, a).to_string(), json!([v.0, v.1]))).collect()));
+            line.insert("on_the_way".into(), J::from(round.on_the_way));
             if let Some(b) = &round.batch {
-                let batch = json!({"gap": b.gap, "room": b.room, "own": b.own, "open": b.open, "level": b.level, "narrowest": b.narrowest, "solved": b.solved, "models": b.models});
+                let batch = json!({"gap": b.gap, "room": b.room, "own": b.own, "open": b.open, "level": b.level, "narrowest": b.narrowest, "few": b.few, "solved": b.solved, "models": b.models});
                 line.insert("batch".into(), batch);
             }
             J::Object(line)

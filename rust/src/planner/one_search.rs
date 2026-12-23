@@ -118,7 +118,15 @@ pub struct Config {
     /// With `batch`: models of level 1 are looked up and solved by `LevelOne`, which works out so many of their last steps once for all of them. Else each has
     /// a search in the graph of `floor.rs`.
     pub last: Option<usize>,
-    /// With `batch`: what every round found and chose is kept.
+    /// With `batch`: the part of all open widths that sets the least width in a batch (`batch::batch_of`).
+    pub part: f64,
+    /// With `batch`: a batch goes on, the widest model first, until it has cost as much as the pass that chose it.
+    pub paid: bool,
+    /// With `batch`: a pass solves a model at once where it meets it as wide as a batch would have solved it so far.
+    pub on_the_way: bool,
+    /// With `batch`: a round takes over from earlier ones what they have worked out for the mass that comes again.
+    pub keep: bool,
+    /// With `batch`: what every round found and chose is noted.
     pub record: bool,
     /// Models of level 1 share one graph of beliefs.
     pub share: bool,
@@ -156,6 +164,10 @@ impl Default for Config {
             every_level: false,
             settle_late: false,
             last: None,
+            part: 0.5,
+            paid: false,
+            on_the_way: false,
+            keep: false,
             record: false,
             share: true,
             shared: false,
@@ -297,6 +309,8 @@ pub struct Minds {
     /// between two decisions.
     read: FxHashMap<u32, u32>,
     side: [Side; 2],
+    /// The laws of own observations, for the form by batches.
+    told: [batch::Told; 2],
     floor: [Floor; 2],
     /// With `Config::last`.
     one: [Option<Box<One>>; 2],
@@ -318,6 +332,8 @@ pub struct Minds {
     /// By agent: what rounding can explain in a margin, and the width up to which a part is left alone while there is a wider one.
     rounding: [f64; 2],
     narrow: [f64; 2],
+    /// By agent: values this close together are equal wherever the form by batches chooses, so that no choice hangs on rounding.
+    even: [f64; 2],
     /// By agent: the largest absolute return, at least 1.
     largest: [f64; 2],
 }
@@ -344,6 +360,7 @@ impl Minds {
             random: [0; 2],
             read: FxHashMap::default(),
             side: [Side::new(physics, 0, gamma, horizon), Side::new(physics, 1, gamma, horizon)],
+            told: Default::default(),
             floor: [Floor::new(&config), Floor::new(&config)],
             one: [0, 1].map(|agent| config.last.map(|last| Box::new(One::new(physics, agent, gamma, horizon, last)))),
             config,
@@ -358,6 +375,7 @@ impl Minds {
             atoms_read: 0,
             rounding,
             narrow: rounding.map(|x| max(TIE_TOLERANCE * 1e-3, x)),
+            even: largest.map(|x| SAME / 4.0 * max(1.0, x)),
             largest: largest.map(|x| max(1.0, x)),
         };
         for agent in 0..2 {
@@ -371,7 +389,7 @@ impl Minds {
     pub fn later(self, physics: &Rc<dyn Physics>) -> Minds {
         let mut one = self.one;
         one.iter_mut().flatten().for_each(|one| one.table.forget());
-        Minds { side: self.side, one, cap: self.cap, ..Minds::new(physics, self.horizon, self.gamma, self.config) }
+        Minds { side: self.side, told: self.told, one, cap: self.cap, ..Minds::new(physics, self.horizon, self.gamma, self.config) }
     }
 
     /// By agent: the products behind the tables over physical states that have been made.
@@ -692,8 +710,8 @@ fn distance(x: &[Atom], y: &[Atom], by: (f64, f64)) -> f64 {
     x.iter().zip(y).map(|(x, y)| (x.2 / by.0 - y.2 / by.1).abs()).sum()
 }
 
-/// Atoms merged, scaled to total 1 and sorted by (item, state); the same as one mass over states for each item.
-fn by_item(mut atoms: Vec<Atom>) -> (Vec<Atom>, Vec<(u32, Vec<(u32, f64)>)>) {
+/// Atoms sorted by (item, state), those of the same model and state added up.
+fn joined(mut atoms: Vec<Atom>) -> Vec<Atom> {
     atoms.sort_by_key(|x| (x.1, x.0));
     let mut flat: Vec<Atom> = Vec::with_capacity(atoms.len());
     for (s, m, w) in atoms {
@@ -702,9 +720,23 @@ fn by_item(mut atoms: Vec<Atom>) -> (Vec<Atom>, Vec<(u32, Vec<(u32, f64)>)>) {
             _ => flat.push((s, m, w)),
         }
     }
+    flat
+}
+
+/// The mass over states of an item.
+type Mass = (u32, Vec<(u32, f64)>);
+
+/// Joined atoms as one mass over states for each item.
+fn by_model(flat: &[Atom]) -> Vec<Mass> {
+    flat.chunk_by(|x, y| x.1 == y.1).map(|group| (group[0].1, group.iter().map(|x| (x.0, x.2)).collect())).collect()
+}
+
+/// Atoms joined and scaled to total 1, in both forms.
+fn by_item(atoms: Vec<Atom>) -> (Vec<Atom>, Vec<Mass>) {
+    let mut flat = joined(atoms);
     let total: f64 = flat.iter().map(|x| x.2).sum();
     flat.iter_mut().for_each(|x| x.2 /= total);
-    let mass = flat.chunk_by(|x, y| x.1 == y.1).map(|group| (group[0].1, group.iter().map(|x| (x.0, x.2)).collect())).collect();
+    let mass = by_model(&flat);
     (flat, mass)
 }
 

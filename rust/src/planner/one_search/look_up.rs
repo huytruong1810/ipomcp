@@ -29,10 +29,11 @@ impl One {
 }
 
 impl Minds {
-    /// Everything that was made from the physics alone: the products behind the tables over states and, with `Config::last`, what models of level 1
-    /// share.
+    /// Everything that was made from the physics alone: the products behind the tables over states, what the own observations tell and, with
+    /// `Config::last`, what models of level 1 share.
     pub fn made(&self) -> u64 {
-        self.table_products().iter().sum::<u64>() + self.one.iter().flatten().map(|one| one.table.counts.making()).sum::<u64>()
+        let shared = self.one.iter().flatten().map(|one| one.table.counts.making()).sum::<u64>();
+        self.table_products().iter().sum::<u64>() + self.told.iter().map(|told| told.made).sum::<u64>() + shared
     }
 
     /// By agent all that `LevelOne` has counted, and the models solved in `floor.rs`.
