@@ -3,8 +3,8 @@
 //! Such an agent has a problem of its own, and it is one problem whatever the agent believes. So all that follows from the physics is made once, when it
 //! is first needed, and serves every belief:
 //!
-//! - its own steps, the partner's moves averaged. States that lead on in the same way are one place, and observations that tell the same are one
-//!   piece of news;
+//! - its own steps, the partner's moves averaged. States that lead on in the same way are one place (`onward`), and observations that tell the same
+//!   are one piece of news;
 //! - two tables over places, by steps to go and first move: what no policy exceeds, even if it learns the place one step late (`upper`), and what
 //!   repeating the move returns (`lower`);
 //! - the vectors of the last steps: what every plan for them returns from each place, without the plans that are nowhere better than another one.
@@ -24,9 +24,10 @@ use serde_json::{json, Value as J};
 
 use super::rounding_allowance;
 use crate::belief::Error;
+use crate::domains::{PursuitEvasion, NO_DIR};
 use crate::exact::TIE_TOLERANCE;
 use crate::num::max;
-use crate::physics::{Physics, Trans};
+use crate::physics::{Physics, Tables, Trans};
 
 #[cfg(test)]
 mod tests;
@@ -46,10 +47,23 @@ const BINS: f64 = 1e11 * std::f64::consts::FRAC_1_SQRT_2;
 /// See `Solved::close`.
 pub const CLOSE: f64 = 1e-7;
 
+/// A number for all that matters of a state once it is reached: states with the same one lead to the same next states with the same probabilities and
+/// rewards under all moves of both. In Pursuit-Evasion the two directions tell what is seen on arrival and whether the game ends there, nothing later.
+/// In the other domains every state has a number of its own.
+pub fn onward(physics: &dyn Physics, state: u32) -> u64 {
+    match physics.as_any().downcast_ref::<Tables<PursuitEvasion>>() {
+        Some(domain) => {
+            let (runner, chaser, direction, _, goal) = domain.state(state);
+            [runner, chaser, goal, (direction == NO_DIR) as i64].iter().fold(0, |x, &y| x << 8 | y as u64)
+        }
+        None => state as u64,
+    }
+}
+
 /// What was counted. A product is one term of a sum, whatever the number of its factors.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Counts {
-    /// Making. Transitions looked at to find states that lead on in the same way, and probabilities compared to find observations that tell the same.
+    /// Making. States looked at to find those that lead on in the same way, and probabilities compared to find observations that tell the same.
     pub same: u64,
     /// Products behind the averaged law: one for (own move, partner's move) and the reward, one for (own move, partner's move, next state, observation).
     pub law: u64,
@@ -136,11 +150,14 @@ struct News {
 
 /// What the upper table says about a place with some steps to go.
 struct Upper {
-    /// By first move the most that any policy returns; the moves with the largest one.
+    /// By first move the most that any policy returns; the largest of these, and the moves that have it.
     row: Row,
+    top: f64,
     set: u8,
     /// By move and news.
     behind: [Box<[Behind]>; MOST],
+    /// Whether a belief has read what the other moves lack.
+    read: bool,
 }
 
 /// The steps behind some news.
@@ -151,6 +168,8 @@ struct Behind {
     /// The largest of them, and the moves that reach it.
     most: f64,
     set: u8,
+    /// The moves whose difference to it was taken.
+    read: u8,
 }
 
 /// Rows by place, as far as they are made, with a set of moves for each.
@@ -208,8 +227,35 @@ impl Vectors {
 struct Returns {
     fixed: Vec<f64>,
     open: Vec<Vectors>,
-    /// The groups that are left where the steps behind them do not come from vectors.
+}
+
+/// Several ways to go on, only one of which can be taken at a belief. For each the places where it returns less than the best of them does there, as numbers
+/// in the list, and how much less.
+type Ways = Box<[Box<[(u32, f64)]>]>;
+
+/// The same as `Returns` to be read with a belief: what the best way returns at every place, and what the ways of each part lack.
+struct Short {
+    fixed: Vec<f64>,
+    open: Vec<Ways>,
+}
+
+/// Where the upper table is not the value of a move at every belief on a list, since the places are told apart there one step late.
+struct Ahead {
+    /// The groups of observations behind which one plan for all places cannot reach it.
     rest: Vec<usize>,
+    /// Those of them, by their number in `rest`, behind which not even the next move is the same: the next moves, without those that are nowhere better
+    /// than another one.
+    ways: Vec<(usize, Ways)>,
+}
+
+/// What is known about the steps behind a group of observations at a belief: how much less than the upper table they return at most, since the next move has
+/// to be one for all places; the node behind them, once it is needed, and its probability, discounted.
+#[derive(Clone, Copy)]
+struct Part {
+    group: usize,
+    less: f64,
+    node: u32,
+    p: f64,
 }
 
 #[derive(Clone, Copy)]
@@ -233,8 +279,10 @@ struct Node {
     /// The largest of them; whether it is the value of the belief.
     top: f64,
     solved: bool,
-    /// By move what does not depend on the observation, once it is followed (else not a number).
-    fixed: Row,
+    /// The largest number by the upper table alone.
+    first: f64,
+    /// By move the number of its first look ahead in `LevelOne::looks`.
+    ahead: [u32; MOST],
 }
 
 pub struct LevelOne {
@@ -255,15 +303,17 @@ pub struct LevelOne {
     observations: FxHashMap<u32, u32>,
     // What follows from the physics.
     place_of: Vec<u32>,
-    by_ways: FxHashMap<Box<[(u32, u64, u64)]>, u32>,
+    by_onward: FxHashMap<u64, u32>,
     places: Vec<Place>,
     uppers: Vec<Vec<Option<Box<Upper>>>>,
-    told: FxHashMap<(u32, u8, u8), Rc<[bool]>>,
+    told: FxHashMap<(u32, u8, u8), Rc<[(u8, bool)]>>,
     lowers: Vec<Table>,
     lists: Vec<List>,
     by_places: FxHashMap<Rc<[u32]>, u32>,
     /// By list, move and steps to go; by list and steps to go.
+    aheads: FxHashMap<(u32, u8, u8), Rc<Ahead>>,
     returns: FxHashMap<(u32, u8, u8), Rc<Returns>>,
+    shorts: FxHashMap<(u32, u8, u8), Rc<Short>>,
     plans_with: FxHashMap<(u32, u8, u8), Rc<Vectors>>,
     plans: FxHashMap<(u32, u8), Rc<Vectors>>,
     // What the minds have led to.
@@ -275,6 +325,8 @@ pub struct LevelOne {
     scratch: Vec<f64>,
     nodes: Vec<Node>,
     at: FxHashMap<(u32, u32), u32>,
+    /// What the upper table says of a move at a node, and the parts that may lie below it.
+    looks: Vec<(f64, Vec<Part>)>,
     pub room: Room,
     /// All that was counted at the next reading of the memory.
     reading: u64,
@@ -301,14 +353,16 @@ impl LevelOne {
             pads: (0..=horizon).map(|r| r.saturating_sub(1) as f64 * 2f64.powi(-46) * returns(horizon)).collect(),
             observations: physics.all_observations(agent).iter().zip(0..).map(|(&o, k)| (o, k)).collect(),
             place_of: Vec::new(),
-            by_ways: FxHashMap::default(),
+            by_onward: FxHashMap::default(),
             places: Vec::new(),
             uppers: (0..=horizon).map(|_| Vec::new()).collect(),
             told: FxHashMap::default(),
             lowers: (0..=horizon).map(|_| Table::default()).collect(),
             lists: Vec::new(),
             by_places: FxHashMap::default(),
+            aheads: FxHashMap::default(),
             returns: FxHashMap::default(),
+            shorts: FxHashMap::default(),
             plans_with: FxHashMap::default(),
             plans: FxHashMap::default(),
             beliefs: Vec::new(),
@@ -318,6 +372,7 @@ impl LevelOne {
             scratch: Vec::new(),
             nodes: Vec::new(),
             at: FxHashMap::default(),
+            looks: Vec::new(),
             room: Room { products: u64::MAX, memory_kib: u64::MAX },
             reading: 0,
             counts: Counts::default(),
@@ -332,6 +387,7 @@ impl LevelOne {
         self.branches.clear();
         self.nodes.clear();
         self.at.clear();
+        self.looks.clear();
     }
 
     /// All that was counted but the stored numbers that were read.
@@ -364,20 +420,14 @@ impl LevelOne {
         self.physics.transition(state, self.joint(a, b))
     }
 
-    /// The place of a state: that of the first state met which leads on in the same way under all moves of both, reward for reward.
+    /// The place of a state: that of the first state met which leads on in the same way.
     fn place(&mut self, state: u32) -> u32 {
         if let Some(&place) = self.place_of.get(state as usize).filter(|&&place| place != NONE) {
             return place;
         }
-        let mut ways: Vec<(u32, u64, u64)> = Vec::new();
-        for (a, b) in (0..self.n).flat_map(|a| (0..self.others).map(move |b| (a, b))) {
-            let event = self.event(state, a, b);
-            ways.push((NONE, event.len() as u64, 0));
-            ways.extend(event.iter().map(|t| (t.to, t.p.to_bits(), t.r[self.agent].to_bits())));
-            self.counts.same += event.len() as u64;
-        }
+        self.counts.same += 1;
         let new = self.places.len() as u32;
-        let place = *self.by_ways.entry(ways.into()).or_insert(new);
+        let place = *self.by_onward.entry(onward(&*self.physics, state)).or_insert(new);
         if place == new {
             self.places.push(Place { state, rewards: None, news: Default::default(), flows: Default::default() });
         }
@@ -461,7 +511,7 @@ impl LevelOne {
                 let next: Vec<(f64, (Row, u8))> = news.next.iter().map(|&(to, p)| (self.gamma * p, self.upper(r - 1, to))).collect();
                 // A move that is best at every place behind these observations is best at any belief about them.
                 let best = next.iter().fold(every(n), |set, x| set & x.1.1);
-                let mut x = Behind { by_move: [f64::NAN; MOST], most: f64::NEG_INFINITY, set: best };
+                let mut x = Behind { by_move: [f64::NAN; MOST], most: f64::NEG_INFINITY, set: best, read: 0 };
                 for b in if best == 0 { 0..n } else { let b = best.trailing_zeros() as usize; b..b + 1 } {
                     x.by_move[b] = next.iter().map(|x| x.0 * x.1.0[b]).sum();
                     x.most = max(x.most, x.by_move[b]);
@@ -480,7 +530,7 @@ impl LevelOne {
         if self.uppers[r].len() <= place as usize {
             self.uppers[r].resize_with(place as usize + 1, || None);
         }
-        self.uppers[r][place as usize] = Some(Box::new(Upper { row, set, behind: all }));
+        self.uppers[r][place as usize] = Some(Box::new(Upper { row, top, set, behind: all, read: false }));
         (row, set)
     }
 
@@ -500,6 +550,17 @@ impl LevelOne {
         x
     }
 
+    /// How much less than the best move the move `b` returns at most behind some news.
+    fn less(&mut self, r: usize, place: u32, a: usize, news: usize, b: usize) -> f64 {
+        let x = self.behind(r, place, a, news, b);
+        let behind = &mut self.uppers[r][place as usize].as_mut().unwrap().behind[a][news];
+        if behind.read >> b & 1 == 0 {
+            behind.read |= 1 << b;
+            self.counts.vectors += 1;
+        }
+        x - behind.most
+    }
+
     /// The moves behind a group of observations that reach the upper table at every place of the list before it.
     fn common(&mut self, places: &[u32], group: &Group, a: usize, r: usize) -> u8 {
         let mut set = every(self.n);
@@ -511,15 +572,15 @@ impl LevelOne {
         set
     }
 
-    /// By group of observations after `a`: whether one plan for the steps behind it returns at every place of the list what the upper table says.
-    fn told(&mut self, list: u32, a: usize, r: usize) -> Rc<[bool]> {
+    /// By group of observations after `a`: the next moves that reach the upper table at every place of the list, and whether one plan for all the steps does.
+    fn told(&mut self, list: u32, a: usize, r: usize) -> Rc<[(u8, bool)]> {
         if let Some(told) = self.told.get(&(list, a as u8, r as u8)) {
             return told.clone();
         }
         let places = self.lists[list as usize].places.clone();
-        let told: Rc<[bool]> = self.groups(list, a).iter().map(|group| {
+        let told: Rc<[(u8, bool)]> = self.groups(list, a).iter().map(|group| {
             let set = self.common(&places, group, a, r);
-            (0..self.n).any(|b| set >> b & 1 == 1 && self.reached(group.next, b, r - 1))
+            (set, (0..self.n).any(|b| set >> b & 1 == 1 && self.reached(group.next, b, r - 1)))
         }).collect();
         self.told.insert((list, a as u8, r as u8), told.clone());
         told
@@ -528,7 +589,7 @@ impl LevelOne {
     /// Whether one plan that begins with `a` returns at every place of a list what the upper table says. Then the table tells the value of this move at
     /// every belief on the list.
     fn reached(&mut self, list: u32, a: usize, r: usize) -> bool {
-        r == 1 || self.told(list, a, r).iter().all(|&x| x)
+        r == 1 || self.told(list, a, r).iter().all(|x| x.1)
     }
 
     /// What repeating a move returns from a place.
@@ -610,28 +671,71 @@ impl LevelOne {
         groups
     }
 
+    /// Where the upper table with `r` steps to go is not the value of a move at every belief on a list.
+    fn ahead(&mut self, list: u32, a: usize, r: usize) -> Rc<Ahead> {
+        if let Some(ahead) = self.aheads.get(&(list, a as u8, r as u8)) {
+            return ahead.clone();
+        }
+        let (places, groups, told) = (self.lists[list as usize].places.clone(), self.groups(list, a), self.told(list, a, r));
+        let (mut rest, mut all) = (Vec::new(), Vec::new());
+        for (g, group) in groups.iter().enumerate().filter(|x| !told[x.0].1) {
+            if told[g].0 == 0 {
+                let mut ways: Vec<Vec<(u32, f64)>> = vec![Vec::new(); self.n];
+                for (i, &(news, part)) in group.news.iter().enumerate().filter(|x| x.1.0 != NONE) {
+                    let set = self.uppers[r][places[i] as usize].as_ref().unwrap().behind[a][news as usize].set;
+                    for b in (0..self.n).filter(|b| set >> b & 1 == 0) {
+                        ways[b].push((i as u32, part * self.less(r, places[i], a, news as usize, b)));
+                        self.counts.vectors += (part != 1.0) as u64;
+                    }
+                }
+                all.push((rest.len(), self.needed(ways)));
+            }
+            rest.push(g);
+        }
+        let ahead = Rc::new(Ahead { rest, ways: all });
+        self.aheads.insert((list, a as u8, r as u8), ahead.clone());
+        ahead
+    }
+
+    /// Leaves out ways that lack at every place at least as much as another one.
+    fn needed(&mut self, ways: Vec<Vec<(u32, f64)>>) -> Ways {
+        let mut kept: Vec<Box<[(u32, f64)]>> = Vec::new();
+        let compared = &mut self.counts.compared;
+        // Whether `x` lacks nowhere more than `y`.
+        let mut covers = |x: &[(u32, f64)], y: &[(u32, f64)]| {
+            let mut rest = y.iter();
+            x.len() <= y.len() && x.iter().all(|x| {
+                *compared += 1;
+                rest.by_ref().find(|y| y.0 >= x.0).is_some_and(|y| y.0 == x.0 && y.1 <= x.1)
+            })
+        };
+        for new in ways {
+            if !kept.iter().any(|old| covers(old, &new)) {
+                kept.retain(|old| !covers(&new, old));
+                kept.push(new.into());
+            }
+        }
+        kept.into()
+    }
+
     /// What the move `a` returns from each place of a list with `k` steps to go, by the plans behind it.
     fn returns(&mut self, list: u32, a: usize, k: usize) -> Result<Rc<Returns>, Error> {
         if let Some(returns) = self.returns.get(&(list, a as u8, k as u8)) {
             return Ok(returns.clone());
         }
         let places = self.lists[list as usize].places.clone();
-        let (m, mut open, mut rest) = (places.len(), Vec::new(), Vec::new());
+        let (m, mut open) = (places.len(), Vec::new());
         let mut fixed: Vec<f64> = places.iter().map(|&place| self.rewards(place)[a]).collect();
         let groups = if k > 1 { self.groups(list, a) } else { Rc::from([]) };
         let told = if k > 1 { self.told(list, a, k) } else { Rc::from([]) };
         for (g, group) in groups.iter().enumerate() {
-            if told[g] {
+            if told[g].1 {
                 // One plan does for all.
                 for (i, &(news, part)) in group.news.iter().enumerate().filter(|x| x.1.0 != NONE) {
                     fixed[i] += part * self.uppers[k][places[i] as usize].as_ref().unwrap().behind[a][news as usize].most;
                     self.counts.vectors += (part != 1.0) as u64;
                     self.counts.compared += 1;
                 }
-                continue;
-            }
-            if k > self.last + 1 {
-                rest.push(g);
                 continue;
             }
             let mut numbers;
@@ -660,9 +764,28 @@ impl LevelOne {
             }
         }
         self.check()?;
-        let returns = Rc::new(Returns { fixed, open, rest });
+        let returns = Rc::new(Returns { fixed, open });
         self.returns.insert((list, a as u8, k as u8), returns.clone());
         Ok(returns)
+    }
+
+    /// `returns` to be read with a belief.
+    fn short(&mut self, list: u32, a: usize, k: usize) -> Result<Rc<Short>, Error> {
+        if let Some(short) = self.shorts.get(&(list, a as u8, k as u8)) {
+            return Ok(short.clone());
+        }
+        let returns = self.returns(list, a, k)?;
+        let (mut fixed, mut open) = (returns.fixed.clone(), Vec::with_capacity(returns.open.len()));
+        for part in &returns.open {
+            let most: Vec<f64> = (0..part.width).map(|i| part.each().map(|x| x[i]).fold(f64::NEG_INFINITY, max)).collect();
+            fixed.iter_mut().zip(&most).for_each(|(x, y)| *x += y);
+            let ways: Ways = part.each().map(|x| (0..).zip(x.iter().zip(&most)).filter(|(_, (x, y))| x < y).map(|(i, (x, y))| (i, x - y)).collect()).collect();
+            self.counts.compared += (part.width + part.numbers.len()) as u64;
+            open.push(ways);
+        }
+        let short = Rc::new(Short { fixed, open });
+        self.shorts.insert((list, a as u8, k as u8), short.clone());
+        Ok(short)
     }
 
     /// The vectors of all plans for `k` steps that begin with `a`, without those that are nowhere better than another one.
@@ -793,16 +916,40 @@ impl LevelOne {
 
     // ------------------------------------------------------------ the search
 
-    /// By move a number that no policy exceeds.
+    /// By move a number that no policy exceeds: what the best move returns at most at every place, less what this one lacks there.
     fn bounds(&mut self, b: u32, r: usize) -> Row {
-        let ((places, weights), mut q) = (self.places_of(b), [0.0; MOST]);
+        let ((places, weights), mut top, mut less) = (self.places_of(b), 0.0, [0.0; MOST]);
         for (&place, k) in places.iter().zip(weights) {
-            let (row, w) = (self.upper(r, place).0, self.weights[k]);
-            (0..self.n).for_each(|a| q[a] += w * row[a]);
+            self.upper(r, place);
+            let (upper, w) = (self.uppers[r][place as usize].as_mut().unwrap(), self.weights[k]);
+            top += w * upper.top;
+            (0..self.n).filter(|a| upper.set >> a & 1 == 0).for_each(|a| less[a] += w * (upper.row[a] - upper.top));
+            let others = (self.n - upper.set.count_ones() as usize) as u64;
+            self.counts.lookups += 1 + others;
+            self.counts.upper += if upper.read { 0 } else { others };
+            upper.read = true;
         }
-        q[..self.n].iter_mut().for_each(|q| *q += self.pads[r]);
-        self.counts.lookups += (self.n * places.len()) as u64;
-        q
+        less[..self.n].iter_mut().for_each(|x| *x += top + self.pads[r]);
+        less
+    }
+
+    /// The best of several ways at a belief: how much less it returns than if at every place the best way there could be taken.
+    fn lacking(&mut self, ways: &Ways, from: u32) -> f64 {
+        let mut least = f64::NEG_INFINITY;
+        for way in ways {
+            let mut x = 0.0;
+            for &(i, less) in way {
+                x += self.weights[(from + i) as usize] * less;
+                self.counts.lookups += 1;
+                // It only falls.
+                if x <= least {
+                    break;
+                }
+            }
+            least = max(least, x);
+        }
+        self.counts.reads += ways.len() as u64;
+        least
     }
 
     /// A belief with `r` steps to go. If the vectors cover them all, or if it is the last step, its values are known at once.
@@ -826,7 +973,8 @@ impl LevelOne {
         self.counts.reads += self.n as u64;
         self.counts.nodes += 1;
         let k = self.nodes.len();
-        self.nodes.push(Node { belief: b, r: r as u32, q, exact: if known { every(self.n) } else { 0 }, top: largest(&q[..self.n]), solved: known, fixed: [f64::NAN; MOST] });
+        let top = largest(&q[..self.n]);
+        self.nodes.push(Node { belief: b, r: r as u32, q, exact: if known { every(self.n) } else { 0 }, top, solved: known, first: top - self.pads[r], ahead: [NONE; MOST] });
         self.at.insert((b, r as u32), k as u32);
         Ok(k)
     }
@@ -858,8 +1006,6 @@ impl LevelOne {
         let (x, exact) = if self.reached(self.beliefs[b as usize].list, a, r) {
             self.counts.told += 1;
             (q[a] - self.pads[r], true)
-        } else if r == self.last + 1 {
-            (self.read_off(b, r, a)?, true)
         } else {
             self.look_ahead(k, a, floor)?
         };
@@ -873,59 +1019,71 @@ impl LevelOne {
 
     /// The value of a move by the vectors of the steps behind it.
     fn read_off(&mut self, b: u32, r: usize, a: usize) -> Result<f64, Error> {
-        let returns = self.returns(self.beliefs[b as usize].list, a, r)?;
-        let weights = &self.weights[self.beliefs[b as usize].from as usize..][..returns.fixed.len()];
-        self.counts.lookups += weights.len() as u64;
-        let mut x = times(&returns.fixed, weights);
-        for part in &returns.open {
-            x += best(part, weights);
-            self.counts.lookups += part.numbers.len() as u64;
-            self.counts.reads += part.len() as u64;
+        let Belief { list, from, .. } = self.beliefs[b as usize];
+        let short = self.short(list, a, r)?;
+        let mut x = times(&short.fixed, &self.weights[from as usize..]);
+        self.counts.lookups += short.fixed.len() as u64;
+        for ways in &short.open {
+            x += self.lacking(ways, from);
         }
         Ok(x)
     }
 
-    /// The value of a move by the beliefs behind it, or an upper value below `floor`; whether it is the value.
+    /// The value of a move, or an upper value below `floor`; whether it is the value. The upper table's comes first. Behind every group of observations it is
+    /// brought down in steps: by the next move, which has to be one for all places, and by the belief there.
     fn look_ahead(&mut self, k: usize, a: usize, floor: f64) -> Result<(f64, bool), Error> {
-        let Node { belief: b, r, .. } = self.nodes[k];
-        let (r, returns) = (r as usize, self.returns(self.beliefs[b as usize].list, a, r as usize)?);
-        if self.nodes[k].fixed[a].is_nan() {
-            self.nodes[k].fixed[a] = times(&returns.fixed, &self.weights[self.beliefs[b as usize].from as usize..]);
-            self.counts.lookups += returns.fixed.len() as u64;
+        let Node { belief: b, r, q, ahead, .. } = self.nodes[k];
+        let (r, look, Belief { list, from, .. }) = (r as usize, ahead[a] as usize, self.beliefs[b as usize]);
+        let look = if ahead[a] == NONE {
+            let ahead = self.ahead(list, a, r);
+            let mut parts: Vec<Part> = ahead.rest.iter().map(|&group| Part { group, less: 0.0, node: NONE, p: 0.0 }).collect();
+            for (i, ways) in &ahead.ways {
+                parts[*i].less = self.lacking(ways, from);
+            }
+            self.nodes[k].ahead[a] = self.looks.len() as u32;
+            self.looks.push((q[a], parts));
+            self.looks.len() - 1
+        } else {
+            self.counts.reads += self.looks[look].1.len() as u64;
+            look
+        };
+        // What the table says less what the parts lack, the belief behind a part as far as it has been worked on.
+        let part = |one: &Self, x: &Part| x.less + if x.node == NONE { 0.0 } else { x.p * (one.nodes[x.node as usize].top - one.nodes[x.node as usize].first) };
+        let sum = |one: &Self| one.looks[look].0 + one.looks[look].1.iter().map(|x| part(one, x)).sum::<f64>();
+        let mut x = sum(self);
+        if r == 2 {
+            // Behind the next move there is nothing.
+            return Ok((x - self.pads[r], true));
         }
-        let fixed = self.nodes[k].fixed[a];
-        // By group of observations: probability, node, what it adds at most.
-        let mut parts: Vec<(f64, usize, f64)> = Vec::with_capacity(returns.rest.len());
-        for &g in &returns.rest {
-            let (p, next) = self.branch(b, a, g)?;
-            let (p, next) = (self.gamma * p, self.node(next, r - 1)?);
-            parts.push((p, next, p * self.nodes[next].top));
+        if x < floor {
+            return Ok((x, false));
         }
-        self.counts.reads += parts.len() as u64;
-        let sum = |parts: &[(f64, usize, f64)]| fixed + parts.iter().map(|x| x.2).sum::<f64>();
-        let mut x = sum(&parts);
-        if parts.iter().all(|x| self.nodes[x.1].solved) {
-            return Ok((x, true));
+        if r <= self.last + 1 {
+            return Ok((self.read_off(b, r, a)?, true));
         }
-        for i in 0..parts.len() {
+        for i in 0..self.looks[look].1.len() {
+            let mut y = self.looks[look].1[i];
+            if y.node == NONE {
+                let (p, next) = self.branch(b, a, y.group)?;
+                (y.p, y.node) = (self.gamma * p, self.node(next, r - 1)? as u32);
+                self.looks[look].1[i] = y;
+                x = sum(self);
+            }
+            let next = y.node as usize;
+            // What this belief has to be worth for the move to reach the floor.
+            self.value(next, self.nodes[next].top + (floor - x) / y.p)?;
+            x = sum(self);
+            if x >= floor && !self.nodes[next].solved {
+                // Rounding: it lies below what it has to be worth, and the sum does not show it.
+                self.value(next, f64::NEG_INFINITY)?;
+                x = sum(self);
+            }
+            self.counts.reads += 1;
             if x < floor {
                 return Ok((x, false));
             }
-            // What this belief has to be worth for the move to reach the floor. It may have been solved since it was read: below another one, or as the same.
-            let (p, next, part) = parts[i];
-            parts[i].2 = p * self.value(next, (floor - (x - part)) / p)?;
-            x = sum(&parts);
-            if x >= floor && !self.nodes[next].solved {
-                // Rounding: it lies below what it has to be worth, and the sum does not show it.
-                parts[i].2 = p * self.value(next, f64::NEG_INFINITY)?;
-                x = sum(&parts);
-            }
-            self.counts.reads += 1;
-            if !self.nodes[next].solved {
-                return Ok((x, false));
-            }
         }
-        Ok((x, true))
+        Ok((x - self.pads[r], true))
     }
 
     // ------------------------------------------------------------ what is asked

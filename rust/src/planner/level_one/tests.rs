@@ -1,10 +1,14 @@
-//! Minds of level 1 against the exact solver: variants of the domains and small random domains, never a problem of the study.
+//! Minds of level 1 against the exact solver: variants of the domains and small random domains, never a problem of the study (of its domains only the
+//! laws of motion are looked at).
 //! The long run: `cargo test --release many_minds -- --ignored`, in parts with `PART=1/4`.
+
+use rustc_hash::FxHashSet;
 
 use super::super::state_tables::{tests::random, Side};
 use super::super::{made, variants};
 use super::*;
 use crate::belief::{self, Groups, Model};
+use crate::domains::{PE_CHASER_STARTS, PE_RUNNER_STARTS};
 use crate::exact::{max_first, Exact, REFERENCE_BRANCHES};
 use crate::num::argmax;
 use crate::rng::PyRandom;
@@ -235,7 +239,7 @@ fn minds_of_random_domains_are_those_of_the_exact_solver() {
             if seed % 3 == 0 {
                 minds.extend(edges(&mut exact, agent, horizon, &minds, &mut rng));
             }
-            ties += check(&mut exact, agent, horizon, 4, &minds, &format!("domain {seed}"));
+            ties += check(&mut exact, agent, horizon, 3, &minds, &format!("domain {seed}"));
         }
         belief::reset();
     }
@@ -324,11 +328,24 @@ fn recount(one: &LevelOne) -> [u64; 4] {
                     let news = place.news[a].as_ref().unwrap();
                     assert_eq!(news.len(), behind.len());
                     tables += news.iter().zip(behind.iter()).map(|(x, y)| x.next.len() * y.by_move.iter().filter(|v| !v.is_nan()).count()).sum::<usize>();
+                    tables += behind.iter().map(|x| x.read.count_ones() as usize).sum::<usize>();
                 }
             }
             if let Some((_, set)) = one.lowers[r].get(k as u32) {
                 tables += (0..n).filter(|a| set >> a & 1 == 1).map(|a| place.flows[a].as_ref().unwrap().len()).sum::<usize>();
             }
+        }
+    }
+    // What the other moves lack at a place, once a belief has read it.
+    let lack = |r: usize, place: u32| n - one.uppers[r][place as usize].as_ref().unwrap().set.count_ones() as usize;
+    for (r, uppers) in one.uppers.iter().enumerate() {
+        tables += (0..).zip(uppers).filter(|x| x.1.as_ref().is_some_and(|x| x.read)).map(|x| lack(r, x.0)).sum::<usize>();
+    }
+    for &(list, a, r) in one.aheads.keys() {
+        let (places, groups, told) = (&one.lists[list as usize].places, one.lists[list as usize].groups[a as usize].as_ref().unwrap(), &one.told[&(list, a, r)]);
+        for (group, _) in groups.iter().zip(told.iter()).filter(|x| *x.1 == (0, false)) {
+            let parts = places.iter().zip(&group.news).filter(|x| x.1.0 != NONE && x.1.1 != 1.0);
+            tables += parts.map(|(&place, news)| n - one.uppers[r as usize][place as usize].as_ref().unwrap().behind[a as usize][news.0 as usize].set.count_ones() as usize).sum::<usize>();
         }
     }
     for list in &one.lists {
@@ -342,8 +359,7 @@ fn recount(one: &LevelOne) -> [u64; 4] {
         for (group, &told) in groups.iter().zip(told.iter()) {
             let parts = group.news.iter().filter(|x| x.0 != NONE && x.1 != 1.0).count();
             tables += match k as usize {
-                _ if told => parts,
-                k if k > one.last + 1 => 0,
+                _ if told.1 => parts,
                 2 => n * parts,
                 k => one.plans[&(group.next, k as u8 - 1)].len() * group.terms.len(),
             };
@@ -356,28 +372,38 @@ fn recount(one: &LevelOne) -> [u64; 4] {
         }
     }
     for node in &one.nodes {
-        let (list, r) = (one.beliefs[node.belief as usize].list, node.r as usize);
-        let m = one.lists[list as usize].places.len();
+        let (Belief { list, from, .. }, r) = (one.beliefs[node.belief as usize], node.r as usize);
+        let places = &one.lists[list as usize].places;
         if r > 1 && r <= one.last {
             lookups += (0..n).map(|a| one.plans_with[&(list, a as u8, r as u8)].numbers.len()).sum::<usize>();
             continue;
         }
-        lookups += n * m;
-        lookups += node.fixed.iter().filter(|x| !x.is_nan()).count() * m;
-        for a in (0..n).filter(|a| r > 1 && r == one.last + 1 && node.exact >> a & 1 == 1) {
-            if !one.told[&(list, a as u8, r as u8)].iter().all(|&x| x) {
-                let returns = &one.returns[&(list, a as u8, r as u8)];
-                lookups += m + returns.open.iter().map(|x| x.numbers.len()).sum::<usize>();
+        lookups += places.iter().map(|&place| 1 + lack(r, place)).sum::<usize>();
+        // Of every way as many terms as leave it above the best one before.
+        let read = |ways: &Ways| {
+            let (mut least, mut terms) = (f64::NEG_INFINITY, 0);
+            for way in ways {
+                let sums: Vec<f64> = way.iter().scan(0.0, |x, y| { *x += one.weights[(from + y.0) as usize] * y.1; Some(*x) }).collect();
+                terms += sums.iter().position(|&x| x <= least).map_or(sums.len(), |k| k + 1);
+                least = max(least, sums.last().copied().unwrap_or(0.0));
+            }
+            terms
+        };
+        for a in (0..n).filter(|&a| node.ahead[a] != NONE) {
+            let key = (list, a as u8, r as u8);
+            lookups += one.aheads[&key].ways.iter().map(|x| read(&x.1)).sum::<usize>();
+            if r > 2 && r <= one.last + 1 && node.exact >> a & 1 == 1 {
+                lookups += places.len() + one.shorts[&key].open.iter().map(read).sum::<usize>();
             }
         }
     }
     [law, tables, products, lookups].map(|x| x as u64)
 }
 
-/// Three of every state of another domain, with the same law. The second pays the first agent more.
-struct Triplets(Rc<dyn Physics>);
+/// Another domain in which every second move is the one before it but for some ten-thousandths of its reward.
+struct Pairs(Rc<dyn Physics>);
 
-impl Physics for Triplets {
+impl Physics for Pairs {
     fn name(&self) -> &str {
         self.0.name()
     }
@@ -388,22 +414,21 @@ impl Physics for Triplets {
         self.0.action_name(agent, action)
     }
     fn initial(&self) -> crate::physics::Law {
-        self.0.initial().iter().map(|x| (3 * x.0 + x.0 % 3, x.1)).collect()
+        self.0.initial()
     }
     fn transition(&self, state: u32, joint: [usize; 2]) -> Rc<[Trans]> {
-        let more = if state % 3 == 1 { 0.75 } else { 0.0 };
-        let to = |to: u32| 3 * to + (to + state / 3 + joint[0] as u32) % 3;
-        self.0.transition(state / 3, joint).iter().map(|t| Trans { to: to(t.to), p: t.p, r: [t.r[0] + more, t.r[1]] }).collect()
+        let more = |agent: usize| 1e-4 * ((state as usize + joint[agent] * (2 + joint[1 - agent])) % 5) as f64;
+        self.0.transition(state, joint.map(|a| a / 2 * 2)).iter().map(|t| Trans { r: [t.r[0] + more(0), t.r[1] + more(1)], ..*t }).collect()
     }
     fn observe(&self, following: u32, joint: [usize; 2], agent: usize) -> crate::physics::Law {
-        self.0.observe(following / 3, joint, agent)
+        self.0.observe(following, joint.map(|a| a / 2 * 2), agent)
     }
     fn terminal(&self, state: u32) -> bool {
-        self.0.terminal(state / 3)
+        self.0.terminal(state)
     }
     fn reward_bounds(&self, agent: usize) -> (f64, f64) {
         let (lo, hi) = self.0.reward_bounds(agent);
-        (lo, hi + 0.75)
+        (lo, hi + 4e-4)
     }
     fn all_observations(&self, agent: usize) -> Rc<[u32]> {
         self.0.all_observations(agent)
@@ -415,10 +440,10 @@ impl Physics for Triplets {
         self.0.obs_id(value)
     }
     fn state_text(&self, state: u32) -> Rc<(String, String)> {
-        Rc::new((state.to_string(), state.to_string()))
+        self.0.state_text(state)
     }
     fn state_value(&self, state: u32) -> crate::pyval::V {
-        self.0.state_value(state / 3)
+        self.0.state_value(state)
     }
     fn identity(&self) -> &(String, String) {
         self.0.identity()
@@ -427,33 +452,62 @@ impl Physics for Triplets {
         self
     }
     fn states_known(&self) -> usize {
-        3 * self.0.states_known()
+        self.0.states_known()
     }
 }
 
-/// States with the same law are one place for an agent that they pay the same, and two for one that they do not.
+/// Every start of the study and every variant: two states are one place just when all moves of both lead from them to the same states, with the same
+/// probabilities and rewards for both agents.
 #[test]
-fn states_with_other_rewards_are_other_places() {
-    let mut apart = 0;
-    for seed in 500..540 {
-        let physics: Rc<dyn Physics> = Rc::new(Triplets(random(seed)));
-        let mut rng = PyRandom::from_text(&format!("triplets/{seed}"));
-        for agent in 0..2 {
-            let mut exact = Exact::new(physics.clone(), 3, GAMMA, REFERENCE_BRANCHES, 1_000_000);
-            let mut one = LevelOne::new(&physics, agent, GAMMA, 3, 1);
-            let going: Vec<u32> = physics.initial().iter().map(|x| x.0 / 3).filter(|&s| !physics.terminal(3 * s)).collect();
-            for &s in &going {
-                let [x, y, z] = [0, 1, 2].map(|k| one.place(3 * s + k));
-                assert!(x == z && (x == y) == (agent == 1), "domain {seed}, agent {agent}, state {s}");
-                apart += (x != y) as usize;
+fn states_of_one_place_lead_on_in_the_same_way() {
+    let mut names: Vec<String> = VARIANTS.iter().map(|x| x.0.to_string()).filter(|x| !x.starts_with("wumpus")).collect();
+    names.extend(["tiger-joint", "uav"].map(String::from));
+    names.extend(PE_RUNNER_STARTS.iter().flat_map(|r| PE_CHASER_STARTS.map(|c| format!("pe-r{r}-c{c}"))));
+    let mut fewer = 0;
+    for name in names {
+        let physics = variants::physics(&name).or_else(|_| crate::physics::make_physics(&name)).unwrap();
+        let mut one = LevelOne::new(&physics, 1, GAMMA, 3, 1);
+        // All states that can be reached within the horizon of the study and those that end the game, which nobody asks for.
+        let mut all: Vec<u32> = physics.initial().iter().map(|x| x.0).collect();
+        let (mut known, mut from) = (all.iter().copied().collect::<FxHashSet<u32>>(), 0);
+        for _ in 0..7 {
+            let to = all.len();
+            for k in from..to {
+                for joint in (0..physics.n_actions(0)).flat_map(|a| (0..physics.n_actions(1)).map(move |b| [a, b])) {
+                    all.extend(physics.transition(all[k], joint).iter().map(|t| t.to).filter(|&s| known.insert(s)));
+                }
             }
-            let all: Vec<u32> = going.iter().flat_map(|s| [3 * s, 3 * s + 1, 3 * s + 2]).collect();
-            let minds: Vec<_> = (0..5).map(|_| invented(&physics, agent, &all, &mut rng)).collect();
-            check(&mut exact, agent, 3, 2, &minds, &format!("triplets of domain {seed}"));
+            from = to;
+        }
+        let (mut by_place, mut by_ways) = (FxHashMap::default(), FxHashMap::default());
+        for &s in &all {
+            let joints = (0..physics.n_actions(0)).flat_map(|a| (0..physics.n_actions(1)).map(move |b| [a, b]));
+            let ways: Vec<Vec<(u32, u64, [u64; 2])>> = joints.map(|joint| physics.transition(s, joint).iter().map(|t| (t.to, t.p.to_bits(), t.r.map(f64::to_bits))).collect()).collect();
+            let place = one.place(s);
+            assert_eq!(*by_place.entry(place).or_insert_with(|| ways.clone()), ways, "{name}: state {}", physics.state_text(s).0);
+            assert_eq!(*by_ways.entry(ways).or_insert(place), place, "{name}: state {}", physics.state_text(s).0);
+        }
+        assert_eq!((one.places.len(), one.counts.same), (by_place.len(), all.len() as u64), "{name}: every state is looked at once");
+        assert!(name.starts_with("pe") == (by_place.len() < all.len()), "{name}: {} places of {} states", by_place.len(), all.len());
+        fewer += all.len() - by_place.len();
+    }
+    assert!(fewer > 50_000, "{fewer}");
+}
+
+/// Moves that return nearly the same are not taken for equally good ones.
+#[test]
+fn moves_that_are_nearly_as_good_are_told_apart() {
+    for seed in 600..700 {
+        let physics: Rc<dyn Physics> = Rc::new(Pairs(random(seed)));
+        let mut rng = PyRandom::from_text(&format!("pairs/{seed}"));
+        for agent in 0..2 {
+            let horizon = 2 + seed as usize % 3;
+            let mut exact = Exact::new(physics.clone(), horizon, GAMMA, REFERENCE_BRANCHES, 1_000_000);
+            let minds = some(&mut exact, agent, 2, 4, &mut rng, None);
+            check(&mut exact, agent, horizon, 3, &minds, &format!("pairs of domain {seed}"));
         }
         belief::reset();
     }
-    assert!(apart > 60, "{apart}");
 }
 
 /// One observation leads to the mind that `after` names for it, and only the belief behind it is formed.
@@ -515,15 +569,15 @@ fn work_is_as_it_was() {
         belief::reset();
     }
     let right = [
-        ("tiger-joint-v1", 0, [520, 188, 386, 327, 49, 26]),
-        ("tiger-joint-v1", 1, [542, 84, 386, 295, 23, 26]),
-        ("tiger-joint-v1", 2, [889, 0, 128, 82, 7, 7]),
-        ("uav-v1", 0, [14373, 2365, 4654, 1394, 117, 115]),
-        ("uav-v1", 1, [19090, 369, 3357, 1197, 43, 115]),
-        ("uav-v1", 2, [119952, 0, 1424, 378, 11, 25]),
-        ("pe-r23-v2", 0, [150819, 3752, 5971, 1724, 81, 268]),
-        ("pe-r23-v2", 1, [150819, 3752, 5971, 1724, 81, 268]),
-        ("pe-r23-v2", 2, [157462, 2368, 5941, 1718, 69, 268]),
+        ("tiger-joint-v1", 0, [522, 84, 298, 294, 23, 26]),
+        ("tiger-joint-v1", 1, [522, 84, 298, 294, 23, 26]),
+        ("tiger-joint-v1", 2, [895, 0, 120, 102, 7, 7]),
+        ("uav-v1", 0, [15167, 324, 1098, 1102, 40, 104]),
+        ("uav-v1", 1, [15167, 324, 1098, 1102, 40, 104]),
+        ("uav-v1", 2, [98716, 0, 542, 373, 11, 27]),
+        ("pe-r23-v2", 0, [55314, 1470, 763, 1116, 51, 172]),
+        ("pe-r23-v2", 1, [55314, 1470, 763, 1116, 51, 172]),
+        ("pe-r23-v2", 2, [55314, 1470, 763, 1116, 51, 172]),
     ];
     assert_eq!(found, right, "the work has changed");
 }
@@ -557,10 +611,8 @@ fn counts_are_those_of_the_stores() {
                 assert_eq!(one.counts.lookups, c.lookups + tables * entries, "{what}: look-ups of a look");
                 let shown = recount(&one);
                 assert_eq!((one.counts.law, one.counts.upper + one.counts.lower + one.counts.vectors), (shown[0], shown[1]), "{what}: after a look");
-                // The first of the states of each place, each move of both, each next state.
-                let met: Vec<u32> = (0..one.place_of.len() as u32).filter(|&s| one.place_of[s as usize] != NONE).collect();
-                let ways: usize = met.iter().map(|&s| (0..one.n).map(|a| (0..one.others).map(|b| one.event(s, a, b).len()).sum::<usize>()).sum::<usize>()).sum();
-                assert!(one.counts.same >= ways as u64 && (one.counts.same > ways as u64 || horizon == 1 || one.observations.len() == 1), "{what}: finding places");
+                let met = one.place_of.iter().filter(|&&place| place != NONE).count() as u64;
+                assert!(one.counts.same >= met && (one.counts.same > met || horizon == 1 || one.observations.len() == 1), "{what}: finding places and news");
             }
         }
         belief::reset();
