@@ -106,6 +106,7 @@ impl Minds {
         let (minds, free) = self.depths.take().map_or_else(Default::default, |d| (d.minds, d.free));
         let before = self.counts.rounds[LEVELS - 1];
         let mut d = Depths { start, prior, view, form, minds, free, before, ask_at: 1, strangers: Vec::new(), opened: Vec::new() };
+        self.begins_anew = form != Form::Split;
         let planted = self.plant_depths(&mut d, history, first);
         self.depths = Some(Box::new(d));
         let mut t = planted?;
@@ -214,7 +215,7 @@ impl Minds {
 
     /// Whether this is agent i's own search and begins anew for one more level.
     pub(super) fn restarts(&self, t: &Tree) -> bool {
-        t.level == LEVELS - 1 && self.depths.as_ref().is_some_and(|d| d.form != Form::Split)
+        t.level == LEVELS - 1 && self.begins_anew
     }
 
     /// Whether the levels that are not opened keep these two actions apart however the minds turn out that are opened: what no work can narrow is wider

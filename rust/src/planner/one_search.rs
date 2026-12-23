@@ -295,6 +295,8 @@ pub struct Minds {
     pub cap: Cap,
     /// With a belief over all levels of the other agent: what the strangers in agent i's search stand for.
     pub depths: Option<Box<Depths>>,
+    /// Whether agent i's own search begins anew when it needs one level more; known before its first mass comes.
+    begins_anew: bool,
     /// How often a model saw what it holds impossible (`Config::refuted`).
     pub refuted: u64,
     /// Steps since the start, for the looks at the memory and at the tables, which cost something themselves.
@@ -345,6 +347,7 @@ impl Minds {
             counts: Counts::default(),
             cap: Cap::NONE,
             depths: None,
+            begins_anew: false,
             refuted: 0,
             steps: 0,
             changes: Vec::new(),
