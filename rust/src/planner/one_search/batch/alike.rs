@@ -1,8 +1,8 @@
 //! Observations that make no difference.
 //!
 //! - Own ones that tell the same: their probabilities are in one proportion under every law of own observations that can come. All of them lead to the
-//!   same history, so its mass is formed for the first of them alone. Which laws can come is read at each history. What a set of laws tells depends on
-//!   the domain alone and is found out once for all beliefs.
+//!   same history, so its mass is formed for the first of them alone. Which laws can come is found once for each list of possible states and actions
+//!   (`lists.rs`). What a set of laws tells depends on the domain alone and is found out once for all beliefs.
 //! - Those of a model that lead it to the same next model: their probabilities are added up once for the model, its action and the law of its
 //!   observations (`Ways`).
 //!

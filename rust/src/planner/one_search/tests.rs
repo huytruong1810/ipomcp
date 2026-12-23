@@ -524,6 +524,13 @@ fn examine_batches(physics: &Rc<dyn Physics>, horizon: usize, case: &Case, confi
             return Err(format!("round {k} says {values:?}, {:?} and the values are {q:?}", round.standing));
         }
     }
+    // Every lead that the answer has taken in, against the values and against what agent i's lower policy leaves of it.
+    let own = q.len();
+    for (k, [taken, again]) in minds.batch.taken.iter().enumerate() {
+        if let Some(j) = (0..own * own).find(|&j| j / own != j % own && taken[j] > min(q[j / own] - q[j % own], again[j]) + eps) {
+            return Err(format!("state {k} says that {} leads {} by at least {}, the lower policy by {}, and the values are {q:?}", j / own, j % own, taken[j], again[j]));
+        }
+    }
     let last = minds.batch.standing.ok_or("no answer")?;
     if last != minds.batch.rounds.last().ok_or("no round")?.standing || last.loss != 0.0 || v.certain >> last.leader & 1 == 0 || last.verdict.certain & v.certain != v.certain {
         return Err(format!("the search ends with {v:?} and tells {last:?}"));
@@ -675,6 +682,7 @@ fn examine_all(domain: &str, level: usize, horizon: usize, steps: usize, seeds: 
             let k = seed as usize + 5 * j + steps + level;
             (config.on_the_way, config.paid, config.part) = (k % 2 == 1, k / 2 % 2 == 1, [0.5, 0.25, 0.125][k % 3]);
             config.hold = if k % 5 == 0 { 0 } else { config.hold };
+            config.deep = (seed as usize + j) % 2 == 0;
         }
         let first = [(&settings[0], false), (&control, false), (&eager, seed % 3 == 0)];
         let only = std::env::var("ONE_SEARCH_ONLY").is_ok();
@@ -811,6 +819,47 @@ fn what_is_let_go_changes_no_answer() {
         assert!(problems > 25 && fewer > 10, "{fewer} of {problems} decisions let something go");
     };
     std::thread::Builder::new().stack_size(256 << 20).spawn(run).unwrap().join().unwrap();
+}
+
+/// Only masses whose reward is zero are left out of a product. Every pair of a list is looked at once for each own action, and as long as every pair has
+/// paid nothing is looked for.
+#[test]
+fn only_what_pays_is_multiplied() {
+    let mut kinds = [0, 0];
+    for domain in ["uav-v1", "uav-v4", "tiger-joint-v1", "pe-r2-v1", "rc-cap4-v1", "small"] {
+        let physics = physics_of(domain, 3);
+        let mut minds = Minds::new(&physics, 3, GAMMA, Config { batch: true, ..Config::default() });
+        for agent in 0..2 {
+            let (own, others) = (minds.side[agent].n, minds.side[agent].others);
+            let mut states: std::collections::BTreeSet<u32> = physics.initial().iter().map(|x| x.0).take(40).collect();
+            for _ in 0..2 {
+                let next = |&s| (0..own * others).flat_map(|k| minds.side[agent].event(s, k / others, k % others).next.iter().map(|x| x.to).collect::<Vec<_>>()).collect::<Vec<_>>();
+                let more: Vec<u32> = states.clone().iter().flat_map(next).take(200).collect();
+                states.extend(more);
+            }
+            let all: Vec<(u32, u32)> = (0..).zip(&states).map(|(n, &s)| (s, 1 + n % ((1 << others) - 1))).collect();
+            let mut right = vec![vec![0; all.len()]; own];
+            for (a, row) in right.iter_mut().enumerate() {
+                for (x, &(s, law)) in row.iter_mut().zip(&all) {
+                    *x = bits(law).filter(|&k| minds.side[agent].event(s, a, k).reward != 0.0).fold(0, |m, k| m | 1 << k);
+                }
+            }
+            let everything = right.iter().all(|row| row.iter().zip(&all).all(|(x, y)| *x == y.1));
+            let (before, pairs) = (minds.batch.lists.made, all.iter().map(|x| x.1.count_ones() as u64).sum::<u64>());
+            for looks in [if everything { 0 } else { own as u64 * pairs }, 0] {
+                let before = minds.batch.lists.made;
+                for (found, row) in minds.paying((agent, 2), &all, &mut None, 0..own).iter().zip(&right) {
+                    let mut told = vec![0; all.len()];
+                    found.iter().for_each(|x| told[x.0 as usize] = x.1);
+                    assert_eq!(&told, row, "{domain}, agent {agent}");
+                }
+                assert_eq!(minds.batch.lists.made - before, looks, "{domain}, agent {agent}");
+            }
+            assert!(all.len() > 1 && minds.batch.lists.made - before <= own as u64 * pairs);
+            kinds[everything as usize] += 1;
+        }
+    }
+    assert!(kinds.iter().all(|&k| k > 1), "{kinds:?}");
 }
 
 /// The verdict from the ends of the intervals is that of all margins, ties and values at the thresholds included.

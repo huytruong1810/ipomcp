@@ -130,6 +130,9 @@ pub struct Config {
     pub hold: usize,
     /// With `batch`: what every round found and chose is noted.
     pub record: bool,
+    /// For the checks, with `batch`: a pass goes on until nothing is left to go on, however little agent i's own part is. So open mass stands deeper.
+    #[cfg(test)]
+    pub deep: bool,
     /// Models of level 1 share one graph of beliefs.
     pub share: bool,
     /// Histories of one search with the same steps to go and the same mass up to a factor, waiting mass included, are one history.
@@ -171,6 +174,8 @@ impl Default for Config {
             on_the_way: false,
             hold: 1 << 24,
             record: false,
+            #[cfg(test)]
+            deep: false,
             share: true,
             shared: false,
             merge: true,
@@ -206,6 +211,10 @@ pub struct Counts {
     /// The bookkeeping, no work: numbers read from what a search keeps (masses, bounds, sums, lists, plans) to choose, to add up, to compare and to
     /// bring its plans up to date, as far as they are no part of a product.
     pub reads: [u64; LEVELS],
+    /// With `Config::batch`, for every mass of a belief that has been put together: two for the whole that it is added to and divided by; and one for being
+    /// compared with an equal belief or copied, as every state of a list that is looked for.
+    pub scaled: [u64; LEVELS],
+    pub equal: [u64; LEVELS],
     /// Actions opened at a history, histories with mass, rounds.
     pub opened: [u64; LEVELS],
     pub nodes: [u64; LEVELS],
@@ -229,6 +238,11 @@ impl Counts {
     /// The products and the look-ups: the measure of the work, which `--budget` limits.
     pub fn work(&self) -> u64 {
         self.products() + self.lookups.iter().chain(&self.asked).sum::<u64>()
+    }
+
+    /// The work and the bookkeeping.
+    pub fn all(&self) -> u64 {
+        self.work() + self.reads.iter().chain(&self.scaled).chain(&self.equal).sum::<u64>()
     }
 }
 
@@ -399,7 +413,9 @@ impl Minds {
     pub fn later(self, physics: &Rc<dyn Physics>) -> Minds {
         let mut one = self.one;
         one.iter_mut().flatten().for_each(|one| one.table.forget());
-        Minds { side: self.side, told: self.told, one, cap: self.cap, ..Minds::new(physics, self.horizon, self.gamma, self.config) }
+        let mut later = Minds { side: self.side, told: self.told, one, cap: self.cap, ..Minds::new(physics, self.horizon, self.gamma, self.config) };
+        later.batch.lists = self.batch.lists;
+        later
     }
 
     /// By agent: the products behind the tables over physical states that have been made.
@@ -565,7 +581,8 @@ impl Minds {
 
     /// The model of level 2 or above with these atoms, in any order and scale.
     fn tree_item(&mut self, agent: usize, level: usize, atoms: Vec<Atom>) -> Result<u32, Error> {
-        let atoms = if self.config.batch { self.scaled(agent, atoms).0 } else { by_item(atoms).0.into() };
+        let atoms = if self.config.batch { self.scaled((agent, level), atoms).0 } else { by_item(atoms).0.into() };
+        self.counts.equal[level] += if self.config.batch { atoms.len() as u64 } else { 0 };
         self.item_holding(agent, level, atoms)
     }
 

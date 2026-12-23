@@ -2,7 +2,12 @@
 //!
 //! Every round begins with the root alone. Histories of one round with the same mass are one, and so are states that lead on in the same way
 //! (`Side::first`). What the tables say about a unit of mass is worked out once in a decision for the same states, steps to go and possible actions
-//! (`Unit`).
+//! (`Unit`). Masses are multiplied by rewards that are not zero alone (`lists.rs`): in the expected reward of an action that goes on, and at the last
+//! step, where the tables hold the expected rewards.
+//!
+//! What is counted. A product counts one with its place in a sum. Every mass or number of a sum without products counts one unless it stands alone, as in
+//! the other programs. A stored number that is read again since something behind it has changed counts one, for all that is asked of it then. A belief that
+//! has been put together counts three for each mass (`Counts::scaled`, `Counts::equal`). What is only moved, sorted or found by a key does not count.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
@@ -12,7 +17,6 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::super::tree::Onward;
 use super::super::{bits, by_model, distance, joined, mark_of, quantized, Atom, Error, Item, Mass, Minds, SAME};
-use super::alike::Alike;
 use super::Meets;
 use crate::num::{argmax, max};
 
@@ -27,6 +31,8 @@ pub(super) struct Unit {
     least: Vec<f64>,
     most: Vec<f64>,
     mean: Vec<(f64, f64)>,
+    /// The own actions for which the first two are not both zero, as they can be at the last step.
+    pays: u32,
     /// Where a search begins, `[x * own + b]`: the smallest lead of x over b, the models playing one action against both.
     leads: Vec<f64>,
 }
@@ -47,6 +53,8 @@ pub(super) struct Cell {
 #[cfg_attr(test, derive(Clone))]
 pub(super) struct Story {
     pub r: usize,
+    /// The number of the list of `by_law`, once it was asked for (`lists.rs`).
+    list: Option<u32>,
     /// Models that are not told apart here, since all of them are solved before their mass goes on.
     unsolved: Vec<u32>,
     pub atoms: Rc<[Atom]>,
@@ -68,6 +76,8 @@ pub(super) struct Story {
     stale: u32,
     pub lo: Vec<f64>,
     pub up: Vec<f64>,
+    /// The largest upper value.
+    top: f64,
     /// The own actions of the lower and of the upper plan.
     pub act_lo: usize,
     pub act_up: usize,
@@ -108,6 +118,26 @@ pub struct Page {
     pub waits: Vec<u32>,
 }
 
+/// Masses by key, those of the same one added up.
+#[derive(Default)]
+struct Sums<K>(BTreeMap<K, (f64, u64)>);
+
+impl<K: Ord> Sums<K> {
+    fn add(&mut self, key: K, w: f64) {
+        let sum = self.0.entry(key).or_default();
+        *sum = (sum.0 + w, sum.1 + 1);
+    }
+
+    /// How many masses were added up. One that stands alone is not among them.
+    fn added(&self) -> u64 {
+        self.0.values().map(|x| x.1).filter(|&many| many > 1).sum()
+    }
+
+    fn each(self) -> Vec<(K, f64)> {
+        self.0.into_iter().map(|(key, sum)| (key, sum.0)).collect()
+    }
+}
+
 /// Mass and rows merged here are the same up to this part of `SAME`.
 const CLOSE: f64 = SAME / 2.0;
 
@@ -124,7 +154,8 @@ pub(super) fn first_best(values: &[f64], even: f64) -> usize {
 
 impl Minds {
     /// Mass of this agent's search at the first states of their kind, joined and scaled to total 1; and its total.
-    pub fn scaled(&mut self, agent: usize, mut mass: Vec<Atom>) -> (Rc<[Atom]>, f64) {
+    pub fn scaled(&mut self, (agent, level): (usize, usize), mut mass: Vec<Atom>) -> (Rc<[Atom]>, f64) {
+        self.counts.scaled[level] += 2 * mass.len() as u64;
         mass.iter_mut().for_each(|x| x.0 = self.side[agent].first(x.0));
         let total: f64 = mass.iter().map(|x| x.2).sum();
         let mut atoms = joined(mass);
@@ -136,6 +167,7 @@ impl Minds {
     pub(super) fn story_of(&mut self, g: &mut Graph, who: (usize, usize), r: usize, atoms: Rc<[Atom]>, meets: Meets) -> Result<u32, Error> {
         self.allowed()?;
         let (agent, level) = who;
+        self.counts.equal[level] += atoms.len() as u64;
         let place = (r, mark_of(&atoms));
         let same = |n: &&u32| distance(&g.stories[**n as usize].atoms, &atoms, (1.0, 1.0)) <= CLOSE;
         if let Some(&n) = g.index.get(&place).and_then(|found| found.iter().find(same)) {
@@ -166,20 +198,21 @@ impl Minds {
         let (own, others, r) = (self.side[agent].n, self.side[agent].others, story.r);
         let mut settled: Vec<Mass> = Vec::new();
         let mut alone: BTreeMap<(u32, u32), Vec<(u32, f64)>> = BTreeMap::new();
-        let mut together: BTreeMap<u32, f64> = BTreeMap::new();
+        let mut together: Sums<u32> = Sums::default();
         let mut cells = Vec::new();
-        self.counts.reads[level] += came.len() as u64;
+        let mut read = came.len();
         for (item, states) in came {
             let Item { done, possible, .. } = self.items[item as usize];
             if done {
                 settled.push((item, states));
             } else if !apart {
                 story.unsolved.push(item);
-                states.iter().for_each(|&(s, w)| *together.entry(s).or_default() += w);
+                states.iter().for_each(|&(s, w)| together.add(s, w));
             } else if let [(s, w)] = states[..] {
                 alone.entry((s, possible)).or_default().push((item, w));
             } else {
                 let mass = states.iter().map(|x| x.1).sum();
+                read += states.len();
                 self.counts.lookups[level] += states.len() as u64;
                 let unit = self.unit(who, r, possible, states.iter().map(|x| (x.0, x.1 / mass)).collect());
                 cells.push(Cell { unit, mass, models: vec![(item, mass)], returns: Vec::new() });
@@ -187,21 +220,25 @@ impl Minds {
         }
         for ((s, possible), models) in alone {
             let unit = self.unit(who, r, possible, vec![(s, 1.0)]);
+            read += if models.len() > 1 { models.len() } else { 0 };
             cells.push(Cell { unit, mass: models.iter().map(|x| x.1).sum(), models, returns: Vec::new() });
         }
-        let mut rest = vec![(0.0, 0.0); own];
-        for (s, w) in together {
-            if r == self.horizon {
-                // Where a model begins, one action of the others is taken for the difference of two of its own.
-                let unit = self.unit(who, r, (1 << others) - 1, vec![(s, 1.0)]);
+        self.counts.reads[level] += read as u64 + together.added();
+        let (mut together, mut rest, any) = (together.each(), vec![(0.0, 0.0); own], (1 << others) - 1);
+        if r == self.horizon {
+            // Where a model begins, one action of the others is taken for the difference of two of its own.
+            for (s, w) in together.drain(..) {
+                let unit = self.unit(who, r, any, vec![(s, 1.0)]);
                 cells.push(Cell { unit, mass: w, models: Vec::new(), returns: Vec::new() });
-                continue;
             }
+        }
+        let pays = self.pays_at(who, r, &together.iter().map(|x| (x.0, any)).collect::<Vec<_>>());
+        for ((s, w), pays) in together.into_iter().zip(pays) {
             let (up, lo) = (self.side[agent].above(r, s), self.side[agent].below(r, s));
-            for (a, open) in rest.iter_mut().enumerate() {
-                *open = (open.0 + w * lo[a], open.1 + w * up[a]);
+            for a in bits(pays) {
+                rest[a] = (rest[a].0 + w * lo[a], rest[a].1 + w * up[a]);
             }
-            self.counts.lookups[level] += 2 * own as u64;
+            self.counts.lookups[level] += 2 * pays.count_ones() as u64;
         }
         story.cells = cells;
         self.add_settled(who, story, settled);
@@ -210,33 +247,46 @@ impl Minds {
 
     /// Mass of solved models is added to the settled mass of a history, by state and by the law of the models.
     fn add_settled(&mut self, who: (usize, usize), story: &mut Story, mass: Vec<Mass>) {
-        let (own, others, r) = (self.side[who.0].n, self.side[who.0].others, story.r);
-        let mut settled: BTreeMap<(u32, u32), f64> = BTreeMap::new();
+        let (others, r) = (self.side[who.0].others, story.r);
+        let mut settled: Sums<(u32, u32)> = Sums::default();
         for (item, states) in mass {
             let law = self.items[item as usize].possible;
-            for (s, w) in states {
-                *settled.entry((s, law)).or_default() += w;
-            }
+            states.iter().for_each(|&(s, w)| settled.add((s, law), w));
         }
-        let mut looks = 0;
-        for ((s, law), w) in settled {
+        self.counts.reads[who.1] += settled.added();
+        let settled = settled.each();
+        let (mut looks, pays) = (0, self.pays_at(who, r, &settled.iter().map(|x| x.0).collect::<Vec<_>>()));
+        story.list = None;
+        for (((s, law), w), pays) in settled.into_iter().zip(pays) {
             story.by_law.push((s, law, w));
+            looks += pays.count_ones() as usize * ends(r);
+            let mut add = |a: usize, lo: f64, up: f64| {
+                let (table, low) = (&mut story.table[a], w * lo);
+                *table = (table.0 + low, table.1 + if ends(r) == 1 { low } else { w * up });
+            };
             if law.count_ones() > 1 {
                 let unit = self.unit(who, r, law, vec![(s, 1.0)]);
-                story.table.iter_mut().zip(&unit.mean).for_each(|(x, y)| *x = (x.0 + w * y.0, x.1 + w * y.1));
-                looks += own * ends(r);
-                continue;
+                bits(pays).for_each(|a| add(a, unit.mean[a].0, unit.mean[a].1));
+            } else {
+                let (pair, k) = (self.side[who.0].pair(r, s), law.trailing_zeros() as usize);
+                bits(pays).for_each(|a| add(a, pair.lo[a * others + k], pair.up[a * others + k]));
             }
-            let (pair, part) = (self.side[who.0].pair(r, s), w / law.count_ones() as f64);
-            for (a, table) in story.table.iter_mut().enumerate() {
-                for k in bits(law) {
-                    table.0 += part * pair.lo[a * others + k];
-                    table.1 += part * pair.up[a * others + k];
-                }
-            }
-            looks += own * law.count_ones() as usize * ends(r);
         }
         self.counts.lookups[who.1] += looks as u64;
+    }
+
+    /// For each of these states, given with the possible actions of the models there, the own actions that pay or cost anything with one step to go; before
+    /// it all of them.
+    fn pays_at(&mut self, who: (usize, usize), r: usize, all: &[(u32, u32)]) -> Vec<u32> {
+        let own = self.side[who.0].n;
+        if r > 1 {
+            return vec![(1 << own) - 1; all.len()];
+        }
+        let mut pays = vec![0; all.len()];
+        for (a, places) in self.paying(who, all, &mut None, 0..own).iter().enumerate() {
+            places.iter().for_each(|x| pays[x.0 as usize] |= 1 << a);
+        }
+        pays
     }
 
     /// The bounds of a history from its settled mass, its cells and other open mass, `rest`.
@@ -245,23 +295,26 @@ impl Minds {
         story.open = rest;
         story.gaps = vec![0.0; if story.r == self.horizon { own * own } else { 0 }];
         for cell in &story.cells {
-            let Unit { least, most, leads, .. } = &*cell.unit;
-            for (a, open) in story.open.iter_mut().enumerate() {
+            let Unit { least, most, leads, pays, .. } = &*cell.unit;
+            for a in bits(*pays) {
+                let open = &mut story.open[a];
                 *open = (open.0 + cell.mass * least[a], open.1 + cell.mass * most[a]);
             }
             story.gaps.iter_mut().zip(leads).for_each(|(gap, lead)| *gap += cell.mass * lead);
+            self.counts.lookups[level] += 2 * pays.count_ones() as u64 + leads.len() as u64;
         }
-        self.counts.lookups[level] += (story.cells.len() * (own * ends(story.r) + story.gaps.len())) as u64;
         for a in 0..own {
             (story.lo[a], story.up[a]) = (story.table[a].0 + story.open[a].0, story.table[a].1 + story.open[a].1);
         }
         story.choose(self.even[agent]);
-        self.counts.reads[level] += 2 * own as u64;
+        // Both bounds of every action, and before that the two parts of each if there is open mass.
+        self.counts.reads[level] += if story.unsolved() || !story.cells.is_empty() { 4 } else { 2 } * own as u64;
     }
 
     /// What the tables say about a unit of mass at these states with r steps to go.
     fn unit(&mut self, (agent, level): (usize, usize), r: usize, possible: u32, states: Vec<(u32, f64)>) -> Rc<Unit> {
         let (own, others) = (self.side[agent].n, self.side[agent].others);
+        self.counts.equal[level] += states.len() as u64;
         let key = (agent, r, possible, states.iter().map(|&(s, p)| (s, quantized(p))).collect::<Box<[_]>>());
         let close = |unit: &&Rc<Unit>| unit.states.iter().zip(&states).map(|(x, y)| (x.1 - y.1).abs()).sum::<f64>() <= CLOSE / 2.0;
         if let Some(unit) = self.batch.units.get(&key).and_then(|found| found.iter().find(close)) {
@@ -272,16 +325,22 @@ impl Minds {
             let pair = self.side[agent].pair(r, s);
             for k in (0..own).flat_map(|a| bits(possible).map(move |k| a * others + k)) {
                 lo[k] += p * pair.lo[k];
-                up[k] += p * pair.up[k];
+                up[k] += if ends(r) == 1 { 0.0 } else { p * pair.up[k] };
             }
+        }
+        if ends(r) == 1 {
+            up.clone_from(&lo);
         }
         let many = possible.count_ones() as usize;
         self.counts.lookups[level] += (states.len() * own * many * ends(r)) as u64;
+        // The means and the extremes, and the leads: each of these sums is read once for them.
+        self.counts.reads[level] += (if many > 1 { 2 * own * many * ends(r) } else { 0 } + if r == self.horizon { own * own * many } else { 0 }) as u64;
         let mean = |row: &[f64], a: usize| bits(possible).map(|k| row[a * others + k]).sum::<f64>() / many as f64;
         let lead = |x: usize, b: usize| least(possible, |k| lo[x * others + k] - up[b * others + k]);
         let unit = Rc::new(Unit {
             least: (0..own).map(|a| least(possible, |k| lo[a * others + k])).collect(),
             most: (0..own).map(|a| -least(possible, |k| -up[a * others + k])).collect(),
+            pays: (0..own).filter(|&a| r > 1 || bits(possible).any(|k| lo[a * others + k] != 0.0)).fold(0, |m, a| m | 1 << a),
             mean: (0..own).map(|a| (mean(&lo, a), mean(&up, a))).collect(),
             leads: if r == self.horizon { (0..own * own).map(|k| lead(k / own, k % own)).collect() } else { Vec::new() },
             states,
@@ -296,19 +355,20 @@ impl Minds {
     pub(super) fn go_on_from(&mut self, g: &mut Graph, who: (usize, usize), n: u32, a: usize, meets: Meets) -> Result<(), Error> {
         self.allowed()?;
         let ((agent, level), r) = (who, g.stories[n as usize].r);
-        let (settled, by_law) = (g.stories[n as usize].settled().into_owned(), joined(g.stories[n as usize].by_law.clone()));
-        // The expected reward, for which the models themselves do not matter; and whether own observations are drawn at all.
-        let (mut reward, mut drawn) = (0.0, false);
-        for &(s, law, w) in &by_law {
+        let (settled, mut by_law, mut list) = (g.stories[n as usize].settled().into_owned(), Sums::default(), g.stories[n as usize].list);
+        g.stories[n as usize].by_law.iter().for_each(|&(s, law, w)| by_law.add((law, s), w));
+        self.counts.reads[level] += by_law.added();
+        // The expected reward, for which the models themselves do not matter.
+        let (all, weights): (Vec<(u32, u32)>, Vec<f64>) = by_law.each().into_iter().map(|((law, s), w)| ((s, law), w)).unzip();
+        let mut reward = 0.0;
+        for &(at, pays) in self.paying(who, &all, &mut list, a..a + 1)[0].iter() {
+            let ((s, law), w) = (all[at as usize], weights[at as usize]);
             let q = w / law.count_ones() as f64;
-            for k in bits(law) {
-                let event = self.side[agent].event(s, a, k);
-                self.counts.rows[level] += 1;
-                reward += q * event.reward;
-                drawn |= event.next.iter().any(|x| x.own.len() > 1);
-            }
+            bits(pays).for_each(|k| reward += q * self.side[agent].event(s, a, k).reward);
+            self.counts.rows[level] += pays.count_ones() as u64;
         }
-        let alike = if drawn { self.told_after(who, a, &by_law) } else { Rc::default() };
+        let alike = self.told_after(who, &all, &mut list, a);
+        g.stories[n as usize].list = list;
         let mut flat = Onward::default();
         for (s, item, w) in settled {
             let law = self.items[item as usize].possible;
@@ -316,11 +376,12 @@ impl Minds {
             for k in bits(law) {
                 let event = self.side[agent].event(s, a, k);
                 for x in event.next.iter() {
-                    let own = if drawn { alike.firsts(self.told[agent].number(&x.own)) } else { &x.own };
+                    let own = alike.as_ref().map_or(&x.own[..], |alike| alike.firsts(self.told[agent].number(&x.own)));
+                    let to = self.side[agent].first(x.to);
                     let ways = self.ways(item, k, &x.other, level)?;
                     self.counts.rows[level] += (own.len() * ways.len()) as u64;
                     for &(next, p_other) in &self.batch.ways.list[ways] {
-                        own.iter().for_each(|&(o, p)| flat.add(o, next, x.to, q * x.p * p * p_other));
+                        own.iter().for_each(|&(o, p)| flat.add(o, next, to, q * x.p * p * p_other));
                     }
                 }
             }
@@ -329,23 +390,26 @@ impl Minds {
         flat.atoms.into_iter().for_each(|(o, m, s, w)| behind.entry(o).or_default().push((s, m, w)));
         let mut seen: Vec<(u32, u32, f64)> = Vec::new();
         for (o, mass) in behind {
-            let (mass, p) = self.scaled(agent, mass);
+            let (mass, p) = self.scaled(who, mass);
             seen.push((o, self.story_of(g, who, r - 1, mass, meets)?, p));
         }
-        for &(o, first, factor) in &alike.others {
+        for &(o, first, factor) in alike.iter().flat_map(|alike| &alike.others) {
             let &(_, kid, p) = seen.iter().find(|x| x.0 == first).expect("the first observation of a kind has mass where another one has");
             seen.push((o, kid, factor * p));
+            self.counts.rows[level] += 1;
         }
-        self.counts.rows[level] += alike.others.len() as u64;
         seen.sort_unstable_by_key(|x| x.0);
-        let mut kids: Vec<(u32, f64)> = Vec::new();
+        let (mut kids, mut many): (Vec<(u32, f64)>, Vec<u64>) = Default::default();
         for &(_, kid, p) in &seen {
-            match kids.iter_mut().find(|x| x.0 == kid) {
-                Some(x) => x.1 += p,
-                None => kids.push((kid, p)),
+            match kids.iter().position(|x| x.0 == kid) {
+                Some(k) => (kids[k].1, many[k]) = (kids[k].1 + p, many[k] + 1),
+                None => {
+                    kids.push((kid, p));
+                    many.push(1);
+                }
             }
         }
-        self.counts.rows[level] += (seen.len() - kids.len()) as u64;
+        self.counts.reads[level] += many.iter().filter(|&&many| many > 1).sum::<u64>();
         kids.iter().for_each(|&(kid, _)| g.stories[kid as usize].above.push((n, a)));
         let story = &mut g.stories[n as usize];
         (story.kids[a], story.seen[a], story.reward[a]) = (kids, seen, reward);
@@ -354,20 +418,6 @@ impl Minds {
         g.stale.insert((r, n));
         self.counts.opened[level] += 1;
         Ok(())
-    }
-
-    /// What the own observations tell after `a` from this mass, which is given by state and by the law of the models.
-    fn told_after(&mut self, (agent, level): (usize, usize), a: usize, by_law: &[(u32, u32, f64)]) -> Rc<Alike> {
-        let mut laws = Vec::new();
-        for &(s, law, _) in by_law {
-            for k in bits(law) {
-                for x in self.side[agent].event(s, a, k).next.iter() {
-                    laws.push(self.told[agent].number(&x.own));
-                }
-            }
-        }
-        self.counts.reads[level] += laws.len() as u64;
-        self.told[agent].alike(laws)
     }
 
     /// The models at a history are solved and their mass goes on under `a`, unless the tables tell the value now: so it is with one step to go.
@@ -405,6 +455,8 @@ impl Minds {
             solved.extend(now.iter().flat_map(|&(x, w)| cell.unit.states.iter().map(move |&(s, p)| (s, x, w * p))));
             if !now.is_empty() {
                 cell.mass = cell.models.iter().map(|x| x.1).sum();
+                // Their masses state by state, and the sum of the others.
+                self.counts.reads[who.1] += (now.len() * cell.unit.states.len() + if cell.models.len() > 1 { cell.models.len() } else { 0 }) as u64;
             }
         }
         story.cells.retain(|cell| !cell.models.is_empty());
@@ -438,7 +490,8 @@ impl Minds {
                     let kid = g.stories[kid as usize].value();
                     went = (went.0 + self.gamma * p * kid.0, went.1 + self.gamma * p * kid.1);
                 }
-                read += 2 * story.kids[a].len();
+                // The reward, both ends of the histories behind, and both of the open mass.
+                read += 1 + 2 * story.kids[a].len() + if story.cells.is_empty() { 0 } else { 2 };
                 let story = &mut g.stories[n as usize];
                 story.went[a] = went;
                 (story.lo[a], story.up[a]) = (went.0 + story.open[a].0, went.1 + story.open[a].1);
@@ -466,7 +519,8 @@ impl Minds {
         let (own, others) = (self.side[agent].n, self.side[agent].others);
         let mut order: Vec<(usize, u32)> = (0..g.stories.len() as u32).map(|n| (g.stories[n as usize].r, n)).collect();
         order.sort_unstable();
-        let (mut known, mut read) = (Returns::default(), 0);
+        // Of every history: has anything gone on there?
+        let (mut known, mut read) = (Returns::default(), order.len());
         for (_, n) in order {
             let opened = g.stories[n as usize].opened;
             if opened == 0 {
@@ -478,7 +532,7 @@ impl Minds {
                 for &(kid, p) in &story.kids[a] {
                     went += self.gamma * p * g.stories[kid as usize].value().0;
                 }
-                read += story.kids[a].len();
+                read += 1 + story.kids[a].len() + if story.cells.is_empty() { 0 } else { 1 };
                 let mut open = 0.0;
                 for c in 0..g.stories[n as usize].cells.len() {
                     let cell = &g.stories[n as usize].cells[c];
@@ -491,6 +545,7 @@ impl Minds {
                     }
                     self.counts.vectors[level] += unit.states.len() as u64 * unit.possible.count_ones() as u64;
                     open += least(unit.possible, |k| row[k]);
+                    read += unit.possible.count_ones() as usize;
                     let returns = &mut g.stories[n as usize].cells[c].returns;
                     returns.retain(|x| x.0 != a);
                     returns.push((a, row));
@@ -499,13 +554,16 @@ impl Minds {
                 (story.went[a].0, story.open[a].0) = (went, open);
                 story.lo[a] = went + open;
             }
-            g.stories[n as usize].choose(self.even[agent]);
+            let story = &mut g.stories[n as usize];
+            story.act_lo = first_best(&story.lo, self.even[agent]);
             read += own;
         }
         let story = &mut g.stories[root as usize];
         if story.opened != 0 && !story.cells.is_empty() {
             story.gaps = (0..own * own).map(|k| story.cells.iter().map(|cell| cell.lead(k / own, k % own)).sum()).collect();
-            read += story.cells.iter().map(|cell| 2 * own * cell.unit.possible.count_ones() as usize).sum::<usize>();
+            // By action whether it has gone on: one product for each action of the models, or one for all.
+            let looked = |cell: &Cell, x: usize| if cell.returned(x).is_some() { cell.unit.possible.count_ones() as usize } else { 1 };
+            read += story.cells.iter().map(|cell| (0..own).map(|x| own * looked(cell, x)).sum::<usize>()).sum::<usize>();
         }
         g.blind = known.blind;
         self.counts.reads[level] += read as u64;
@@ -521,6 +579,7 @@ impl Minds {
         }
         let event = self.side[agent].event(s, a, k);
         let mut value = event.reward;
+        self.counts.reads[level] += 1;
         for x in event.next.iter() {
             let to = self.side[agent].first(x.to);
             for &(o, p) in x.own.iter() {
@@ -606,6 +665,7 @@ impl Story {
     fn new(r: usize, own: usize, atoms: Rc<[Atom]>) -> Story {
         Story {
             r,
+            list: None,
             unsolved: Vec::new(),
             atoms,
             by_law: Vec::new(),
@@ -622,6 +682,7 @@ impl Story {
             stale: 0,
             lo: vec![0.0; own],
             up: vec![0.0; own],
+            top: 0.0,
             act_lo: 0,
             act_up: 0,
         }
@@ -638,11 +699,12 @@ impl Story {
     }
 
     pub fn value(&self) -> (f64, f64) {
-        (self.lo[self.act_lo], self.up.iter().copied().fold(f64::NEG_INFINITY, max))
+        (self.lo[self.act_lo], self.top)
     }
 
     fn choose(&mut self, even: f64) {
         (self.act_lo, self.act_up) = (first_best(&self.lo, even), first_best(&self.up, even));
+        self.top = self.up.iter().copied().fold(f64::NEG_INFINITY, max);
     }
 
     /// At a root, `[x * own + b]`: lower bounds on the lead of action x over b. An open model plays one action in the difference of the two.
@@ -713,12 +775,13 @@ impl Graph {
 #[cfg(test)]
 impl Minds {
     /// Every history of the last round worked out from nothing, its settled mass being what the open models leave of the whole: what the tables say about
-    /// both, and what lies behind every action that has gone on.
+    /// both, what lies behind every action that has gone on, and what the lower policy returns there for the open mass.
     pub fn audit(&mut self, g: &mut Graph, (agent, level): (usize, usize)) -> Result<(), String> {
         // Where the mass of a model went on because another search asked for it, the values may not have been worked out yet.
         self.bring(g, (agent, level));
         let (own, others) = (self.side[agent].n, self.side[agent].others);
         let far = |x: f64, y: f64| (x - y).abs() > 1e-10 * max(1.0, max(x.abs(), y.abs()));
+        let (g, mut returns) = (&*g, FxHashMap::default());
         for (n, story) in g.stories.iter().enumerate().filter(|x| !x.1.unsolved() && !x.1.atoms.is_empty()) {
             let wrong = |text: String| Err(format!("level {level}, history {n}, {} steps to go: {text}", story.r));
             let mut settled: BTreeMap<(u32, u32), f64> = story.atoms.iter().map(|&(s, x, w)| ((s, x), w)).collect();
@@ -727,7 +790,12 @@ impl Minds {
             if let Some(((s, x), w)) = settled.iter().find(|x| *x.1 < 0.0 || !self.items[x.0 .1 as usize].done) {
                 return wrong(format!("the mass {w} of model {x} at state {s} is neither open nor settled"));
             }
+            if story.value() != (story.lo[story.act_lo], story.up.iter().copied().fold(f64::NEG_INFINITY, max)) {
+                return wrong(format!("its value is not {:?}", story.value()));
+            }
+            let mut rows = Vec::new();
             for a in 0..own {
+                let gone = story.opened >> a & 1 == 1;
                 let (mut table, mut open) = ((0.0, 0.0), (0.0, 0.0));
                 for (&(s, x), w) in &settled {
                     let law = self.items[x as usize].possible;
@@ -739,14 +807,18 @@ impl Minds {
                 for cell in &story.cells {
                     let mut row = vec![(0.0, 0.0); others];
                     for (s, _, w) in cell.atoms() {
-                        let pair = self.side[agent].pair(story.r, s);
-                        row.iter_mut().enumerate().for_each(|(k, x)| *x = (x.0 + w * pair.lo[a * others + k], x.1 + w * pair.up[a * others + k]));
+                        for k in bits(cell.unit.possible) {
+                            let pair = self.side[agent].pair(story.r, s);
+                            let (lo, up) = (pair.lo[a * others + k], pair.up[a * others + k]);
+                            let lo = if gone { self.followed(g, agent, &mut returns, (n as u32, a), s, k)? } else { lo };
+                            row[k] = (row[k].0 + w * lo, row[k].1 + w * up);
+                        }
                     }
                     open.0 += least(cell.unit.possible, |k| row[k].0);
                     open.1 -= least(cell.unit.possible, |k| -row[k].1);
+                    rows.push(row);
                 }
-                let gone = story.opened >> a & 1 == 1;
-                if far(table.0, story.table[a].0) || far(table.1, story.table[a].1) || far(open.1, story.open[a].1) || (!gone && far(open.0, story.open[a].0)) {
+                if far(table.0, story.table[a].0) || far(table.1, story.table[a].1) || far(open.1, story.open[a].1) || far(open.0, story.open[a].0) {
                     return wrong(format!("the tables say {table:?} and {open:?} about action {a}, not {:?} and {:?}", story.table[a], story.open[a]));
                 }
                 if !gone {
@@ -785,8 +857,44 @@ impl Minds {
                     return wrong(format!("action {a} has the reward {} and [{}, {}], not {reward} and {value:?}; left behind {behind:?}", story.reward[a], story.lo[a], story.up[a]));
                 }
             }
+            for (k, gap) in story.gaps.iter().enumerate() {
+                let row = |a: usize, c: usize| &rows[a * story.cells.len() + c];
+                let right = (story.cells.iter().enumerate()).map(|(c, cell)| least(cell.unit.possible, |x| row(k / own, c)[x].0 - row(k % own, c)[x].1)).sum();
+                if far(right, *gap) {
+                    return wrong(format!("the open mass leaves {} a lead of {right} over {}, not {gap}", k / own, k % own));
+                }
+            }
         }
         Ok(())
+    }
+
+    /// What `a` returns from state `s` at history `n` if the other plays `k` now and the agent goes on as its page says, against the worst that the other
+    /// does later.
+    fn followed(&mut self, g: &Graph, agent: usize, known: &mut FxHashMap<(u32, usize, u32, usize), f64>, (n, a): (u32, usize), s: u32, k: usize) -> Result<f64, String> {
+        if let Some(&value) = known.get(&(n, a, s, k)) {
+            return Ok(value);
+        }
+        let (r, page, event) = (g.stories[n as usize].r, g.page(n), self.side[agent].event(s, a, k));
+        let (_, kids, blind) = page.opened.iter().find(|x| x.0 == a).expect("an action that has gone on");
+        let mut value = event.reward;
+        for next in event.next.iter() {
+            let to = self.side[agent].first(next.to);
+            for &(o, p) in next.own.iter() {
+                let kid = kids.iter().find(|x| x.0 == o).map(|x| x.1);
+                let blind = blind.iter().find(|x| x.0 == o).map(|x| x.1);
+                let act = kid.map(|kid| g.page(kid).act).or(blind).ok_or_else(|| format!("history {n}: no action behind {a} and observation {o}"))?;
+                let later = match kid.filter(|&kid| g.stories[kid as usize].opened >> act & 1 == 1) {
+                    Some(kid) => {
+                        let all = (0..self.side[agent].others).map(|k| self.followed(g, agent, known, (kid, act), to, k)).collect::<Result<Vec<f64>, String>>()?;
+                        least((1 << all.len()) - 1, |k| all[k])
+                    }
+                    None => self.side[agent].below(r - 1, to)[act],
+                };
+                value += self.gamma * next.p * p * later;
+            }
+        }
+        known.insert((n, a, s, k), value);
+        Ok(value)
     }
 }
 

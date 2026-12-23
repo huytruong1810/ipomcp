@@ -153,12 +153,14 @@ fn name(order: Order) -> &'static str {
 
 /// The counts of each kind by level, from level 1 to the decision's own.
 fn counts(c: &Counts, level: usize) -> Map<String, J> {
-    let kinds: [(&str, &[u64; LEVELS]); 14] = [
+    let kinds: [(&str, &[u64; LEVELS]); 16] = [
         ("rows", &c.rows),
         ("updates", &c.updates),
         ("vectors", &c.vectors),
         ("lookups", &c.lookups),
         ("reads", &c.reads),
+        ("scaled", &c.scaled),
+        ("equal", &c.equal),
         ("opened", &c.opened),
         ("histories", &c.nodes),
         ("rounds", &c.rounds),
@@ -173,7 +175,7 @@ fn counts(c: &Counts, level: usize) -> Map<String, J> {
     out.insert("work".into(), J::from(c.work()));
     out.insert("products".into(), J::from(c.products()));
     // What the searches read to choose, to sum up, to compare and to renew their plans, as far as it is no part of a product: no work.
-    out.insert("bookkeeping".into(), J::from(c.reads.iter().sum::<u64>()));
+    out.insert("bookkeeping".into(), J::from(c.all() - c.work()));
     for (kind, by_level) in kinds {
         out.insert(kind.into(), J::from(by_level[1..=level].to_vec()));
     }
@@ -378,7 +380,7 @@ fn in_batches(minds: &mut Minds, problem: &Problem, model: &Model, args: &Args, 
         line.extend(counts(counted, problem.level));
         // What was made from the physics alone, which a later decision finds; with it, everything that is counted.
         line.insert("made".into(), J::from(made_now - made));
-        line.insert("everything".into(), J::from(counted.work() + counted.reads.iter().sum::<u64>() + made_now - made));
+        line.insert("everything".into(), J::from(counted.all() + made_now - made));
         if let (Some(read), Some(started)) = (read, started) {
             line.insert("cpu_seconds".into(), J::from(read - started));
         }

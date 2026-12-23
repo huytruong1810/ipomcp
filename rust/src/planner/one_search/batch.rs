@@ -24,6 +24,7 @@
 
 mod alike;
 mod history;
+mod lists;
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
@@ -40,6 +41,7 @@ pub use alike::Told;
 use alike::Ways;
 pub use history::Graph;
 use history::{first_best, Cell, Story, Units};
+pub use lists::Lists;
 
 /// What is done about a model that a search meets.
 #[derive(Clone, Copy, PartialEq)]
@@ -60,6 +62,7 @@ pub struct State {
     pub roots: FxHashMap<u32, u32>,
     units: Units,
     ways: Ways,
+    pub lists: Lists,
     /// The pass that proved the decision, and its root.
     pub last: Option<(u32, Graph)>,
     /// The level of the decision.
@@ -80,6 +83,9 @@ pub struct State {
     /// Every pass of the checks: agent and level, the root, the histories.
     #[cfg(test)]
     pub passes: Vec<((usize, usize), u32, Graph)>,
+    /// For the checks: the leads that the answer has taken in, `[x * own + b]`, and the same with the open mass charged anew.
+    #[cfg(test)]
+    pub taken: Vec<[Vec<f64>; 2]>,
 }
 
 /// The answer so far. All of it is proven, so it only gets better: the action whose certified loss was the smallest in any pass, that loss, and what is
@@ -172,6 +178,7 @@ impl Minds {
     /// The belief of an agent after its action `a` and its observation `o`. Every model in the belief before is solved.
     fn belief_after(&mut self, (agent, level): (usize, usize), atoms: Vec<Atom>, a: usize, o: u32) -> Result<Vec<Atom>, Error> {
         let mut after = Onward::default();
+        self.counts.scaled[level] += 2 * atoms.len() as u64;
         for (item, states) in by_item(atoms).1 {
             self.solve(item)?;
             let law = self.items[item as usize].possible;
@@ -250,7 +257,7 @@ impl Minds {
 
     /// The rounds of a search: `one` action proven best, or the whole set of best actions.
     fn in_rounds(&mut self, who: (usize, usize), atoms: Vec<Atom>, one: bool) -> Result<Verdict, Error> {
-        let (mut g, mut run, atoms) = (Graph::default(), Run::default(), self.scaled(who.0, atoms).0);
+        let (mut g, mut run, atoms) = (Graph::default(), Run::default(), self.scaled(who, atoms).0);
         // Models of level 0 have nothing to be looked up, a model inside has had its first look (`glance`), and where models are solved only when their
         // mass has to go on the first pass begins with this look.
         let mut first = who.1 == self.batch.top && who.1 > 1 && self.meets() != Meets::Later;
@@ -354,6 +361,8 @@ impl Minds {
             let holds = charged || story.opened == 0;
             if holds && top {
                 self.stand_by(v, &margins, own, even);
+                #[cfg(test)]
+                self.take_down(g, who, root, &margins);
             }
             if known(v, one) {
                 if holds {
@@ -381,6 +390,8 @@ impl Minds {
             // The open widths have to add up to the lead of the best action, or a round could solve models that no proof needs. The whole of what is
             // open is at least gap + room, one of the two is at least that lead, and so it is enough that i's own part exceeds neither.
             let enough = mine <= even + if v.certain != 0 { open } else { min(gap, room) };
+            #[cfg(test)]
+            let enough = enough && !self.config.deep;
             if !waits.is_empty() && !(enough && self.meets() == Meets::Look) {
                 self.open_all(g, who, waits)?;
                 charged = self.meets() != Meets::Look;
@@ -409,6 +420,14 @@ impl Minds {
             }
             return Ok(Pass::Solve(open.into_iter().take(choice.wide).collect(), Some(choice)));
         }
+    }
+
+    #[cfg(test)]
+    fn take_down(&mut self, g: &Graph, who: (usize, usize), root: u32, margins: &[f64]) {
+        let (mut g, counts) = (g.clone(), self.counts.clone());
+        self.charge(&mut g, who, root);
+        self.counts = counts;
+        self.batch.taken.push([margins.to_vec(), g.stories[root as usize].margins()]);
     }
 
     /// The open models that are at least `width` wide at one history of the two plans, where nothing has gone on yet, are solved, and what is known there is
@@ -467,6 +486,7 @@ impl Minds {
                     let below = &g.stories[kid as usize];
                     let (lo, up) = below.value();
                     if up > lo + even {
+                        read += 1;
                         *plan.entry((Reverse(below.r), kid, below.act_up)).or_default() += weight * self.gamma * p;
                     }
                 }
@@ -510,9 +530,9 @@ impl Minds {
                 add(cell, weight * width, looked);
             }
         }
+        // Every width is read once more, to leave out what is closed and for `batch_of`.
+        self.counts.reads[level] += (read + widths.len()) as u64;
         let mut open: Vec<(u32, f64)> = widths.into_iter().filter(|w| w.1 > even).collect();
-        // `batch_of` reads each of them.
-        self.counts.reads[level] += (read + open.len()) as u64;
         open.sort_unstable_by(|p, q| q.1.partial_cmp(&p.1).unwrap().then(p.0.cmp(&q.0)));
         open.chunk_by_mut(|p, q| p.1 - q.1 <= even).for_each(|same| same.sort_unstable_by_key(|w| w.0));
         open
@@ -614,6 +634,7 @@ impl Minds {
         let (own, even) = (self.side[agent].n, self.even[agent]);
         loop {
             self.bring(g, who);
+            self.counts.reads[level] += 2 * own as u64;
             let story = &g.stories[root as usize];
             let v = verdict(own, |x, b| story.lo[x] - story.up[b], story.value().0, story.value().1, self.rounding[agent]);
             if v.possible == v.certain {
@@ -650,7 +671,7 @@ impl Minds {
                 waits.push((n, a));
                 continue;
             }
-            self.counts.reads[who.1] += story.kids[a].len() as u64;
+            self.counts.reads[who.1] += 2 * story.kids[a].len() as u64;
             for &(kid, _) in &story.kids[a] {
                 let below = &g.stories[kid as usize];
                 let (lo, up) = below.value();
@@ -698,7 +719,7 @@ impl Minds {
         self.batch.graphs[level] = g;
         opened?;
         for (atoms, observations) in kids.into_values() {
-            self.counts.reads[level] += atoms.len() as u64;
+            self.counts.equal[level] += atoms.len() as u64;
             let next = self.item_holding(agent, level, atoms)?;
             observations.into_iter().for_each(|o| _ = self.items[x as usize].next.insert((action, o), next));
         }
