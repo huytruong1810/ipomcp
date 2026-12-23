@@ -397,12 +397,14 @@ impl Levels<'_> {
         Ok(J::from(found))
     }
 
-    /// `Way::Values`: rows by level; the values are not divided by the probability of what agent i has seen.
+    /// `Way::Values`: rows by level; the values are not divided by the probability of what agent i has seen, which stands beside them by level.
     fn all_values(&mut self, last: usize, row: &mut Map<String, J>) -> Result<(), Error> {
-        let (mut mixed, mut alone) = (Vec::new(), Vec::new());
+        let (mut mixed, mut alone, mut seen) = (Vec::new(), Vec::new(), Vec::new());
         for level in 0..=last {
             self.add()?;
             let one = std::mem::take(&mut self.parts[level]);
+            seen.push(one.iter().map(|x| x.mass).sum::<f64>());
+            row.insert("seen_by_level".into(), J::from(seen.clone()));
             let (top, merge) = (self.top(), self.engine.rules.merge);
             let k = (!one.is_empty()).then(|| self.engine.levels[top].one(&one, merge));
             self.parts[level] = one;
