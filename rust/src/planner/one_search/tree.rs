@@ -10,9 +10,10 @@
 //! afresh from the masses before it counts.
 
 use std::collections::{BTreeSet, BinaryHeap};
+use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHasher};
 
 use super::sum::Sum;
 use super::{bits, undecided, verdict, Atom, Item, Kind, Minds, Order, Verdict};
@@ -271,16 +272,56 @@ pub struct Tree {
 /// What goes on from a history. Many rows make few atoms, so they are added up in the order in which they come.
 #[derive(Default)]
 pub(super) struct Onward {
-    at: FxHashMap<(u32, u32, u32), u32>,
+    /// For every atom its number, counted from 1, at the first place that was free from the one on that its key gives; 0 is free. At least half of the places
+    /// are. Their number is a power of two.
+    at: Vec<u32>,
     /// (own observation, item, state, weight)
     pub(super) atoms: Vec<(u32, u32, u32, f64)>,
 }
 
 impl Onward {
+    /// Nothing has come yet. About how many atoms there will be.
+    pub(super) fn begin(&mut self, about: usize) {
+        self.atoms.clear();
+        self.spread((2 * about).next_power_of_two().max(16));
+    }
+
+    /// The atoms with so many places.
+    fn spread(&mut self, places: usize) {
+        self.at.clear();
+        self.at.resize(places, 0);
+        for k in 0..self.atoms.len() {
+            let (o, item, state, _) = self.atoms[k];
+            let place = self.find(o, item, state);
+            self.at[place] = k as u32 + 1;
+        }
+    }
+
+    /// The place of the atom with this key, or the free one where it belongs.
+    fn find(&self, o: u32, item: u32, state: u32) -> usize {
+        let mut key = FxHasher::default();
+        (o, item, state).hash(&mut key);
+        let last = self.at.len() - 1;
+        let mut place = key.finish() as usize & last;
+        while let Some(atom) = self.at[place].checked_sub(1).map(|k| &self.atoms[k as usize])
+            && (atom.0, atom.1, atom.2) != (o, item, state)
+        {
+            place = (place + 1) & last;
+        }
+        place
+    }
+
     pub(super) fn add(&mut self, o: u32, item: u32, state: u32, w: f64) {
-        let next = self.atoms.len() as u32;
-        let k = *self.at.entry((o, item, state)).or_insert(next);
-        if k == next { self.atoms.push((o, item, state, w)) } else { self.atoms[k as usize].3 += w }
+        if 2 * self.atoms.len() >= self.at.len() {
+            self.spread((2 * self.at.len()).max(16));
+        }
+        let place = self.find(o, item, state);
+        if let Some(k) = self.at[place].checked_sub(1) {
+            self.atoms[k as usize].3 += w;
+            return;
+        }
+        self.atoms.push((o, item, state, w));
+        self.at[place] = self.atoms.len() as u32;
     }
 }
 

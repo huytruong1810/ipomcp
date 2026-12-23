@@ -820,6 +820,7 @@ fn small_problems_of_every_domain() {
         "tiger-joint-v1 2 3 1 0-9",
         "tiger-joint-v3 2 3 2 0-9",
         "tiger-joint-v1 3 2 1 0-3",
+        "tiger-joint-v4 3 1 1 0-9",
         "uav-v1 1 2 1 0-3",
         "uav-v3 2 1 1 0-3",
         "uav-v4 2 2 1 0-2",
@@ -929,10 +930,13 @@ fn only_what_pays_is_multiplied() {
             let (before, pairs) = (minds.batch.lists.made, all.iter().map(|x| x.1.count_ones() as u64).sum::<u64>());
             for looks in [if everything { 0 } else { own as u64 * pairs }, 0] {
                 let before = minds.batch.lists.made;
-                for (found, row) in minds.paying((agent, 2), &all, &mut None, 0..own).iter().zip(&right) {
+                let at_places = minds.paying_at((agent, 2), &all);
+                assert_eq!(at_places.is_none(), everything);
+                for (a, row) in right.iter().enumerate() {
                     let mut told = vec![0; all.len()];
-                    found.iter().for_each(|x| told[x.0 as usize] = x.1);
+                    minds.paying((agent, 2), &all, &mut None, a).iter().for_each(|x| told[x.0 as usize] = x.1);
                     assert_eq!(&told, row, "{domain}, agent {agent}");
+                    assert!(at_places.iter().all(|all| all.iter().zip(row).all(|(x, row)| (x >> a & 1 == 1) == (*row != 0))), "{domain}, agent {agent}, action {a}");
                 }
                 assert_eq!(minds.batch.lists.made - before, looks, "{domain}, agent {agent}");
             }
@@ -1385,6 +1389,45 @@ fn problem_of(physics: &Rc<dyn Physics>, domain: &str, horizon: usize, seed: u64
     json.as_object().unwrap().clone()
 }
 
+/// `--batch` alone is the method, with whatever goes with it, and no form that is named takes anything of it.
+#[test]
+fn the_method_is_what_batch_does() {
+    belief::reset();
+    let physics = variants::physics("tiger-joint-v1").unwrap();
+    let json = problem_of(&physics, "tiger-joint-v1", 2, 0, &played(&physics, 2, 2, 1, 0).unwrap());
+    let row = |form: &str| row_of(&json, &format!("--registered --batch {form}"));
+    for with in ["", "--last 1", "--last 2 --set", "--from-start", "--again"] {
+        let (it, named) = (row(with), row(&format!("{with} --threshold 4")));
+        assert_eq!(it["options"]["threshold"], 4, "{with}");
+        for key in ["options", "work", "bookkeeping", "made", "models_settled", "rounds", "again"] {
+            assert_eq!(it.get(key), named.get(key), "{with}: {key}");
+        }
+    }
+    assert_eq!(row("--threshold 2")["options"]["threshold"], 2);
+    let others = ["--likeliest", "--share 2", "--share 4 --on-the-way --paid", "--on-the-way", "--paid", "--widths", "--every-level", "--settle", "--settle-late", "--settle-late --look-again"];
+    for form in others {
+        assert!(row(form)["options"]["threshold"].is_null(), "{form}");
+    }
+}
+
+/// An option that the command does not know is refused before anything is read, alone or within a group of settings, and it knows every one that it asks for.
+#[test]
+fn unknown_options_are_refused() {
+    let tell = |flags: &str| super::command::main(&flags.split_whitespace().map(String::from).collect::<Vec<_>>()).unwrap_err();
+    assert_eq!(tell("none.json --batch --settle-late --look-agian"), "unknown option --look-agian");
+    let within = ["none.json", "--batch", "--settings", " --settle;--likely --last 1"].map(String::from);
+    assert_eq!(super::command::main(&within).unwrap_err(), "unknown option --likely");
+    let mut asked = 0;
+    for part in ["args.has(\"", "args.get(\"", "args.str_or(\"", "numbers(args, \""] {
+        for text in include_str!("command.rs").split(part).skip(1) {
+            let name = text.split('"').next().unwrap();
+            assert!(super::command::OPTIONS.contains(&name), "{name}");
+            asked += 1;
+        }
+    }
+    assert!(asked > 60, "{asked}");
+}
+
 /// Wherever a limit of products or of memory stops the first decision, the row says so and there is no later one; a proven decision has a proven later one.
 #[test]
 fn a_stopped_row_has_no_later_decision() {
@@ -1607,6 +1650,17 @@ fn the_row_of_a_whole_game() {
                 let path = std::env::temp_dir().join(format!("one_search_{}_{:?}_known.tsv", std::process::id(), std::thread::current().id()));
                 std::fs::write(&path, format!("{domain}\t2\t3\t{digest}\ta test\n")).unwrap();
                 let row = tried(&json, &(flags.clone() + path.to_str().unwrap()));
+                if form.ends_with("--threshold 4") {
+                    // The same if the game stands in a group of settings.
+                    let [problem, rows] = ["json", "jsonl"].map(|kind| path.with_extension(kind));
+                    std::fs::write(&problem, Value::Object(json.clone()).to_string()).unwrap();
+                    let mut words: Vec<String> = [&problem, &path, &rows].iter().zip(["", "--known ", "--out "]).flat_map(|(path, flag)| [flag.trim(), path.to_str().unwrap()].map(String::from)).filter(|x| !x.is_empty()).collect();
+                    words.extend(["--settings".into(), format!(" --batch --last {last};--batch --last {last} --game")]);
+                    super::command::main(&words).unwrap();
+                    let text = std::fs::read_to_string(&rows).unwrap();
+                    assert!(text.lines().count() == 2 && text.lines().all(|line| line.contains("a known belief must not be run") == (listed <= steps)), "{text}");
+                    [problem, rows].iter().for_each(|path| std::fs::remove_file(path).unwrap());
+                }
                 std::fs::remove_file(&path).unwrap();
                 assert!(if listed > steps { row.is_ok() } else { row.is_err_and(|e| e.starts_with("a known belief must not be run")) }, "{domain} {form}: the belief after {listed} steps is listed");
             }

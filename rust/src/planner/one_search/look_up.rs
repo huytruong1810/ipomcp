@@ -7,7 +7,7 @@
 
 use std::rc::Rc;
 
-use super::{Item, Kind, Met, Minds, Verdict};
+use super::{bits, Item, Kind, Met, Minds, Verdict};
 use crate::belief::Error;
 use crate::planner::level_one::{Counts, LevelOne, Room, Solved};
 use crate::num::max;
@@ -144,6 +144,11 @@ impl Minds {
                 let Item { agent: whose, kind: Kind::Mind { mind, .. }, possible, .. } = self.items[x] else { continue };
                 if whose != agent {
                     continue;
+                }
+                for a in bits(possible) {
+                    if let Some(after) = self.batch.ways.known_after(x as u32, a) {
+                        self.items[x].next.extend(self.batch.ways.after[after].iter().map(|&(o, next)| ((a, o), next)));
+                    }
                 }
                 let belief = self.on_floor(agent, mind);
                 self.points[agent].entry(belief).or_insert(x as u32);

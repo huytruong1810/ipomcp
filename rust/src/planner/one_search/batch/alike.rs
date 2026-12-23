@@ -28,28 +28,93 @@ pub struct Alike {
 /// Where models go after their own action when their observations follow a law.
 #[derive(Default)]
 pub struct Ways {
-    /// By model, action and law their stretch in `list`: (next model, probability).
-    by_law: FxHashMap<(u32, u32, u32), (u32, u32)>,
+    /// By model the number of its last line in `lines`, counted from 1, or 0.
+    last: Vec<u32>,
+    lines: Vec<Way>,
+    /// (next model, probability)
     pub list: Vec<(u32, f64)>,
+    /// For models of level 1, whatever law their observations follow: (observation, next model).
+    pub after: Vec<(u32, u32)>,
+    /// Used again and again.
+    pub space: Vec<(u32, f64)>,
+}
+
+/// A stretch of `Ways::list` for an action of a model and a law, given by its number and by its place in memory. A law that stands at two places has two.
+/// With the number `ANY` and no place it is a stretch of `Ways::after`.
+#[derive(Clone, Copy)]
+struct Way {
+    action: u32,
+    law: u32,
+    place: *const (u32, f64),
+    from: u32,
+    to: u32,
+    /// The line of the same model before it, counted from 1, or 0.
+    before: u32,
+}
+
+const ANY: u32 = u32::MAX;
+
+impl Way {
+    fn stretch(&self) -> Range<usize> {
+        self.from as usize..self.to as usize
+    }
 }
 
 impl Ways {
-    pub fn known(&self, model: u32, action: usize, law: u32) -> Option<Range<usize>> {
-        self.by_law.get(&(model, action as u32, law)).map(|x| x.0 as usize..x.1 as usize)
+    fn find(&self, model: u32, asked: impl Fn(&Way) -> bool) -> Option<&Way> {
+        let mut line = *self.last.get(model as usize)?;
+        while line > 0 {
+            let way = &self.lines[line as usize - 1];
+            if asked(way) {
+                return Some(way);
+            }
+            line = way.before;
+        }
+        None
+    }
+
+    fn enter(&mut self, model: u32, way: Way) -> Range<usize> {
+        if self.last.len() <= model as usize {
+            self.last.resize(model as usize + 1, 0);
+        }
+        self.lines.push(Way { before: self.last[model as usize], ..way });
+        self.last[model as usize] = self.lines.len() as u32;
+        way.stretch()
+    }
+
+    /// If the law has come from this place in memory before.
+    pub fn seen(&self, model: u32, action: usize, law: &Law) -> Option<Range<usize>> {
+        self.find(model, |x| (x.place, x.action) == (law.as_ptr(), action as u32)).map(Way::stretch)
+    }
+
+    /// If it has come from anywhere.
+    pub fn known(&mut self, model: u32, action: usize, law: &Law, number: u32) -> Option<Range<usize>> {
+        let way = Way { place: law.as_ptr(), ..*self.find(model, |x| (x.law, x.action) == (number, action as u32))? };
+        Some(self.enter(model, way))
     }
 
     /// `all`: the next model and the probability for each observation. How many probabilities were added up, those of a model that comes once not among
     /// them.
-    pub fn keep(&mut self, model: u32, action: usize, law: u32, all: &[(u32, f64)]) -> (Range<usize>, usize) {
+    pub fn keep(&mut self, model: u32, action: usize, law: &Law, number: u32, all: &[(u32, f64)]) -> (Range<usize>, usize) {
         let (from, mut added) = (self.list.len(), 0);
         for (k, x) in all.iter().enumerate().filter(|(k, x)| all[..*k].iter().all(|y| y.0 != x.0)) {
             let (many, p) = all[k..].iter().filter(|y| y.0 == x.0).fold((0, 0.0), |(many, sum), y| (many + 1, sum + y.1));
             self.list.push((x.0, p));
             added += if many > 1 { many } else { 0 };
         }
-        let place = from..self.list.len();
-        self.by_law.insert((model, action as u32, law), (place.start as u32, place.end as u32));
-        (place, added)
+        let way = Way { action: action as u32, law: number, place: law.as_ptr(), from: from as u32, to: self.list.len() as u32, before: 0 };
+        (self.enter(model, way), added)
+    }
+
+    /// What follows each observation after an action, if it was asked for before.
+    pub fn known_after(&self, model: u32, action: usize) -> Option<Range<usize>> {
+        self.find(model, |x| (x.law, x.action) == (ANY, action as u32)).map(Way::stretch)
+    }
+
+    pub fn keep_after(&mut self, model: u32, action: usize, after: Vec<(u32, u32)>) -> Range<usize> {
+        let from = self.after.len() as u32;
+        self.after.extend(after);
+        self.enter(model, Way { action: action as u32, law: ANY, place: std::ptr::null(), from, to: self.after.len() as u32, before: 0 })
     }
 }
 
@@ -111,12 +176,15 @@ impl Told {
 
 #[test]
 fn observations_that_lead_to_the_same_model() {
-    let mut ways = Ways::default();
-    let (first, added) = ways.keep(7, 1, 0, &[(3, 0.25), (4, 0.5), (3, 0.125), (3, 0.125)]);
+    let (mut ways, law): (Ways, [Law; 3]) = (Ways::default(), [0, 0, 2].map(|o| Rc::from([(o, 1.0)])));
+    let (first, added) = ways.keep(7, 1, &law[0], 0, &[(3, 0.25), (4, 0.5), (3, 0.125), (3, 0.125)]);
     assert_eq!((&ways.list[first.clone()], added), (&[(3, 0.5), (4, 0.5)][..], 3));
-    assert_eq!(ways.keep(7, 1, 2, &[(4, 0.5), (3, 0.5)]).1, 0);
-    assert_eq!(ways.known(7, 1, 0), Some(first));
-    assert!(ways.known(7, 0, 0).is_none() && ways.known(7, 1, 1).is_none() && ways.known(6, 1, 0).is_none());
+    assert_eq!(ways.keep(7, 1, &law[2], 2, &[(4, 0.5), (3, 0.5)]).1, 0);
+    assert_eq!(ways.seen(7, 1, &law[0]), Some(first.clone()));
+    assert!(ways.seen(7, 0, &law[0]).is_none() && ways.seen(6, 1, &law[0]).is_none() && ways.seen(8, 1, &law[0]).is_none());
+    // The same law at another place is known by its number, and from then on by this place too.
+    assert!(ways.seen(7, 1, &law[1]).is_none() && ways.known(7, 0, &law[1], 0).is_none() && ways.known(7, 1, &law[1], 1).is_none());
+    assert_eq!((ways.known(7, 1, &law[1], 0), ways.seen(7, 1, &law[1])), (Some(first.clone()), Some(first)));
 }
 
 fn in_proportion(x: &[(u32, f64)], y: &[(u32, f64)], compared: &mut u64) -> bool {

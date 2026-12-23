@@ -17,12 +17,12 @@
 //! - `--proof FILE`, for one problem and with `--from-start`: afterwards the proof of the decision is written there (`proof.rs`). It changes nothing in
 //!   the row. Without a proven decision there is no file, and a line on the error stream says so.
 //! - `--sizes`: what the searches hold at the end, and the memory of the process then and at its largest.
-//! - `--batch`: the decision by whole models, in rounds (`batch.rs`). With it go `--settle`, `--settle-late` (also with `--look-again`, and with
-//!   `--look-again --one-by-one`), `--every-level`, `--set`, `--no-share` and
-//!   `--shared`, and of the switches above all but `--sizes`; `--proof` not with `--every-level`. `--last N`: models of level 1 are looked up and solved by
-//!   `LevelOne`, which works out the last N of their steps once for all of them (not with `--no-share` and `--shared`). `--share N` (for
-//!   `Config::part` = 1/N), `--paid`, `--on-the-way`, `--likeliest`, `--threshold N`: see `Config`. The search is given up as soon as its work reaches the budget or a cap,
-//!   anywhere inside a round, and what it returns then is the answer of the last pass. `--trace`: one line for the end of every round, with the interval
+//! - `--batch`: the decision by whole models, in rounds (`batch.rs`): the method, `--threshold N` with N = 4. Another form is named by `--likeliest`, by
+//!   `--share N` (the search by width, `Config::part` = 1/N; with it `--paid` and `--on-the-way`), by `--every-level`, or by a control: `--settle`,
+//!   `--settle-late`, and this with `--look-again` or `--look-again --one-by-one`. `--last N`: models of level 1 are looked up and solved by `LevelOne`, which
+//!   works out the last N of their steps once for all of them (not with `--no-share` and `--shared`). Of the switches above all go with `--batch` that name no
+//!   other search; `--proof` not with `--every-level`. The search is given up as soon as its work reaches the budget or a cap, anywhere inside a round, and
+//!   what it returns then is the answer of the last pass. `--trace`: one line for the end of every round, with the interval
 //!   of each action's value, the models solved on the way, and how the batch was chosen. `--widths`: the largest width of every model that was open in a
 //!   round.
 //! - `--game`, with `--batch`: a whole game. Agent i decides at every belief from the start of the recorded history to its end and makes every update of
@@ -129,6 +129,8 @@ fn config(args: &Args) -> Result<Config, String> {
             return Err("--threshold N, by which a probability is divided from round to round, needs an N from 2 on".into());
         }
         c.threshold = Some(part as u32);
+    } else if c.batch && !["settle", "settle-late", "every-level", "on-the-way", "paid", "share", "widths", "likeliest"].iter().any(|flag| args.has(flag)) {
+        c.threshold = Some(4);
     }
     if c.shared && !c.share {
         return Err("--shared needs the shared graph of level-1 beliefs".into());
@@ -242,12 +244,28 @@ impl Minds {
     }
 }
 
+/// All options of the command.
+pub(super) const OPTIONS: [&str; 45] = [
+    "again", "batch", "branch", "budget", "clock", "eager", "every-level", "from-start", "game", "half", "inside", "joint", "known", "last", "likeliest",
+    "limit", "look-again", "marks", "memory", "memory-kib", "no-merge", "no-share", "on-the-way", "one-by-one", "open-past", "out", "own-first", "paid", "proof",
+    "proven", "registered", "replay", "reuse", "set", "settings", "settle", "settle-late", "share", "shared", "single", "sizes", "threshold", "top", "trace",
+    "widths",
+];
+
 /// `ipomcp one-search PROBLEM.json ... [--out FILE.jsonl]` with the flags of `decide`: one row for each file, whose domain may also be a
-/// variant of `variants.rs`. A problem that fails gives a row with its error, and the next one runs. With `--settings "FLAGS;FLAGS;..."`
-/// each problem is decided once for each group of flags, every time from nothing, and the row names the group.
+/// variant of `variants.rs`. A problem that fails gives a row with its error, and the next one runs. With `--settings " FLAGS;FLAGS;..."`
+/// each problem is decided once for each group of flags, every time from nothing, and the row names the group. An option that the command does not know is
+/// refused, since the row would be of another run than the one that was asked for.
 pub fn main(argv: &[String]) -> Result<(), String> {
+    let args = Args::parse(argv);
+    let within = args.get("settings").unwrap_or_default().replace(';', " ");
+    let within = Args::parse(&within.split_whitespace().map(String::from).collect::<Vec<_>>());
+    if let Some(name) = args.names().chain(within.names()).find(|name| !OPTIONS.contains(name)) {
+        return Err(format!("unknown option --{name}"));
+    }
+    // If any of the groups is a whole game, all beliefs that it decides at are looked up in the list.
+    let game = args.has("game") || within.has("game");
     let run = || -> Result<(), String> {
-        let args = Args::parse(argv);
         let mut out: Box<dyn Write> = match args.get("out") {
             Some(path) => Box::new(OpenOptions::new().create(true).append(true).open(path).map_err(|e| format!("{path}: {e}"))?),
             None => Box::new(std::io::stdout()),
@@ -259,7 +277,7 @@ pub fn main(argv: &[String]) -> Result<(), String> {
         for path in &args.words {
             belief::reset();
             let stem = Path::new(path).file_stem().map(|x| x.to_string_lossy().into_owned());
-            let start = super::super::variants::load(Path::new(path)).and_then(|problem| Ok((Start::new(&problem, &args)?, problem)));
+            let start = super::super::variants::load(Path::new(path)).and_then(|problem| Ok((Start::new(&problem, &args, game)?, problem)));
             for &setting in &settings {
                 let words = setting.map(|text| argv.iter().cloned().chain(text.split_whitespace().map(String::from)).collect::<Vec<_>>());
                 let args = words.map_or_else(|| Args::parse(argv), |words| Args::parse(&words));
@@ -275,7 +293,11 @@ pub fn main(argv: &[String]) -> Result<(), String> {
         }
         Ok(())
     };
-    // Exact replays recurse as deep as the horizon times the level.
+    if args.has("batch") && args.str_or("replay", "search") == "search" {
+        // In the thread of the program itself, as every other command: another one asks the system for its memory page by page.
+        return run();
+    }
+    // Exact replays and the search without `--batch` recurse as deep as the horizon times the level.
     std::thread::scope(|scope| std::thread::Builder::new().stack_size(256 << 20).spawn_scoped(scope, run).expect("a thread").join())
         .map_err(|_| "a decision panicked".to_string())?
 }
@@ -283,7 +305,7 @@ pub fn main(argv: &[String]) -> Result<(), String> {
 pub fn decide(problem: &Problem, args: &Args) -> Result<Map<String, J>, String> {
     let clock = args.has("clock");
     let started = if clock { cpu_seconds() } else { 0.0 };
-    let start = Start::new(problem, args)?;
+    let start = Start::new(problem, args, args.has("game"))?;
     let replayed = if clock { cpu_seconds() - started } else { 0.0 };
     let mut row = search(problem, &start, args)?;
     if clock {
@@ -300,7 +322,7 @@ struct Start {
 }
 
 impl Start {
-    fn new(problem: &Problem, args: &Args) -> Result<Start, String> {
+    fn new(problem: &Problem, args: &Args, game: bool) -> Result<Start, String> {
         let (physics, level, horizon, history) = (&problem.physics, problem.level, problem.horizon, &problem.history);
         let replay = args.str_or("replay", "search").to_string();
         let failed = |e: Error| format!("unfinished in the replay: {e}");
@@ -328,7 +350,7 @@ impl Start {
             let known = known_digests(&std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?)?;
             refuse_known(&digest, &known)?;
             // A whole game decides at all its beliefs.
-            for steps in 0..if args.has("game") { history.len() } else { 0 } {
+            for steps in 0..if game { history.len() } else { 0 } {
                 let before = replayed(physics, level, horizon, GAMMA, &history[..steps], Cap::NONE, true).map_err(failed)?.0;
                 refuse_known(&belief::digest_of(before.belief.as_ref().unwrap()), &known).map_err(|e| format!("{e}, after {steps} steps of the game"))?;
             }

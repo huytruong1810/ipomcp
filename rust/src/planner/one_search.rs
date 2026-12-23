@@ -38,7 +38,7 @@ use tree::{Tree, NOW};
 pub const LEVELS: usize = 5;
 
 /// The actions in a set.
-pub fn bits(mut set: u32) -> impl Iterator<Item = usize> {
+pub fn bits(mut set: u32) -> impl Iterator<Item = usize> + Clone {
     std::iter::from_fn(move || {
         if set == 0 {
             return None;
@@ -650,7 +650,7 @@ impl Minds {
         let item = if self.config.batch {
             self.only_met(agent, level, Met::Atoms(atoms.clone()))
         } else {
-            self.new_tree_item(agent, level, Vec::new(), by_model(&atoms).into_iter().map(|(item, mass)| (NOW, item, mass)).collect())?
+            self.new_tree_item(agent, level, Vec::new(), masses(&atoms).into_iter().map(|(item, mass)| (NOW, item, mass)).collect())?
         };
         self.trees.entry(place).or_default().push((item, atoms));
         Ok(item)
@@ -783,10 +783,12 @@ impl Minds {
         for (o, next) in after {
             self.items[x as usize].next.insert((action, o), next);
         }
-        self.items[x as usize].next.get(&(action, observation)).copied().ok_or_else(|| {
-            Error::Unsupported(format!("A model of level {level} meets an observation that it holds impossible after action {action}"))
-        })
+        self.items[x as usize].next.get(&(action, observation)).copied().ok_or_else(|| impossible(level, action))
     }
+}
+
+fn impossible(level: usize, action: usize) -> Error {
+    Error::Unsupported(format!("A model of level {level} meets an observation that it holds impossible after action {action}"))
 }
 
 /// The sum of the absolute differences between two lists of merged atoms after these divisions; infinite if they do not name the same ones.
@@ -799,23 +801,28 @@ fn distance(x: &[Atom], y: &[Atom], by: (f64, f64)) -> f64 {
 
 /// Atoms sorted by (item, state), those of the same model and state added up.
 fn joined(mut atoms: Vec<Atom>) -> Vec<Atom> {
-    atoms.sort_by_key(|x| (x.1, x.0));
-    let mut flat: Vec<Atom> = Vec::with_capacity(atoms.len());
-    for (s, m, w) in atoms {
-        match flat.last_mut() {
-            Some(last) if (last.0, last.1) == (s, m) => last.2 += w,
-            _ => flat.push((s, m, w)),
+    atoms.sort_by_key(|x| (x.1 as u64) << 32 | x.0 as u64);
+    atoms.dedup_by(|x, first| {
+        let same = (x.0, x.1) == (first.0, first.1);
+        if same {
+            first.2 += x.2;
         }
-    }
-    flat
+        same
+    });
+    atoms
 }
 
 /// The mass over states of an item.
 type Mass = (u32, Vec<(u32, f64)>);
 
-/// Joined atoms as one mass over states for each item.
-fn by_model(flat: &[Atom]) -> Vec<Mass> {
-    flat.chunk_by(|x, y| x.1 == y.1).map(|group| (group[0].1, group.iter().map(|x| (x.0, x.2)).collect())).collect()
+/// Joined atoms, those of one item after the other.
+fn by_model(flat: &[Atom]) -> impl Iterator<Item = &[Atom]> {
+    flat.chunk_by(|x, y| x.1 == y.1)
+}
+
+/// The same as one mass over states for each item.
+fn masses(flat: &[Atom]) -> Vec<Mass> {
+    by_model(flat).map(|group| (group[0].1, group.iter().map(|x| (x.0, x.2)).collect())).collect()
 }
 
 /// Atoms joined and scaled to total 1, in both forms.
@@ -823,7 +830,7 @@ fn by_item(atoms: Vec<Atom>) -> (Vec<Atom>, Vec<Mass>) {
     let mut flat = joined(atoms);
     let total: f64 = flat.iter().map(|x| x.2).sum();
     flat.iter_mut().for_each(|x| x.2 /= total);
-    let mass = by_model(&flat);
+    let mass = masses(&flat);
     (flat, mass)
 }
 
