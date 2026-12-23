@@ -1,43 +1,27 @@
-//! `Config::batch`: agent i's decision by whole models, in rounds: only those models of the other agent j are solved that can still change it.
+//! `Config::batch`: agent i's decision by whole models, in rounds. Every round is one pass over i's own level. It goes on with the histories of the round
+//! before it as far as no model solved since could change them. Before the first round the tables alone are asked, with every action possible for every
+//! model; if they prove an action no model is looked at.
 //!
-//! **The method (`Config::threshold`).** Agent i holds a belief over physical states and models of j. First the tables over physical states are asked
-//! alone, as if every model could play anything. If they prove no action, p is set to 1/N of the probability of the most likely model (N = 4), and rounds
-//! begin.
+//! 1. A model that is met is looked up in the tables. It is settled if they tell its best actions; else it is open.
+//! 2. The mass of a settled model goes on. The mass of an open model stays where it is and is bounded there by the tables, over all actions that may
+//!    be best for the model.
+//! 3. If the lower value of the leader's plan is at least the upper value of every other action, the leader is proven. What an open model adds
+//!    to the difference of two actions is taken for one action of the model at a time.
+//! 4. Else a batch of the open models is solved completely, those first that add most to the gap between the leader and its strongest rival
+//!    (`batch_of`), with `Config::paid` until this has cost as much as the pass. With `Config::on_the_way` a pass does not leave a model open where it
+//!    meets it as wide as a batch would have solved it so far; then one round can go through all depths of i's plan.
 //!
-//! 1. The models of i's belief with probability at least p are solved. Nobody looks at the others: their mass stays at the root and is bounded, state by
-//!    state, as if they could play anything.
-//! 2. The bounds name the leading action and its strongest rival, and two plans are followed, one from each and always along the largest upper value,
-//!    down to where nothing has gone on yet. A round goes on with what the rounds before it have planned. Only where a model stands open that has been
-//!    solved since, what lies behind that history is forgotten and planned anew; if that is the root, the whole plan starts anew.
-//! 3. At such a history a model is solved if its probability there is at least p: the discounted probability with which the plans reach the history (the
-//!    sum of both, if both do) times the model's share of the mass there.
-//! 4. The mass of the solved models goes on along both plans. Steps 2 to 4 are repeated until the action is proven, or until what i itself has not planned
-//!    yet is worth no more than what the proof still lacks, so that planning alone could not complete it.
-//! 5. An action is proven if its lower value is at least the upper value of every other one. Nothing is claimed before the open mass behind a planned
-//!    action has been charged with the least that i's lower policy returns for it, whatever j does.
-//! 6. If no action is proven, p becomes 1/N of the largest probability of a model that still stands open in the two plans, or 1/N of the old p if that is
-//!    smaller, and the next round begins.
+//! The tables bound a mass by its state and by the actions that are possible for its model. Models that share both are one cell: they are read
+//! together, however many they are.
 //!
-//! **The search by width (`Config::part`)** looks at every model that it meets. A model is settled if the tables tell its best actions; the mass of an open
-//! one is bounded over all actions that may be best for it, and what it adds to the difference of two actions is taken for one action of the model at a time.
-//! After every pass a batch of the open models is solved, those first that add most to the gap between the leader and its strongest rival (`batch_of`), with
-//! `Config::paid` until this has cost as much as the pass. With `Config::on_the_way` a pass does not leave a model open where it meets it as wide as a batch
-//! would have solved it so far.
-//!
-//! **Likeliest first (`Config::likeliest`)** solves the most likely models of i's belief, twice as many in each round, and behind the root every model whose
-//! mass has to go on.
-//!
-//! **The controls** leave no model open in agent i's own search, so there is one round: every model is solved when it is met (`Config::settle_first`) or as
-//! soon as its mass has to go on (`Config::settle_late`). With `Config::look_again` a history asks before that what has been learnt about its models at
-//! others, with `Config::one_by_one` the histories of the two plans go on one at a time.
-//!
-//! The tables bound a mass by its state and by the actions that are possible for its model. Models that share both are one cell: they are read together,
-//! however many they are. The histories and their bounds are in `history.rs`. No choice hangs on rounding: among values that are equal up to `Minds::even`
-//! the first is taken.
+//! The histories and their bounds are in `history.rs`. No choice hangs on rounding: among values that are equal up to `Minds::even` the first is taken.
 //!
 //! A model of level 2 or above is solved by a pass of its own, with every model inside it solved as soon as its mass has to go on; with
-//! `Config::every_level` its own models are open too, and solved in batches. From the start of the game agent i's belief is worked out first, step by step,
-//! and every model that is met on the way is solved.
+//! `Config::every_level` its own models are open too, and solved in batches.
+//!
+//! From the start of the game agent i's belief is worked out first, step by step, and every model that is met on the way is solved. The control, with
+//! no open model in agent i's own search, is the same pass with every model solved when it is met (`Config::settle_first`) or, like inside a model,
+//! as soon as its mass has to go on (`Config::settle_late`); then there is one round.
 
 mod alike;
 mod history;
@@ -50,14 +34,14 @@ use std::rc::Rc;
 
 use rustc_hash::FxHashMap;
 
-use super::{bits, by_item, by_model, impossible, undecided, verdict, Atom, Counts, Error, Item, Kind, Met, Minds, Model, Verdict, LEVELS, SAME};
+use super::tree::Onward;
+use super::{bits, by_item, by_model, undecided, verdict, Atom, Counts, Error, Item, Kind, Met, Minds, Model, Verdict, LEVELS, SAME};
 use crate::num::{max, min};
 use crate::physics::Law;
-use crate::planner::level_one::all_of;
 pub use alike::Told;
 use alike::Ways;
 pub use history::Graph;
-use history::{first_best, Cell, Space, Story, Unit, Units, UnitsAtOne};
+use history::{first_best, Cell, Story, Unit, Units};
 pub use lists::Lists;
 
 /// What is done about a model that a search meets.
@@ -80,12 +64,10 @@ pub struct State {
     pub graphs: [Graph; LEVELS],
     pub roots: FxHashMap<u32, u32>,
     units: Units,
-    units_at_one: UnitsAtOne,
     /// The same for open mass at one state with every action possible, by agent, steps to go and state.
     any: FxHashMap<(usize, usize, u32), Rc<Unit>>,
-    pub(super) ways: Ways,
+    ways: Ways,
     pub lists: Lists,
-    space: Space,
     /// The pass that proved the decision, and its root.
     pub last: Option<(u32, Graph)>,
     /// The level of the decision.
@@ -279,7 +261,7 @@ impl Minds {
 
     /// The belief of an agent after its action `a` and its observation `o`. Every model in the belief before is solved.
     fn belief_after(&mut self, (agent, level): (usize, usize), atoms: Vec<Atom>, a: usize, o: u32) -> Result<Vec<Atom>, Error> {
-        let mut after = super::tree::Onward::default();
+        let mut after = Onward::default();
         for (item, states) in by_item(atoms).1 {
             self.solve(item)?;
             let law = self.items[item as usize].possible;
@@ -343,7 +325,8 @@ impl Minds {
         let before = self.batch.standing.map_or(Verdict { possible: (1 << own) - 1, certain: 0 }, |s| s.verdict);
         let verdict = Verdict { possible: before.possible & v.possible, certain: before.certain | v.certain };
         let loss = |x: usize| if v.certain >> x & 1 == 1 { 0.0 } else { bits(v.possible).filter(|&b| b != x).fold(0.0, |m, b| max(m, -margins[x * own + b])) };
-        let (leader, loss) = bits(v.possible).map(|x| (x, loss(x))).nth(first_best(bits(v.possible).map(|x| -loss(x)), even)).expect("a possible action");
+        let losses: Vec<f64> = bits(v.possible).map(|x| -loss(x)).collect();
+        let (leader, loss) = bits(v.possible).map(|x| (x, loss(x))).nth(first_best(&losses, even)).expect("a possible action");
         let old = self.batch.standing.filter(|s| s.loss <= loss + even).map_or((leader, loss), |s| (s.leader, min(s.loss, loss)));
         self.batch.standing = Some(Standing { leader: old.0, loss: old.1, verdict });
     }
@@ -351,7 +334,7 @@ impl Minds {
     /// The line of a round, with the values of its last state.
     fn end_round(&mut self, story: &Story, on_the_way: usize, batch: Option<Batch>) {
         if self.config.record {
-            let values = story.acts.iter().map(|act| (act.lo, act.up)).collect();
+            let values = story.lo.iter().copied().zip(story.up.iter().copied()).collect();
             let standing = self.batch.standing.expect("a pass has told something");
             self.batch.rounds.push(Round { counts: self.counts.clone(), made: self.made(), standing, clock: self.batch.clock.map(|read| read()), values, likely: self.batch.likely, on_the_way, batch });
         }
@@ -452,9 +435,9 @@ impl Minds {
     /// The models of a belief, the most likely first, and among equally likely ones the first that was met.
     fn by_probability(&mut self, level: usize, atoms: &[Atom]) -> Vec<(u32, f64)> {
         let mut read = 0;
-        let mut all: Vec<(u32, f64)> = by_model(atoms).map(|states| {
-            read += all_of(states.len());
-            (states[0].1, states.iter().map(|x| x.2).sum())
+        let mut all: Vec<(u32, f64)> = by_model(atoms).into_iter().map(|(x, states)| {
+            read += if states.len() > 1 { states.len() as u64 } else { 0 };
+            (x, states.iter().map(|s| s.1).sum())
         }).collect();
         self.counts.reads[level] += read;
         all.sort_unstable_by(|p, q| q.1.partial_cmp(&p.1).unwrap());
@@ -598,7 +581,7 @@ impl Minds {
         let story = &g.stories[root as usize];
         let (v, margins) = self.judged(story, agent);
         self.counts.reads[level] += story.margins_read();
-        self.stand_by(v, &margins, story.acts.len(), self.even[agent]);
+        self.stand_by(v, &margins, story.lo.len(), self.even[agent]);
         if !known(v, one) {
             return Pass::Solve(Vec::new(), None);
         }
@@ -689,8 +672,8 @@ impl Minds {
                 continue;
             }
             if self.config.likeliest || self.config.threshold.is_some() {
-                let models = || places.iter().map(|x| x.0).chain([root]).flat_map(|n| g.stories[n as usize].open_models());
-                if models().next().is_none() {
+                let models: BTreeSet<u32> = places.iter().map(|x| x.0).chain([root]).flat_map(|n| g.stories[n as usize].open_models()).collect();
+                if models.is_empty() {
                     if waits.is_empty() {
                         return Err(undecided());
                     }
@@ -698,11 +681,10 @@ impl Minds {
                     charged = !leaves;
                     continue;
                 }
-                let models = if self.config.record { models().collect::<BTreeSet<u32>>().len() } else { 0 };
                 if self.config.threshold.is_some() {
                     run.behind = places.iter().fold(0.0, |most, &(n, _, weight)| max(most, self.likeliest_at(g, level, n).map_or(0.0, |x| weight * x.1)));
                 }
-                let batch = Batch { gap, room, own: mine, open, level: 0.0, narrowest: 0.0, few: 0, solved: 0, models };
+                let batch = Batch { gap, room, own: mine, open, level: 0.0, narrowest: 0.0, few: 0, solved: 0, models: models.len() };
                 self.end_round(&g.stories[root as usize], run.on_the_way, Some(batch));
                 return Ok(Pass::Solve(Vec::new(), None));
             }
@@ -778,7 +760,7 @@ impl Minds {
     fn cheapest(&mut self, g: &Graph, level: usize, waits: &[(u32, usize, f64)]) -> (u32, usize, f64) {
         self.counts.reads[level] += 3 * waits.len() as u64;
         let worth: Vec<f64> = waits.iter().map(|&(n, _, width)| width / (1 + g.stories[n as usize].not_settled().count()) as f64).collect();
-        waits[first_best(worth.iter().copied(), 0.0)]
+        waits[first_best(&worth, 0.0)]
     }
 
     fn open_all(&mut self, g: &mut Graph, who: (usize, usize), waits: Vec<(u32, usize, f64)>) -> Result<(), Error> {
@@ -798,10 +780,9 @@ impl Minds {
         let mut read = 2;
         while let Some(((_, n, a), weight)) = plan.pop_first() {
             let story = &g.stories[n as usize];
-            let act = &story.acts[a];
             if story.opened >> a & 1 == 1 {
-                read += 2 * act.kids.len();
-                for &(kid, p) in &act.kids {
+                read += 2 * story.kids[a].len();
+                for &(kid, p) in &story.kids[a] {
                     let below = &g.stories[kid as usize];
                     let (lo, up) = below.value();
                     if up > lo + even {
@@ -812,17 +793,17 @@ impl Minds {
             } else if story.unsolved() {
                 // In the control what is not solved yet waits like the rest.
                 read += 2;
-                if act.up > act.lo + even {
+                if story.up[a] > story.lo[a] + even {
                     read += 1;
-                    found.waits.push((n, a, weight * (act.up - act.lo)));
+                    found.waits.push((n, a, weight * (story.up[a] - story.lo[a])));
                 }
-            } else if act.table.1 > act.table.0 + even {
+            } else if story.table[a].1 > story.table[a].0 + even {
                 read += 3;
-                found.waits.push((n, a, weight * (act.table.1 - act.table.0)));
+                found.waits.push((n, a, weight * (story.table[a].1 - story.table[a].0)));
             }
             if n != root && !story.cells.is_empty() {
                 read += 3;
-                found.open += weight * (act.open.1 - act.open.0);
+                found.open += weight * (story.open[a].1 - story.open[a].0);
                 found.at.push((n, a, weight));
             }
         }
@@ -881,7 +862,7 @@ impl Minds {
 
     /// What the leads at a root say about its best actions, and the leads.
     fn judged(&self, story: &Story, agent: usize) -> (Verdict, Vec<f64>) {
-        let (own, margins) = (story.acts.len(), story.margins());
+        let (own, margins) = (story.lo.len(), story.margins());
         (verdict(own, |x, b| margins[x * own + b], story.value().0, story.value().1, self.rounding[agent]), margins)
     }
 
@@ -956,18 +937,18 @@ impl Minds {
             self.bring(g, who);
             self.counts.reads[level] += 2 * own as u64;
             let story = &g.stories[root as usize];
-            let v = verdict(own, |x, b| story.acts[x].lo - story.acts[b].up, story.value().0, story.value().1, self.rounding[agent]);
+            let v = verdict(own, |x, b| story.lo[x] - story.up[b], story.value().0, story.value().1, self.rounding[agent]);
             if v.possible == v.certain {
                 return Ok(v);
             }
             let mut waits = Vec::new();
             for narrow in [self.narrow[agent], even] {
-                let acts = &g.stories[root as usize].acts;
-                let mut open = bits(v.possible).filter(|&a| acts[a].up - acts[a].lo > narrow);
-                if open.clone().next().is_none() {
+                let story = &g.stories[root as usize];
+                let open: Vec<usize> = bits(v.possible).filter(|&a| story.up[a] - story.lo[a] > narrow).collect();
+                if open.is_empty() {
                     continue;
                 }
-                let a = open.nth(first_best(open.clone().map(|a| acts[a].up), even)).expect("an action");
+                let a = open[first_best(&open.iter().map(|&a| story.up[a]).collect::<Vec<_>>(), even)];
                 waits = self.waiting(g, who, root, a);
                 if !waits.is_empty() {
                     break;
@@ -991,8 +972,8 @@ impl Minds {
                 waits.push((n, a));
                 continue;
             }
-            self.counts.reads[who.1] += 2 * story.acts[a].kids.len() as u64;
-            for &(kid, _) in &story.acts[a].kids {
+            self.counts.reads[who.1] += 2 * story.kids[a].len() as u64;
+            for &(kid, _) in &story.kids[a] {
                 let below = &g.stories[kid as usize];
                 let (lo, up) = below.value();
                 if up > lo + self.even[who.0] && seen.insert(kid) {
@@ -1005,35 +986,12 @@ impl Minds {
 
     /// Where a model goes after its action when its observations follow this law, in `Ways::list`. For a search at `level`.
     fn ways(&mut self, x: u32, action: usize, law: &Law, level: usize) -> Result<Range<usize>, Error> {
-        if let Some(seen) = self.batch.ways.seen(x, action, law) {
-            return Ok(seen);
-        }
         let number = self.told[self.items[x as usize].agent].number(law);
-        if let Some(known) = self.batch.ways.known(x, action, law, number) {
+        if let Some(known) = self.batch.ways.known(x, action, number) {
             return Ok(known);
         }
-        let mut all = std::mem::take(&mut self.batch.ways.space);
-        all.clear();
-        if let Item { agent, kind: Kind::Mind { mind, .. }, .. } = self.items[x as usize] {
-            // All that follows the action was made at once; it is asked for once.
-            let after = match self.batch.ways.known_after(x, action) {
-                Some(after) => after,
-                None => {
-                    let after = self.minds_after(agent, mind, action)?;
-                    self.batch.ways.keep_after(x, action, after)
-                }
-            };
-            for &(o, p) in law.iter() {
-                let next = self.batch.ways.after[after.clone()].iter().find(|y| y.0 == o).ok_or_else(|| impossible(1, action))?.1;
-                all.push((next, p));
-            }
-        } else {
-            for &(o, p) in law.iter() {
-                all.push((self.follow_up(x, action, o)?, p));
-            }
-        }
-        let (ways, added) = self.batch.ways.keep(x, action, law, number, &all);
-        self.batch.ways.space = all;
+        let all = law.iter().map(|&(o, p)| Ok((self.follow_up(x, action, o)?, p))).collect::<Result<Vec<_>, Error>>()?;
+        let (ways, added) = self.batch.ways.keep(x, action, number, &all);
         self.counts.reads[level] += added as u64;
         Ok(ways)
     }
@@ -1056,7 +1014,7 @@ impl Minds {
         }
         // Observations that lead to the same history lead to the same model.
         let mut kids: BTreeMap<u32, (Rc<[Atom]>, Vec<u32>)> = BTreeMap::new();
-        for &(o, kid, _) in &g.stories[root as usize].acts[action].seen {
+        for &(o, kid, _) in &g.stories[root as usize].seen[action] {
             kids.entry(kid).or_insert_with(|| (g.stories[kid as usize].atoms.clone(), Vec::new())).1.push(o);
         }
         self.batch.graphs[level] = g;
@@ -1066,7 +1024,9 @@ impl Minds {
             let next = self.item_holding(agent, level, atoms)?;
             observations.into_iter().for_each(|o| _ = self.items[x as usize].next.insert((action, o), next));
         }
-        self.items[x as usize].next.get(&(action, observation)).copied().ok_or_else(|| impossible(level, action))
+        self.items[x as usize].next.get(&(action, observation)).copied().ok_or_else(|| {
+            Error::Unsupported(format!("A model of level {level} meets an observation that it holds impossible after action {action}"))
+        })
     }
 }
 
@@ -1080,12 +1040,11 @@ fn known(v: Verdict, one: bool) -> bool {
 fn leader_and_rival(v: Verdict, margins: &[f64], own: usize, even: f64) -> (usize, usize) {
     let candidates = if v.certain != 0 { v.certain } else { v.possible };
     let rival = |x: usize| {
-        let mut others = bits(v.possible & !v.certain).filter(move |&b| b != x);
-        others.clone().next()?;
-        others.nth(first_best(others.clone().map(|b| -margins[x * own + b]), even))
+        let others: Vec<usize> = bits(v.possible & !v.certain).filter(|&b| b != x).collect();
+        if others.is_empty() { None } else { Some(others[first_best(&others.iter().map(|&b| -margins[x * own + b]).collect::<Vec<_>>(), even)]) }
     };
-    let mut pairs = bits(candidates).filter_map(|x| Some((x, rival(x)?)));
-    pairs.nth(first_best(pairs.clone().map(|(x, b)| margins[x * own + b]), even)).expect("a pair")
+    let pairs: Vec<(usize, usize)> = bits(candidates).filter_map(|x| Some((x, rival(x)?))).collect();
+    pairs[first_best(&pairs.iter().map(|&(x, b)| margins[x * own + b]).collect::<Vec<_>>(), even)]
 }
 
 /// Which open models a batch may solve and how many it needs, the widest first.
