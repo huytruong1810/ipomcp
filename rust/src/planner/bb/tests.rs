@@ -1206,6 +1206,64 @@ fn products_counted_twice() {
     }
 }
 
+/// Probabilities added up first change neither the search nor what it finds, up to rounding, and save more products than they add numbers.
+#[test]
+fn observations_that_lead_to_the_same_model_are_one() {
+    let (mut saved, mut steps, mut exact) = (FxHashMap::<&str, u64>::default(), [0; 2], [0; 2]);
+    for (name, level, horizon, steps_before) in [("tiger-joint-v1", 2, 3, 2), ("tiger-joint-v3", 3, 2, 1), ("uav-v2", 2, 3, 1), ("uav-v1", 3, 2, 0), ("pe-r5-v1", 2, 4, 2)] {
+        let physics = variants::physics(name).unwrap();
+        for case in cases(name, &physics, level, horizon, steps_before, 2) {
+            for method in ["bb", "bb-early", "s2", "s5", "hsvi", "hsvi-early", "s3-early", "s3-early-last1"] {
+                let what = format!("{} {method}", case.name);
+                let (rules, (mut e, m)) = (Rules::named(method).unwrap(), engine(&case, method));
+                let mut apart = Engine::new(physics.clone(), level, horizon, Rules { together: false, ..rules }, u64::MAX);
+                let ((end, x, rounds), (other, y, its_rounds)) = (e.decide(&m, None), apart.decide(&m, None));
+                assert!(end.is_ok() && other.is_ok());
+                assert!(leader(&x) == leader(&y) && x.iter().zip(&y).all(|(x, y)| (x.0 - y.0).abs() < 1e-9 && (x.1 - y.1).abs() < 1e-9 || rounds != its_rounds), "{what}: {x:?} is not {y:?}");
+                steps[(rounds != its_rounds) as usize] += 1;
+                // The numbers added up: once for each model, action and law, all observations that share their next model with another one.
+                let mut added = 0;
+                for (level, x) in e.levels.iter().enumerate().take(level).skip(1) {
+                    for (&(key, law), ways) in &x.by_law {
+                        let (k, b, agent) = (key / MOST as u32, key as usize % MOST, x.agent);
+                        let from = &e.steps[1 - agent].seen[law as usize..];
+                        let next = |o: u32| {
+                            let mind = &x.minds[k as usize];
+                            if mind.opened[b].known() { x.find(mind.opened[b], o, &mut 0).unwrap() } else { x.nexts[(mind.nexts[b] + o) as usize] }
+                        };
+                        // The law ends where its probabilities make 1.
+                        let mut whole = 0.0;
+                        let all: Vec<(u32, f64)> = from.iter().take_while(|x| { let open = whole < 1.0 - 1e-9; whole += x.1; open }).map(|x| (next(x.0), x.1)).collect();
+                        let mut models: Vec<u32> = all.iter().map(|x| x.0).collect();
+                        models.sort_unstable();
+                        models.dedup();
+                        let ways = &x.ways[ways.range()];
+                        assert!(ways.len() == models.len() && (ways.iter().map(|x| x.1).sum::<f64>() - 1.0).abs() < 1e-12, "{what}: level {level}");
+                        for &(model, p) in ways {
+                            let same: Vec<f64> = all.iter().filter(|x| x.0 == model).map(|x| x.1).collect();
+                            assert!((same.iter().sum::<f64>() - p).abs() < 1e-15);
+                            added += if same.len() > 1 { same.len() as u64 } else { 0 };
+                        }
+                    }
+                }
+                let sums = |e: &Engine, above: usize| -> [u64; 2] { [e.work[above..].iter().flat_map(|w| w.rows).sum(), e.work[above..].iter().map(|w| w.bookkeeping.get()).sum()] };
+                let (with, without) = (sums(&e, 2), sums(&apart, 2));
+                if rounds == its_rounds && e.work.iter().zip(&apart.work).all(|(x, y)| x.rounds == y.rounds && x.histories == y.histories) {
+                    // By chance of rounding a value moves on one side and not on the other; then a few numbers more or less are read.
+                    exact[(with[1] != without[1] + added) as usize] += 1;
+                    assert!(with[1].abs_diff(without[1] + added) <= 2 + without[1] / 50, "{what}: numbers read {} and {added} added up, not {}", without[1], with[1]);
+                    assert!(with[0] + with[1] <= without[0] + without[1], "{what}: more work than before: {with:?}, {without:?}");
+                    assert_eq!((e.work[1].rows, e.looks), (apart.work[1].rows, apart.looks), "{what}: the work of level 1");
+                }
+                *saved.entry(name.split('-').next().unwrap()).or_default() += without[0] - with[0].min(without[0]);
+            }
+        }
+        belief::reset();
+    }
+    println!("products saved {saved:?}; decisions with as many rounds, with others {steps:?}; numbers read as expected, others {exact:?}");
+    assert!(saved["tiger"] > 1000 && saved["uav"] > 1000 && steps[0] > 4 * steps[1] && exact[0] > 4 * exact[1]);
+}
+
 /// With `level_one.rs` the search above level 1 is the same and does no more than without it. Its reading is all the work of level 1 and its making a
 /// part of the tables, but for the models that are left to the search here.
 #[test]
@@ -1273,9 +1331,14 @@ fn count_again(e: &Engine, start: &Rc<Model>) -> u64 {
             open.extend(m.belief.iter().flat_map(|b| b.mass.iter().map(|x| x.1.clone())));
         }
     }
-    let (laws, opened) = (e.laws(), e.opened());
-    // Every (action of j, next state) of an atom of `m` under `a`: what follows it.
-    let sum = |cid: &u32, a: usize, ended: bool, each: &dyn Fn(u32, Joint, usize, bool) -> usize| -> u64 {
+    let (laws, opened, successors) = (e.laws(), e.opened(), e.successors());
+    // Observations of the other agent that lead it to the same model are one.
+    let ways = |other: u32, to: u32, joint: Joint, agent: usize| -> usize {
+        let law = e.physics.observe(to, joint, agent);
+        if e.rules.merge { law.iter().map(|x| successors[&(other, joint[agent], x.0)].cid).collect::<FxHashSet<_>>().len() } else { law.len() }
+    };
+    // Every (action of j, next state) of an atom of `m` under `a`: what follows it, the last argument the atom's model if it is above level 0.
+    let sum = |cid: &u32, a: usize, ended: bool, each: &dyn Fn(u32, Joint, usize, Option<u32>) -> usize| -> u64 {
         let m = &models[cid];
         let me = m.frame.agent;
         let mut n = 0;
@@ -1284,7 +1347,7 @@ fn count_again(e: &Engine, start: &Rc<Model>) -> u64 {
             for &(b, _) in law.iter() {
                 let joint = joint(me, a, b);
                 let next = e.physics.transition(*state, joint);
-                n += if ended { 1 } else { next.iter().filter(|t| !e.physics.terminal(t.to)).map(|t| each(t.to, joint, me, other.frame.level > 0)).sum::<usize>() };
+                n += if ended { 1 } else { next.iter().filter(|t| !e.physics.terminal(t.to)).map(|t| each(t.to, joint, me, Some(other.cid).filter(|_| other.frame.level > 0))).sum::<usize>() };
             }
         }
         n as u64
@@ -1292,10 +1355,9 @@ fn count_again(e: &Engine, start: &Rc<Model>) -> u64 {
     let seen = |to, joint, agent| e.physics.observe(to, joint, agent);
     let rewards = e.rewards().keys().map(|(cid, a)| sum(cid, *a, true, &|_, _, _, _| 0)).sum::<u64>();
     let outlooks = e.outlooks().keys().map(|(cid, a)| sum(cid, *a, false, &|to, j, me, _| seen(to, j, me).len())).sum::<u64>();
-    let whole = opened.keys().map(|(cid, a)| sum(cid, *a, false, &|to, j, me, deep| seen(to, j, me).len() * if deep { seen(to, j, 1 - me).len() } else { 1 })).sum::<u64>();
-    let successors = e.successors();
+    let whole = opened.keys().map(|(cid, a)| sum(cid, *a, false, &|to, j, me, other| seen(to, j, me).len() * other.map_or(1, |x| ways(x, to, j, 1 - me)))).sum::<u64>();
     let single = successors.keys().filter(|(cid, a, _)| !opened.contains_key(&(*cid, *a)) || e.rules.enumerate);
-    let single = single.map(|(cid, a, o)| sum(cid, *a, false, &|to, j, me, deep| 1 + if deep && seen(to, j, me).iter().any(|x| x.0 == *o) { seen(to, j, 1 - me).len() } else { 0 }));
+    let single = single.map(|(cid, a, o)| sum(cid, *a, false, &|to, j, me, other| 1 + other.filter(|_| seen(to, j, me).iter().any(|x| x.0 == *o)).map_or(0, |x| ways(x, to, j, 1 - me))));
     rewards + outlooks + whole + single.sum::<u64>()
 }
 

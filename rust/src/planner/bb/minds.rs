@@ -113,6 +113,10 @@ pub struct Level {
     pub afters: Vec<After>,
     /// Models after single observations, a block of all observations for each model and action.
     pub nexts: Vec<u32>,
+    /// (next model, probability) after an action when the observations follow a law (`Steps::seen`), those that lead to the same model as one; by model,
+    /// action and place of the law their lists in `ways`.
+    pub ways: Vec<(u32, f64)>,
+    pub by_law: FxHashMap<(u32, u32), Run>,
     /// The first model of each hash.
     heads: FxHashMap<u64, u32>,
 }
@@ -129,6 +133,8 @@ impl Level {
             outlooks: Vec::new(),
             afters: Vec::new(),
             nexts: Vec::new(),
+            ways: Vec::new(),
+            by_law: FxHashMap::default(),
             heads: FxHashMap::default(),
         };
         if level == 0 {
@@ -251,6 +257,8 @@ pub struct Steps {
     pays: Vec<(f64, f64)>,
     /// By agent the places of the observations.
     places: [FxHashMap<u32, u32>; 2],
+    /// Where the laws of observations stand in `seen`. Equal ones are one.
+    laws: FxHashMap<Box<[(u32, u64)]>, Run>,
 }
 
 impl Steps {
@@ -266,6 +274,7 @@ impl Steps {
             seen: Vec::new(),
             pays: Vec::new(),
             places: [0, 1].map(|agent| physics.all_observations(agent).iter().enumerate().map(|(k, &o)| (o, k as u32)).collect()),
+            laws: FxHashMap::default(),
             physics: physics.clone(),
         }
     }
@@ -280,11 +289,12 @@ impl Steps {
     }
 
     fn law(&mut self, to: u32, joint: [usize; 2], agent: usize) -> Run {
-        let from = self.seen.len();
-        for &(o, p) in self.physics.clone().observe(to, joint, agent).iter() {
-            self.seen.push((self.places[agent][&o], p));
-        }
-        Run::new(from, self.seen.len())
+        let (law, from) = (self.physics.observe(to, joint, agent), self.seen.len());
+        let places = &self.places[agent];
+        *self.laws.entry(law.iter().map(|&(o, p)| (places[&o], p.to_bits())).collect()).or_insert_with(|| {
+            self.seen.extend(law.iter().map(|&(o, p)| (places[&o], p)));
+            Run::new(from, self.seen.len())
+        })
     }
 
     /// The next states that do not end the episode, in `steps`.
@@ -552,6 +562,27 @@ impl Scratch {
 
     pub fn parts(&self) -> usize {
         self.parts.len()
+    }
+
+    /// (next model, probability) of the parts from `from` on.
+    pub fn since(&self, from: usize) -> impl Iterator<Item = (u32, f64)> + '_ {
+        self.parts[from..].iter().map(|x| (self.index.keys[x.0 as usize] as u32, x.1))
+    }
+
+    /// Adds up the probabilities of the parts from `from` on that have the same pair. The largest probability then, and how many were added up.
+    pub fn together(&mut self, from: usize) -> (f64, usize) {
+        let (all, mut to, mut most, mut alone) = (self.parts.len(), from, 0.0, 0);
+        for k in from..all {
+            let pair = self.parts[k].0;
+            if self.parts[from..to].iter().any(|x| x.0 == pair) {
+                continue;
+            }
+            let (many, p) = self.parts[k..].iter().filter(|x| x.0 == pair).fold((0, 0.0), |(many, sum), x| (many + 1, sum + x.1));
+            self.parts[to] = (pair, p);
+            (to, most, alone) = (to + 1, max(most, p), alone + (many == 1) as usize);
+        }
+        self.parts.truncate(to);
+        (most, all - from - alone)
     }
 
     /// One more unit, with the parts from `from` on.

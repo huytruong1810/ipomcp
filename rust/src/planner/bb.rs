@@ -97,6 +97,9 @@ pub struct Rules {
     /// Habits of our planner that change no bound: its own tables over physical states; a search makes a first round even where the first bounds
     /// already tell the set of best actions.
     habits: bool,
+    /// Where a belief moves on, observations of the other agent that lead it to the same model are one, their probabilities added up first. Only with
+    /// `merge`: else every belief is the one of the exact filter to the last bit.
+    together: bool,
     /// Models of level 1 are solved by `level_one.rs`, this many of their last steps from vectors, else by the search here.
     last: Option<usize>,
     /// A habit that it had until commit 90bdba5: a new history gets the observation probabilities of all its actions. The timed program makes them for
@@ -129,6 +132,7 @@ impl Rules {
             drop: true,
             merge: true,
             habits: false,
+            together: true,
             last: None,
             all_outlooks: false,
         };
@@ -814,6 +818,11 @@ impl Engine {
                     if level == 1 {
                         most = 1.0;
                         x.part(step.to, 0, 1.0);
+                    } else if let Some(ways) = self.ways(other, b, step.other) {
+                        for &(next, p) in &self.levels[level - 1].ways[ways.range()] {
+                            x.part(step.to, next, p);
+                            most = max(most, p);
+                        }
                     } else {
                         if lists && !list.known() && step.other.len() > 0 {
                             list = self.open(other, b, MODEL)?;
@@ -829,6 +838,9 @@ impl Engine {
                             x.part(step.to, next, p);
                             most = max(most, p);
                         }
+                        if self.rules.merge && self.rules.together {
+                            most = self.together(other, b, step.other, x, from);
+                        }
                     }
                     x.unit(weight * step.p, most, from, step.own);
                     if let Some(o) = only {
@@ -839,6 +851,22 @@ impl Engine {
             }
         }
         Ok(rows)
+    }
+
+    /// The next models of `m` after its action `b`, if its observations by the law `seen` were added up before.
+    fn ways(&self, m: Id, b: usize, seen: Run) -> Option<Run> {
+        self.levels[m.level].by_law.get(&(m.k * MOST as u32 + b as u32, seen.range().start as u32)).copied().filter(|_| self.rules.merge)
+    }
+
+    /// Adds up the probabilities of the observations of `m` that lead it to the same model, the parts from `from` on, and keeps them. The largest of them.
+    fn together(&mut self, m: Id, b: usize, seen: Run, x: &mut Scratch, from: usize) -> f64 {
+        let (most, added) = x.together(from);
+        self.read(m.level + 1, added);
+        let level = &mut self.levels[m.level];
+        let at = level.ways.len();
+        level.ways.extend(x.since(from));
+        level.by_law.insert((m.k * MOST as u32 + b as u32, seen.range().start as u32), Run::new(at, level.ways.len()));
+        most
     }
 
     /// The model after `a` and `o` while the episode goes on (`belief::advance`), as the belief of a history or inside one (`kind`).
