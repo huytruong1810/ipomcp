@@ -18,6 +18,7 @@ use crate::physics::Physics;
 use crate::run::{action_map, cpu_seconds, greedy_policy, loss, row_head, Args, Problem, GAMMA};
 
 pub mod bb;
+pub mod level_one;
 pub mod made;
 pub mod state_tables;
 pub mod variants;
