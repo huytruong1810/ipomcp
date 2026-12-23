@@ -111,7 +111,7 @@ pub struct Node {
     /// These added up over the entries, without the mass that went on: by own action `[a]` and `[n + a]` the lower and the upper ends of what is
     /// settled, `[2 * n + a]` and `[3 * n + a]` those of what is open, and at the root `[4 * n + n * x + b]` the lower ends in the differences.
     sums: Vec<Sum>,
-    /// How many settled entries wait under each own action, and all entries that are settled.
+    /// How many settled entries wait under each own action, and all entries that are settled: those that wait are the last ones.
     settled: Vec<u32>,
     ready: Vec<u32>,
     /// Once the history has been in a plan: the entries whose part has changed since, and by the action there the widths of the open masses.
@@ -220,7 +220,8 @@ struct Place {
     possible: u32,
     /// The steps to go at its histories; 0 if it waits at several depths or in the past.
     r: usize,
-    histories: Vec<u32>,
+    /// With the item's entry at each.
+    histories: Vec<(u32, u32)>,
     late: Vec<u32>,
 }
 
@@ -265,6 +266,22 @@ pub struct Tree {
     pub proven: Vec<f64>,
     audited: Vec<f64>,
     pub verdict: Verdict,
+}
+
+/// What goes on from a history. Many rows make few atoms, so they are added up in the order in which they come.
+#[derive(Default)]
+struct Onward {
+    at: FxHashMap<(u32, u32, u32), u32>,
+    /// (own observation, item, state, weight)
+    atoms: Vec<(u32, u32, u32, f64)>,
+}
+
+impl Onward {
+    fn add(&mut self, o: u32, item: u32, state: u32, w: f64) {
+        let next = self.atoms.len() as u32;
+        let k = *self.at.entry((o, item, state)).or_insert(next);
+        if k == next { self.atoms.push((o, item, state, w)) } else { self.atoms[k as usize].3 += w }
+    }
 }
 
 /// What one step of a search works on.
@@ -460,7 +477,7 @@ impl Minds {
                 self.refresh(t, n, t.nodes[n as usize].entries.len() - 1, (1 << own) - 1, (1 << own) - 1, 0);
                 if !done {
                     let place = t.places.entry(item).or_insert_with(|| Place { version, possible, r, ..Place::default() });
-                    place.histories.push(n);
+                    place.histories.push((n, t.nodes[n as usize].entries.len() as u32 - 1));
                     if place.r != r && std::mem::take(&mut place.r) > 0 {
                         t.apart.push(item);
                     }
@@ -557,12 +574,11 @@ impl Minds {
     pub fn push(&mut self, t: &mut Tree, n: u32, a: usize) -> Result<(), Error> {
         assert!(t.nodes[n as usize].r > 0, "Nothing follows the last step");
         let own = self.side[t.agent].n;
-        // (own observation, item, state, weight)
-        let mut flat: Vec<(u32, u32, u32, f64)> = Vec::new();
-        let mut reward = 0.0;
+        let (mut flat, mut reward) = (Onward::default(), 0.0);
         let mut moved: Vec<usize> = Vec::new();
         // The settled entries in their order. What goes on may settle others that wait here, and those behind it go on with it.
-        let mut next: BTreeSet<u32> = t.nodes[n as usize].ready.iter().copied().collect();
+        let node = &t.nodes[n as usize];
+        let mut next: BTreeSet<u32> = node.ready[node.ready.len() - node.settled[a] as usize..].iter().copied().collect();
         let (mut heard, mut last, mut read) = (t.heard, None, next.len());
         loop {
             let node = &t.nodes[n as usize];
@@ -573,14 +589,12 @@ impl Minds {
             let Some(e) = next.pop_first() else { break };
             last = Some(e);
             let e = e as usize;
-            if node.entries[e].passed >> a & 1 == 1 {
-                continue;
-            }
             self.allowed()?;
             self.onward(t, (n, e, a), &mut flat, &mut reward)?;
             moved.push(e);
         }
-        flat.sort_by_key(|x| (x.0, x.1, x.2));
+        let mut flat = flat.atoms;
+        flat.sort_unstable_by_key(|x| (x.0, x.1, x.2));
         for behind in flat.chunk_by(|x, y| (x.0, x.1) == (y.0, y.1)) {
             self.meet(behind[0].1)?;
         }
@@ -598,18 +612,7 @@ impl Minds {
         self.counts.reads[t.level] += read as u64;
         t.news.gained.push(n);
         t.news.turned.push(n);
-        // Many rows make few atoms.
-        let mut arriving: Vec<(u32, Vec<Atom>)> = Vec::new();
-        for behind in flat.chunk_by(|x, y| x.0 == y.0) {
-            let mut atoms: Vec<Atom> = Vec::new();
-            for &(_, m, s, w) in behind {
-                match atoms.last_mut() {
-                    Some(last) if (last.0, last.1) == (s, m) => last.2 += w,
-                    _ => atoms.push((s, m, w)),
-                }
-            }
-            arriving.push((behind[0].0, atoms));
-        }
+        let arriving = flat.chunk_by(|x, y| x.0 == y.0).map(|behind| (behind[0].0, behind.iter().map(|&(_, m, s, w)| (s, m, w)).collect())).collect();
         drop(flat);
         self.deliver(t, n, a, arriving)?;
         let node = &mut t.nodes[n as usize];
@@ -624,9 +627,8 @@ impl Minds {
         Ok(())
     }
 
-    /// The settled mass of entry `e` of history `n` one step on under own action `a`: (own observation, item, state, weight) for what goes on; its
-    /// expected reward is added.
-    fn onward(&mut self, t: &Tree, (n, e, a): (u32, usize, usize), flat: &mut Vec<(u32, u32, u32, f64)>, reward: &mut f64) -> Result<(), Error> {
+    /// The settled mass of entry `e` of history `n` goes one step on under own action `a`; its expected reward is added.
+    fn onward(&mut self, t: &Tree, (n, e, a): (u32, usize, usize), flat: &mut Onward, reward: &mut f64) -> Result<(), Error> {
         let entry = &t.nodes[n as usize].entries[e];
         let Item { possible, level, .. } = self.items[entry.item as usize];
         let q = 1.0 / possible.count_ones() as f64;
@@ -638,12 +640,12 @@ impl Minds {
                 for x in event.next.iter() {
                     let x_w = w * q * x.p;
                     if level == 0 {
-                        flat.extend(x.own.iter().map(|&(o, p)| (o, entry.item, x.to, x_w * p)));
+                        x.own.iter().for_each(|&(o, p)| flat.add(o, entry.item, x.to, x_w * p));
                         continue;
                     }
                     for &(o_other, p_other) in x.other.iter() {
                         let next = self.advance(entry.item, b, o_other)?;
-                        flat.extend(x.own.iter().map(|&(o, p)| (o, next, x.to, x_w * p * p_other)));
+                        x.own.iter().for_each(|&(o, p)| flat.add(o, next, x.to, x_w * p * p_other));
                     }
                 }
             }
@@ -777,10 +779,10 @@ impl Minds {
             (place.version, place.possible) = (version, possible);
             self.counts.reads[t.level] += (place.histories.len() + place.late.len()) as u64;
             // Histories that are gone and mass that went on are left out from now on.
-            place.histories.retain(|&n| t.nodes[n as usize].at.contains_key(&x));
+            place.histories.retain(|&(n, e)| (e as usize) < t.nodes[n as usize].entries.len());
             place.late.retain(|&k| t.past.late(k).is_some());
-            for &n in &place.histories {
-                let changed = self.refresh(t, n, t.nodes[n as usize].at[&x] as usize, all, all, gone);
+            for &(n, e) in &place.histories {
+                let changed = self.refresh(t, n, e as usize, all, all, gone);
                 let changed = if self.tells_all(t) { all } else { changed };
                 if changed != 0 {
                     Self::mark(t, n, changed);
@@ -1409,6 +1411,9 @@ impl Minds {
             let settled = |a: usize| node.entries.iter().zip(&node.open).filter(|e| !*e.1 && e.0.passed >> a & 1 == 0).count() as u32;
             if (0..own).any(|a| node.settled[a] != settled(a)) {
                 return Err(format!("history {n}: {:?} settled entries are counted", node.settled));
+            }
+            if (0..own).any(|a| node.ready.iter().rev().take(node.settled[a] as usize).any(|&e| node.entries[e as usize].passed >> a & 1 == 1)) {
+                return Err(format!("history {n}: {:?} are the last of {:?}, but some of them have gone on", node.settled, node.ready));
             }
             let mut ready = node.ready.clone();
             ready.sort_unstable();

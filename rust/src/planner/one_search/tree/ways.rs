@@ -9,6 +9,8 @@
 //! brought is never further than `SAME` of its mass from what its history holds.
 
 use super::super::{distance, Atom, Minds, SAME};
+#[cfg(test)]
+use super::Onward;
 use super::{sorted_by_item, Act, Log, Node, Tree, Way};
 use crate::belief::Error;
 use crate::num::max;
@@ -184,9 +186,9 @@ impl Minds {
         for (a, act) in node.acts.iter().enumerate() {
             act.kids.iter().enumerate().for_each(|(k, x)| t.nodes[x.1 as usize].above.push((copy, a, k)));
         }
-        for entry in &node.entries {
+        for (e, entry) in node.entries.iter().enumerate() {
             if let Some(place) = t.places.get_mut(&entry.item) {
-                place.histories.push(copy);
+                place.histories.push((copy, e as u32));
             }
         }
         self.counts.reads[t.level] += (node.entries.len() + node.worst.len()) as u64;
@@ -229,10 +231,11 @@ impl Minds {
     pub(super) fn check_ways(&mut self, t: &Tree) -> Result<(), String> {
         for (n, node) in t.nodes.iter().enumerate() {
             for (a, act) in node.acts.iter().enumerate() {
-                let (mut flat, mut reward) = (Vec::new(), 0.0);
+                let (mut flat, mut reward) = (Onward::default(), 0.0);
                 for e in (0..node.entries.len()).filter(|&e| node.entries[e].passed >> a & 1 == 1) {
                     self.onward(t, (n as u32, e, a), &mut flat, &mut reward).map_err(|e| e.to_string())?;
                 }
+                let flat = flat.atoms;
                 if let Some(x) = flat.iter().find(|x| !act.kids.iter().any(|kid| kid.0 == x.0)) {
                     return Err(format!("history {n}: observation {} after action {a} leads nowhere", x.0));
                 }

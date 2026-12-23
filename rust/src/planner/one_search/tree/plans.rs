@@ -233,6 +233,9 @@ struct Width {
     read: usize,
 }
 
+/// `Plans::places_of`: (history, the item's entry there, the places of the history).
+type Here = Vec<(u32, usize, [Place; 2])>;
+
 /// `Minds::tops`.
 type Tops = (Vec<(u32, usize, f64)>, f64);
 
@@ -337,28 +340,29 @@ impl Plans {
         self.root.hear(stirred, entries, entries - node.ready.len(), |e| node.width(e, x, b))
     }
 
-    /// Where an open item waits in these plans, by number of the history: (history, entry, its places). The shorter list is gone through: a model that
-    /// waits at many histories has few of them in a plan. How many histories were looked at.
-    fn places_of(&self, t: &Tree, item: u32) -> (Vec<(u32, usize, [Place; 2])>, usize) {
+    /// Where an open item waits in these plans, by number of the history. The shorter list is gone through: a model that waits at many histories has
+    /// few of them in a plan. How many histories were looked at.
+    fn places_of(&self, t: &Tree, item: u32, here: &mut Here) -> usize {
+        here.clear();
         let place = &t.places[&item];
         let depths = if place.r == 0 { &self.depths[1..] } else { &self.depths[place.r..=place.r] };
         let count = depths.iter().map(|depth| depth.at.len()).sum();
-        let entry = |n: u32, places: &[Place; 2]| t.nodes[n as usize].at.get(&item).map(|&e| (n, e as usize, *places));
-        let mut here: Vec<(u32, usize, [Place; 2])> = if place.histories.len() <= count {
-            place.histories.iter().filter_map(|&n| entry(n, self.place(t.nodes[n as usize].r, n)?)).collect()
+        if place.histories.len() <= count {
+            let steps = |n: u32| if place.r == 0 { t.nodes[n as usize].r } else { place.r };
+            here.extend(place.histories.iter().filter_map(|&(n, e)| Some((n, e as usize, *self.place(steps(n), n)?))));
         } else {
-            depths.iter().flat_map(|depth| &depth.at).filter_map(|(n, places)| entry(*n, places)).collect()
-        };
+            let entry = |n: u32| t.nodes[n as usize].at.get(&item).map(|&e| e as usize);
+            here.extend(depths.iter().flat_map(|depth| &depth.at).filter_map(|&(n, places)| Some((n, entry(n)?, places))));
+        }
         here.sort_unstable_by_key(|at| at.0);
-        (here, place.histories.len().min(count))
+        place.histories.len().min(count)
     }
 
     /// The width of an open item in the plans of `x` and `b` at histories with `r` steps to go alone; `known`: (item, history, its width there), those
     /// that have been read already. And how many numbers were read.
-    fn width_at(&self, t: &Tree, r: usize, (x, b): (usize, Option<usize>), item: u32, known: &[(u32, u32, f64)]) -> (f64, usize) {
-        let ((here, seen), mut width) = (self.places_of(t, item), 0.0);
-        let mut read = seen.saturating_sub(known.len());
-        for (n, e, places) in here.into_iter().filter(|at| t.nodes[at.0 as usize].r == r) {
+    fn width_at(&self, t: &Tree, r: usize, (x, b): (usize, Option<usize>), item: u32, known: &[(u32, u32, f64)], here: &mut Here) -> (f64, usize) {
+        let (mut read, mut width) = (self.places_of(t, item, here).saturating_sub(known.len()), 0.0);
+        for &(n, e, places) in here.iter().filter(|at| t.nodes[at.0 as usize].r == r) {
             let part = known.iter().find(|part| part.1 == n).map(|part| part.2).unwrap_or_else(|| {
                 read += 2;
                 if n == 0 { t.nodes[0].width(e, x, b) } else { t.nodes[n as usize].width(e, action(&places), None) }
@@ -529,9 +533,9 @@ impl Minds {
         }
         items.sort_unstable();
         items.dedup();
-        let mut widths: Vec<(u32, usize, f64)> = Vec::with_capacity(items.len());
+        let (mut widths, mut here): (Vec<(u32, usize, f64)>, Here) = (Vec::with_capacity(items.len()), Vec::new());
         for (item, r) in items {
-            let Width { all, widest, read: seen, .. } = self.width_in(t, plans, item, x, b);
+            let Width { all, widest, read: seen, .. } = self.width_in(t, plans, item, x, b, &mut here);
             read += 1 + seen;
             if all > 0.0 && !plans.items.contains(&item) {
                 new.push(item);
@@ -556,12 +560,12 @@ impl Minds {
     }
 
     /// The width of an item in these plans.
-    fn width_in(&self, t: &Tree, plans: &Plans, x: u32, a: usize, b: Option<usize>) -> Width {
+    fn width_in(&self, t: &Tree, plans: &Plans, x: u32, a: usize, b: Option<usize>, here: &mut Here) -> Width {
         let (own, others) = (self.side[t.agent].n, self.side[t.agent].others);
         let mut found = Width { all: 0.0, widest: 0.0, worst: 0, read: 1 };
         let Some(place) = t.places.get(&x) else { return found };
         let item = &self.items[x as usize];
-        let (here, seen) = plans.places_of(t, x);
+        let seen = plans.places_of(t, x, here);
         // Two ends for each part.
         found.read = seen + 2 * place.late.len() + here.iter().map(|at| 2 * weights(at.0, &at.2).count()).sum::<usize>();
         let mut add = |width: f64, worst: &dyn Fn() -> usize| {
@@ -573,7 +577,7 @@ impl Minds {
         for late in place.late.iter().filter_map(|&k| t.past.late(k)) {
             add(late.ends[3] - late.ends[2], &|| self.worst_late(t, late, a));
         }
-        for (n, e, places) in here {
+        for &(n, e, places) in here.iter() {
             let node = &t.nodes[n as usize];
             let entry = &node.entries[e];
             let row = |bounds: &[f64], a: usize, k: usize| bounds[a * others + k];
@@ -615,12 +619,12 @@ impl Minds {
     /// once, or of `known`.
     #[allow(clippy::too_many_arguments)]
     fn list(&mut self, t: &mut Tree, plans: &mut Plans, r: usize, (x, b): (usize, Option<usize>), (tops, most): Tops, known: f64, least: Option<f64>) {
-        let mut read = 0;
+        let (mut read, mut here) = (0, Vec::new());
         let item = |n: u32, e: usize| t.nodes[n as usize].entries[e].item;
         let widest = |found: &[(u32, f64)]| least.unwrap_or(LISTED * found.iter().fold(known, |m, x| max(m, x.1)));
         let (found, least): (Vec<(u32, f64)>, f64) = if r == 0 {
             let width = |item: u32| {
-                let width = self.width_in(t, plans, item, x, b);
+                let width = self.width_in(t, plans, item, x, b, &mut here);
                 read += width.read;
                 (item, width.all)
             };
@@ -629,7 +633,7 @@ impl Minds {
             (found, least)
         } else {
             let mut width = |item: u32, known: &[(u32, u32, f64)]| {
-                let (width, seen) = plans.width_at(t, r, (x, b), item, known);
+                let (width, seen) = plans.width_at(t, r, (x, b), item, known, &mut here);
                 read += seen;
                 (item, width)
             };
@@ -735,7 +739,7 @@ impl Minds {
                 (Some((k, width)), _) => {
                     let items = if self.config.half { self.items_at_least(t, &mut plans, x, b, 0.5 * width) } else { vec![k] };
                     let asked = self.config.inside.contains(&Order::Threat);
-                    let worst = |k: usize| if asked { self.width_in(t, &plans, plans.items[k], x, b).worst } else { 0 };
+                    let worst = |k: usize| if asked { self.width_in(t, &plans, plans.items[k], x, b, &mut Vec::new()).worst } else { 0 };
                     items.into_iter().map(|k| Work::Item(plans.items[k], worst(k))).collect()
                 }
             };
