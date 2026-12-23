@@ -1,7 +1,7 @@
 //! Whole games of an agent i that holds a density over the models of the other one (`density.rs`). It decides at every step with one store, so
 //! that nothing is solved twice, and performs one of its best actions.
 //!
-//! - `ipomcp density games FOLDER --domain NAME --corners K --count N [--from SEED] [--most 8] [--at-once [--vectors K]]` plays them, one for each seed. The other agent is
+//! - `ipomcp density games FOLDER --domain NAME --corners K --count N [--from SEED] [--most 8] [--limit N] [--at-once [--vectors K]]` plays them, one for each seed. The other agent is
 //!   drawn from the density and performs one of its best actions, i one of its own against the whole density; if several are best, each is as
 //!   likely as the others. A game goes on until the domain ends it or until so many moves are made. The file holds the moves before the last
 //!   decision, whether the domain ended the game, and the best actions of i at every step (`perhaps_best`: the question was given up).
@@ -50,11 +50,13 @@ fn against(minds: &mut Minds, problem: &Problem, points: Points) -> Result<Vec<u
     Ok(bits(tree.verdict.certain).collect())
 }
 
-/// A game of at most so many moves, by the numbers that `rng` draws. How the searches work (`base`) changes nothing in it.
-pub fn played(problem: &mut Problem, most: usize, rng: &mut PyRandom, base: &Config) -> Result<Game, Error> {
+/// A game of at most so many moves, by the numbers that `rng` draws. How the searches work (`base`) changes nothing in it. It is given up when they
+/// have made more than `limit` products and look-ups.
+pub fn played(problem: &mut Problem, most: usize, rng: &mut PyRandom, base: &Config, limit: Option<u64>) -> Result<Game, Error> {
     let physics = problem.physics.clone();
     let mut single = Minds::new(&physics, problem.horizon, GAMMA, Config::default());
     let mut own = Minds::new(&physics, problem.horizon, GAMMA, base.clone());
+    own.cap = limit.map_or(Cap::NONE, |products| Cap { products, ..Cap::NONE });
     let weights: Vec<f64> = problem.families.iter().map(|f| f.prior.iter().map(|x| x.1).sum()).collect();
     let family = &problem.families[rng.choices(&weights, 1)[0]];
     let mut state = family.prior[rng.choices(&family.prior.iter().map(|x| x.1).collect::<Vec<_>>(), 1)[0]].0;
@@ -98,11 +100,12 @@ pub fn make(args: &Args) -> Result<(), String> {
     let (corners, count, from, most) = (args.int("corners", 2) as usize, args.int("count", 1), args.int("from", 0), args.int("most", 8) as usize);
     let physics = aims::physics(name)?;
     let horizon = args.int("horizon", horizon(name) as i64) as usize;
+    let limit = args.get("limit").map(|x| x.parse().map_err(|_| format!("bad --limit {x}"))).transpose()?;
     for seed in from..from + count {
         let mut problem = Problem { name: name.into(), physics: physics.clone(), horizon, families: families(&*physics, name, corners)?, history: Vec::new(), unknown: 0.0 };
         let mut rng = PyRandom::from_text(&format!("density/games/{name}/{corners}/{horizon}/{seed}"));
         let path = folder.join(format!("g_{name}_k{corners}_h{horizon}_{seed}.json"));
-        match played(&mut problem, most, &mut rng, &asked(args)) {
+        match played(&mut problem, most, &mut rng, &asked(args), limit) {
             Ok(game) => {
                 let mut json = to_json(&Problem { history: game.history, ..problem });
                 json["ended"] = J::from(game.ended);

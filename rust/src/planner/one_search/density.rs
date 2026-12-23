@@ -516,7 +516,7 @@ fn row(problem: &Problem, args: &Args, draw: usize) -> Result<Map<String, J>, St
     }
     if args.has("values") {
         // How much worse the other actions are, from a search of its own that rules none out: the smallest and the largest difference.
-        let mut minds = Minds::new(&problem.physics, problem.horizon, GAMMA, Config { all: true, ..config(false) });
+        let mut minds = Minds::new(&problem.physics, problem.horizon, GAMMA, Config { all: true, settle_first: false, ..asked(args) });
         let mut tree = begin(&mut minds, problem, points).map_err(|e| e.to_string())?;
         let mut worse = Vec::new();
         for b in (0..n).filter(|&b| b != leader) {

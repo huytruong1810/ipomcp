@@ -20,7 +20,7 @@ fn examine(name: &str, corners: usize, horizon: usize, most: usize, seed: u64) -
         history: history.to_vec(),
         unknown: 0.0,
     };
-    let play = || played(&mut after(&[]), most, &mut PyRandom::from_text(&format!("whole/{name}/{seed}")), &config(false)).map_err(|e| e.to_string());
+    let play = || played(&mut after(&[]), most, &mut PyRandom::from_text(&format!("whole/{name}/{seed}")), &config(false), None).map_err(|e| e.to_string());
     let game = play()?;
     if game != play()? {
         return Err("the same seed plays another game".into());
