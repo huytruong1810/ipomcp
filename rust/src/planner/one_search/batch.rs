@@ -34,7 +34,7 @@ use std::rc::Rc;
 use rustc_hash::FxHashMap;
 
 use super::tree::Onward;
-use super::{bits, by_item, undecided, verdict, Atom, Counts, Error, Item, Kind, Met, Minds, Model, Verdict, LEVELS};
+use super::{bits, by_item, by_model, undecided, verdict, Atom, Counts, Error, Item, Kind, Met, Minds, Model, Verdict, LEVELS, SAME};
 use crate::num::{max, min};
 use crate::physics::Law;
 pub use alike::Told;
@@ -52,6 +52,8 @@ enum Meets {
     Solve,
     /// Nothing, until its mass has to go on. Then it is solved.
     Later,
+    /// Nothing. Its mass stays where it is, together with all other such mass at the same state, and every action is possible for it.
+    Leave,
 }
 
 /// What a decision by rounds holds beside the models.
@@ -88,6 +90,9 @@ pub struct State {
     pub taken: Vec<[Vec<f64>; 2]>,
     #[cfg(test)]
     pub sizes: Vec<Size>,
+    /// For the checks: how many of the most likely models were to be solved, the rounds until then, and how many of the new ones were solved already.
+    #[cfg(test)]
+    pub firsts: Vec<[usize; 3]>,
 }
 
 /// For the checks: how many models `batch_of` asked for, how many there were, and what had been counted before the round, after its pass and after every
@@ -223,7 +228,7 @@ impl Minds {
     fn meets(&self) -> Meets {
         if self.config.settle_first {
             Meets::Solve
-        } else if self.config.settle_late {
+        } else if self.config.settle_late || self.config.likeliest {
             Meets::Later
         } else {
             Meets::Look
@@ -274,13 +279,16 @@ impl Minds {
         let (mut g, mut run, atoms) = (Graph::default(), Run::default(), self.scaled(who, atoms).0);
         // Models of level 0 have nothing to be looked up, a model inside has had its first look (`glance`), and where models are solved only when their
         // mass has to go on the first pass begins with this look.
-        let mut first = who.1 == self.batch.top && who.1 > 1 && self.meets() != Meets::Later;
+        let mut first = who.1 == self.batch.top && who.1 > 1 && (self.config.likeliest || self.meets() != Meets::Later);
+        // `Config::likeliest`: the models of the belief, and how many of them have been solved.
+        let (order, mut many) = (if first && self.config.likeliest { self.by_probability(who.1, &atoms) } else { Vec::new() }, 0);
         loop {
             g.new_round();
             let start = self.counts.cost();
             #[cfg(test)]
             run.begun.clone_from(&self.counts);
-            let root = self.story_of(&mut g, who, self.horizon, atoms.clone(), if first { Meets::Later } else { self.meets() })?;
+            let meets = if first { Meets::Later } else if order.is_empty() { self.meets() } else { Meets::Leave };
+            let root = self.story_of(&mut g, who, self.horizon, atoms.clone(), meets)?;
             let pass = if std::mem::take(&mut first) { self.first_look(&g, who, root, one) } else { self.pass(&mut g, who, root, one, &mut run)? };
             #[cfg(test)]
             self.batch.passes.push((who, root, g.clone()));
@@ -294,6 +302,8 @@ impl Minds {
                 Pass::Solve(wide, choice) => {
                     if let Some(choice) = choice {
                         self.solve_batch(who.1, wide, choice, self.counts.cost() - start, &mut run)?;
+                    } else if !order.is_empty() {
+                        self.solve_first(&g.stories[root as usize], &order, &mut many)?;
                     }
                 }
             }
@@ -327,6 +337,41 @@ impl Minds {
             && let Some(Round { batch: Some(batch), .. }) = self.batch.rounds.last_mut()
         {
             (batch.solved, batch.narrowest) = (solved, narrowest);
+        }
+        Ok(())
+    }
+
+    /// The models of a belief, the most likely first, and among equally likely ones the first that was met.
+    fn by_probability(&mut self, level: usize, atoms: &[Atom]) -> Vec<u32> {
+        let mut read = 0;
+        let mut all: Vec<(u32, f64)> = by_model(atoms).into_iter().map(|(x, states)| {
+            read += if states.len() > 1 { states.len() as u64 } else { 0 };
+            (x, states.iter().map(|s| s.1).sum())
+        }).collect();
+        self.counts.reads[level] += read;
+        all.sort_unstable_by(|p, q| q.1.partial_cmp(&p.1).unwrap());
+        all.chunk_by_mut(|p, q| p.1 - q.1 <= SAME).for_each(|same| same.sort_unstable_by_key(|x| x.0));
+        all.into_iter().map(|x| x.0).collect()
+    }
+
+    /// `Config::likeliest`: twice as many models as before are solved, the first ones in this order. If none of the new ones was open at the last root, a
+    /// round would tell nothing new, and the number is doubled again.
+    fn solve_first(&mut self, last: &Story, order: &[u32], many: &mut usize) -> Result<(), Error> {
+        let open: BTreeSet<u32> = last.not_settled().collect();
+        let (mut new, mut solved) = (false, 0);
+        while !new && *many < order.len() {
+            let next = (2 * *many).clamp(1, order.len());
+            #[cfg(test)]
+            self.batch.firsts.push([next, self.counts.rounds.iter().sum::<u64>() as usize, order[*many..next].iter().filter(|&&x| self.items[x as usize].done).count()]);
+            for &x in &order[*many..next] {
+                new |= open.contains(&x);
+                solved += !self.items[x as usize].done as usize;
+                self.solve(x)?;
+            }
+            *many = next;
+        }
+        if let Some(Round { batch: Some(batch), .. }) = self.batch.rounds.last_mut() {
+            (batch.few, batch.solved) = (*many, solved);
         }
         Ok(())
     }
@@ -374,7 +419,9 @@ impl Minds {
         // Where an action has gone on, the lower rows of the tables are no bounds for the open mass any more: i no longer repeats one action there. They
         // guide the pass; before anything is claimed or a batch is chosen, `charge` puts what i's lower policy returns in their place. Only then do the
         // widths of the open models and i's own part add up to the whole of what is open. In the control no open model is behind an opened action.
-        let mut charged = self.meets() != Meets::Look;
+        // With `Config::likeliest` open mass stays at the root alone, and there is none once all models there are solved.
+        let leaves = self.meets() == Meets::Look || (self.config.likeliest && !g.stories[root as usize].cells.is_empty());
+        let mut charged = !leaves;
         loop {
             self.bring(g, who);
             let story = &g.stories[root as usize];
@@ -414,15 +461,21 @@ impl Minds {
             let enough = mine <= even + if v.certain != 0 { open } else { min(gap, room) };
             #[cfg(test)]
             let enough = enough && !self.config.deep;
-            if !waits.is_empty() && !(enough && self.meets() == Meets::Look) {
+            if !waits.is_empty() && !(enough && leaves) {
                 self.open_all(g, who, waits)?;
-                charged = self.meets() != Meets::Look;
+                charged = !leaves;
                 continue;
             }
             if !holds {
                 self.charge(g, who, root);
                 charged = true;
                 continue;
+            }
+            if self.config.likeliest {
+                let story = &g.stories[root as usize];
+                let models = story.open_models().collect::<BTreeSet<_>>().len();
+                self.end_round(story, 0, Some(Batch { gap, room, own: mine, open, level: 0.0, narrowest: 0.0, few: 0, solved: 0, models }));
+                return if leaves { Ok(Pass::Solve(Vec::new(), None)) } else { Err(undecided()) };
             }
             let open = self.ranked(g, who, root, (x, b), &places);
             if open.is_empty() {

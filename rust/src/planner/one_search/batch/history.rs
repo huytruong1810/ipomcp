@@ -178,36 +178,38 @@ impl Minds {
             match meets {
                 Meets::Look => self.glance(item)?,
                 Meets::Solve => self.solve(item)?,
-                Meets::Later => {}
+                Meets::Later | Meets::Leave => {}
             }
         }
         self.counts.nodes[level] += 1;
         g.last += if r == 1 && self.horizon > 2 { atoms.len() } else { 0 };
         let mut story = Story::new(r, self.side[agent].n, atoms);
-        self.take_in(who, &mut story, came, meets != Meets::Later);
+        self.take_in(who, &mut story, came, meets);
         let n = g.stories.len() as u32;
         g.stories.push(story);
         g.index.entry(place).or_default().push(n);
         Ok(n)
     }
 
-    /// The settled part of this mass is added to the settled mass of a history. The rest is its open mass. `apart`: open models are told apart by what is
-    /// possible for them.
-    fn take_in(&mut self, who: (usize, usize), story: &mut Story, came: Vec<Mass>, apart: bool) {
+    /// The settled part of this mass is added to the settled mass of a history. The rest is its open mass. Open models are told apart by what is possible for
+    /// them, unless all of them are solved before their mass goes on.
+    fn take_in(&mut self, who: (usize, usize), story: &mut Story, came: Vec<Mass>, meets: Meets) {
         let (agent, level) = who;
         let (own, others, r) = (self.side[agent].n, self.side[agent].others, story.r);
         let mut settled: Vec<Mass> = Vec::new();
         let mut alone: BTreeMap<(u32, u32), Vec<(u32, f64)>> = BTreeMap::new();
         let mut together: Sums<u32> = Sums::default();
         let mut cells = Vec::new();
-        let mut read = came.len();
+        let (mut read, any) = (came.len(), (1 << others) - 1);
         for (item, states) in came {
             let Item { done, possible, .. } = self.items[item as usize];
             if done {
                 settled.push((item, states));
-            } else if !apart {
+            } else if meets == Meets::Later {
                 story.unsolved.push(item);
                 states.iter().for_each(|&(s, w)| together.add(s, w));
+            } else if meets == Meets::Leave {
+                states.iter().for_each(|&(s, w)| alone.entry((s, any)).or_default().push((item, w)));
             } else if let [(s, w)] = states[..] {
                 alone.entry((s, possible)).or_default().push((item, w));
             } else {
@@ -224,7 +226,7 @@ impl Minds {
             cells.push(Cell { unit, mass: models.iter().map(|x| x.1).sum(), models, returns: Vec::new() });
         }
         self.counts.reads[level] += read as u64 + together.added();
-        let (mut together, mut rest, any) = (together.each(), vec![(0.0, 0.0); own], (1 << others) - 1);
+        let (mut together, mut rest) = (together.each(), vec![(0.0, 0.0); own]);
         if r == self.horizon {
             // Where a model begins, one action of the others is taken for the difference of two of its own.
             for (s, w) in together.drain(..) {
@@ -440,7 +442,7 @@ impl Minds {
         }
         let mut story = g.take(n);
         story.unsolved.clear();
-        self.take_in(who, &mut story, rest, false);
+        self.take_in(who, &mut story, rest, Meets::Later);
         self.put_back(g, who.1, n, story);
         Ok(())
     }
@@ -692,9 +694,19 @@ impl Story {
         !self.unsolved.is_empty()
     }
 
+    /// The models whose mass is open here and may stay so, one by one or once for every state.
+    pub fn open_models(&self) -> impl Iterator<Item = u32> {
+        self.cells.iter().flat_map(|cell| cell.models.iter().map(|x| x.0))
+    }
+
+    /// These and the models that are solved before their mass goes on.
+    pub fn not_settled(&self) -> impl Iterator<Item = u32> {
+        self.open_models().chain(self.unsolved.iter().copied())
+    }
+
     /// The mass that is not open.
     fn settled(&self) -> Cow<'_, [Atom]> {
-        let open: FxHashSet<u32> = self.cells.iter().flat_map(|cell| cell.models.iter().map(|x| x.0)).chain(self.unsolved.iter().copied()).collect();
+        let open: FxHashSet<u32> = self.not_settled().collect();
         if open.is_empty() { Cow::Borrowed(&self.atoms) } else { self.atoms.iter().copied().filter(|x| !open.contains(&x.1)).collect() }
     }
 
@@ -768,7 +780,7 @@ impl Graph {
             let blind = self.blind.range((n, a, 0)..=(n, a, u32::MAX)).map(|(at, &act)| (at.2, act)).collect();
             (a, story.seen[a].iter().map(|kid| (kid.0, kid.1)).collect(), blind)
         });
-        Page { act: story.act_lo, opened: opened.collect(), waits: story.cells.iter().flat_map(|cell| cell.models.iter().map(|x| x.0)).collect() }
+        Page { act: story.act_lo, opened: opened.collect(), waits: story.open_models().collect() }
     }
 }
 

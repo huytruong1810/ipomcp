@@ -20,7 +20,7 @@
 //! - `--batch`: the decision by whole models, in rounds (`batch.rs`). With it go `--settle`, `--settle-late`, `--every-level`, `--set`, `--no-share` and
 //!   `--shared`, and of the switches above all but `--sizes`; `--proof` not with `--every-level`. `--last N`: models of level 1 are looked up and solved by
 //!   `LevelOne`, which works out the last N of their steps once for all of them (not with `--no-share` and `--shared`). `--share N` (for
-//!   `Config::part` = 1/N), `--paid`, `--on-the-way`: see `Config`. The search is given up as soon as its work reaches the budget or a cap,
+//!   `Config::part` = 1/N), `--paid`, `--on-the-way`, `--likeliest`: see `Config`. The search is given up as soon as its work reaches the budget or a cap,
 //!   anywhere inside a round, and what it returns then is the answer of the last pass. `--trace`: one line for the end of every round, with the interval
 //!   of each action's value, the models solved on the way, and how the batch was chosen. `--widths`: the largest width of every model that was open in a
 //!   round.
@@ -109,7 +109,7 @@ fn config(args: &Args) -> Result<Config, String> {
     (c.batch, c.every_level, c.settle_late) = (args.has("batch"), args.has("every-level"), args.has("settle-late"));
     c.record = c.batch && (args.has("trace") || args.has("widths"));
     c.last = numbers(args, "last")?.pop().map(|last| last as usize);
-    (c.on_the_way, c.paid) = (args.has("on-the-way"), args.has("paid"));
+    (c.on_the_way, c.paid, c.likeliest) = (args.has("on-the-way"), args.has("paid"), args.has("likeliest"));
     if let Some(share) = numbers(args, "share")?.pop() {
         if share < 2 {
             return Err("--share N, the part 1/N of the open widths, needs an N from 2 on".into());
@@ -123,8 +123,12 @@ fn config(args: &Args) -> Result<Config, String> {
     if let Some(flag) = others.iter().find(|flag| c.batch && args.has(flag)) {
         return Err(format!("--{flag} does not go with --batch"));
     }
-    if !c.batch && (c.every_level || c.settle_late || c.last.is_some() || ["widths", "on-the-way", "paid", "share"].iter().any(|flag| args.has(flag))) {
-        return Err("--every-level, --settle-late, --last, --share, --paid, --on-the-way and --widths need --batch".into());
+    if !c.batch && (c.every_level || c.settle_late || c.last.is_some() || ["widths", "on-the-way", "paid", "share", "likeliest"].iter().any(|flag| args.has(flag))) {
+        return Err("--every-level, --settle-late, --last, --share, --paid, --on-the-way, --likeliest and --widths need --batch".into());
+    }
+    let batches = ["settle", "settle-late", "every-level", "on-the-way", "paid", "share", "widths", "proof"];
+    if let Some(flag) = batches.iter().find(|flag| c.likeliest && args.has(flag)) {
+        return Err(format!("--{flag} does not go with --likeliest"));
     }
     if c.last.is_some() && (c.shared || !c.share) {
         return Err("--last goes with none of --shared and --no-share".into());
@@ -331,7 +335,7 @@ fn search(problem: &Problem, start: &Start, args: &Args) -> Result<Map<String, J
     if config.batch {
         row.insert(
             "options".into(),
-            json!({"batch": true, "settle": config.settle_first, "settle_late": config.settle_late, "every_level": config.every_level, "last": config.last, "part": config.part, "paid": config.paid, "on_the_way": config.on_the_way,
+            json!({"batch": true, "settle": config.settle_first, "settle_late": config.settle_late, "every_level": config.every_level, "last": config.last, "part": config.part, "paid": config.paid, "on_the_way": config.on_the_way, "likeliest": config.likeliest,
                    "share": config.share, "shared": config.shared, "set": config.set}),
         );
     }

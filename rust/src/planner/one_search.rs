@@ -125,6 +125,10 @@ pub struct Config {
     pub paid: bool,
     /// With `batch`: a pass solves a model at once where it meets it as wide as a batch would have solved it so far.
     pub on_the_way: bool,
+    /// With `batch`, the simplest rule in place of the batches: of the models of the belief at the decision the most likely ones are solved, 1, 2, 4, ... of
+    /// them from round to round. The others are not looked at; their mass stays at the root, where it is bounded state by state with every action possible.
+    /// What is met behind the root is solved as soon as its mass has to go on.
+    pub likeliest: bool,
     /// With `batch`: so many pairs of a state and a model may stand at histories where models of level 2 and above have one step to go, before these
     /// histories are let go (`batch::Graph::let_go`).
     pub hold: usize,
@@ -172,6 +176,7 @@ impl Default for Config {
             part: 0.5,
             paid: false,
             on_the_way: false,
+            likeliest: false,
             hold: 1 << 24,
             record: false,
             #[cfg(test)]
