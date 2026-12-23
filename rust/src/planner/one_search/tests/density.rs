@@ -373,6 +373,7 @@ fn somebody(problem: &Problem, others: &Others, which: usize) -> Rc<Model> {
 /// How the message begins if a decision has no exact values: a model has met an observation that it holds impossible, or what the agent has seen
 /// is impossible with these models. With single models in the place of a density this may happen, since each belief stands for itself alone.
 const NO_VALUES: &str = "no exact values: ";
+const NOT_SEEN: &str = "the history is impossible";
 
 /// The exact values of the own actions at the decision and the probability of what the agent has seen, from one model for each piece, by family,
 /// and from `somebody` in the place of an unknown agent.
@@ -394,7 +395,7 @@ fn exact_values(problem: &Problem, pieces: &[Pieces], which: usize) -> Result<(V
     let mut probability = 1.0;
     for &(a, o) in &problem.history {
         let branches = others.exact.branches(&own, a).map_err(none)?;
-        let next = branches.successors.iter().find(|x| x.0 == o).ok_or_else(|| format!("{NO_VALUES}the history is impossible"))?;
+        let next = branches.successors.iter().find(|x| x.0 == o).ok_or_else(|| format!("{NO_VALUES}{NOT_SEEN}"))?;
         (own, probability) = (next.2.clone(), probability * next.1);
     }
     let q = others.exact.q_values(&own, problem.horizon).map_err(none)?;

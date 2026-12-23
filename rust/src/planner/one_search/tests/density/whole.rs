@@ -8,18 +8,16 @@ use super::*;
 use crate::run::Args;
 use serde_json::Value as J;
 
+/// The same problem after this history. The numbers of the observations belong to one physics, so all of them share it.
+fn later(start: &Problem, history: &[(usize, u32)]) -> Problem {
+    let families = start.families.iter().map(|f| Family { prior: f.prior.clone(), corners: f.corners.clone() }).collect();
+    Problem { name: start.name.clone(), physics: start.physics.clone(), horizon: start.horizon, families, history: history.to_vec(), unknown: 0.0 }
+}
+
 /// One game of at most so many moves; the number of its decisions.
 fn examine(name: &str, corners: usize, horizon: usize, most: usize, seed: u64) -> Result<usize, String> {
     let Some(start) = problem_of(name, corners, horizon, 0, seed) else { return Ok(0) };
-    // The numbers of the observations belong to one physics, so all of them share it.
-    let after = |history: &[(usize, u32)]| Problem {
-        name: name.into(),
-        physics: start.physics.clone(),
-        horizon,
-        families: start.families.iter().map(|f| Family { prior: f.prior.clone(), corners: f.corners.clone() }).collect(),
-        history: history.to_vec(),
-        unknown: 0.0,
-    };
+    let after = |history: &[(usize, u32)]| later(&start, history);
     let play = || played(&mut after(&[]), most, &mut PyRandom::from_text(&format!("whole/{name}/{seed}")), &config(false), None).map_err(|e| e.to_string());
     let game = play()?;
     if game != play()? {
@@ -95,7 +93,10 @@ fn examine(name: &str, corners: usize, horizon: usize, most: usize, seed: u64) -
         for (k, truth) in truth.into_iter().enumerate() {
             let (q, _) = match truth {
                 Ok(truth) => truth,
-                // What was seen is impossible with these models, for i or for one of them. The search may not have met it, but it says nothing else.
+                // Impossible for i: the row says so and ends. Impossible for one of the models: the search may not have met it, but it says nothing else.
+                Err(e) if e.ends_with(NOT_SEEN) && (steps.len() != k + 1 || steps[k]["impossible"] != true) => {
+                    return Err(format!("{text}, after {k} moves: nobody says that this is impossible, {} decisions", steps.len()))
+                }
                 Err(e) if e.starts_with(NO_VALUES) => break,
                 Err(e) => return Err(e),
             };
@@ -113,6 +114,33 @@ fn examine(name: &str, corners: usize, horizon: usize, most: usize, seed: u64) -
         }
     }
     Ok(game.best.len())
+}
+
+/// What agent i has seen can be impossible for the average goal. Both searches say so at the first decision where it is, and the row ends there.
+#[test]
+fn what_no_model_explains_is_told() {
+    let all = || {
+        let mut told = 0;
+        for (name, seed) in ["uav-v1+own,post02x20+own,post22x20", "uav-v2+own,post00x20+own,post02x20"].into_iter().flat_map(|name| (0..30).map(move |seed| (name, seed))) {
+            belief::reset();
+            let start = problem_of(name, 2, 2, 0, seed).unwrap();
+            let game = played(&mut later(&start, &[]), 5, &mut PyRandom::from_text(&format!("whole/{name}/{seed}")), &config(false), None).unwrap();
+            let average: Vec<Pieces> = start.families.iter().enumerate().map(|(f, family)| Points::Mean.places(f, family.corners.len()).into_iter().map(|place| (place, 1.0)).collect()).collect();
+            let impossible = |steps: &usize| exact_values(&later(&start, &game.history[..*steps]), &average, 0).is_err_and(|e| e.ends_with(NOT_SEEN));
+            let first = (0..game.best.len()).find(impossible);
+            for text in ["--game --mean", "--game --mean --settle", "--game --mean --joined", "--game --mean --joined --settle"] {
+                let args = Args::parse(&text.split_whitespace().map(str::to_string).collect::<Vec<_>>());
+                let found = row(later(&start, &game.history), &args, Some(Points::Mean)).unwrap();
+                let steps = found["game"].as_array().unwrap();
+                let says = steps.iter().position(|step| step["impossible"] == true);
+                assert_eq!((says, steps.len()), (first, first.map_or(game.best.len(), |k| k + 1)), "{name}, seed {seed}, {text}");
+            }
+            told += first.is_some() as usize;
+        }
+        println!("{told} histories that the average goal cannot explain");
+        assert!(told > 0);
+    };
+    std::thread::Builder::new().stack_size(256 << 20).spawn(all).unwrap().join().unwrap();
 }
 
 #[test]

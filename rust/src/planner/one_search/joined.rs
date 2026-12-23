@@ -1269,16 +1269,16 @@ impl Joined {
         #[cfg(test)]
         self.all.clear();
         (self.out, self.cutoff, self.loss) = (0, f64::INFINITY, f64::INFINITY);
-        if self.now.is_empty() && self.late.is_empty() {
-            // This happens only with single models in the place of a density.
-            return Err(Error::Unsupported(IMPOSSIBLE.into()));
-        }
         self.lay_out(minds)?;
         loop {
             minds.allowed()?;
             self.rounds += 1;
             let x = self.leader(minds);
             let (loss, y) = self.compare(minds, x);
+            if self.last.2.1 <= 0.0 {
+                // No model is left that can explain what the agent has seen. This happens only with single models in the place of a density.
+                return Err(Error::Unsupported(IMPOSSIBLE.into()));
+            }
             self.loss = loss;
             if loss <= enough {
                 return Ok((x, loss));
