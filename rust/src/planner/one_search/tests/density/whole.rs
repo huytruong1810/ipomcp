@@ -7,6 +7,7 @@ use super::super::super::density::whole::{played, row, TIE};
 use super::*;
 use crate::run::Args;
 use serde_json::Value as J;
+use std::collections::BTreeMap;
 
 /// The same problem after this history. The numbers of the observations belong to one physics, so all of them share it.
 fn later(start: &Problem, history: &[(usize, u32)]) -> Problem {
@@ -171,4 +172,63 @@ fn whole_games_with_a_density() {
         assert!(decisions > 60 && wrong.is_empty(), "{} games are wrong, the first: {}", wrong.len(), wrong.first().map_or("", |x| x));
     };
     std::thread::Builder::new().stack_size(256 << 20).spawn(all).unwrap().join().unwrap();
+}
+
+/// Agent i's values where every action of the other agent is equally likely in every step: plain look-ahead over what it believes about the states. The
+/// belief need not add up to 1.
+fn against_noise(physics: &dyn Physics, belief: &BTreeMap<u32, f64>, steps: usize) -> Vec<(f64, BTreeMap<u32, BTreeMap<u32, f64>>)> {
+    let n = physics.n_actions(1);
+    let act = |a: usize| {
+        let (mut value, mut after) = (0.0, BTreeMap::<u32, BTreeMap<u32, f64>>::new());
+        for ((&s, &w), b) in belief.iter().flat_map(|x| (0..n).map(move |b| (x, b))) {
+            for t in physics.transition(s, [a, b]).iter() {
+                let p = w * t.p / n as f64;
+                value += p * t.r[0];
+                if t.p > 0.0 && !physics.terminal(t.to) {
+                    physics.observe(t.to, [a, b], 0).iter().for_each(|&(o, q)| *after.entry(o).or_default().entry(t.to).or_default() += p * q);
+                }
+            }
+        }
+        if steps > 1 {
+            value += GAMMA * after.values().map(|b| against_noise(physics, b, steps - 1).iter().fold(f64::NEG_INFINITY, |m, x| m.max(x.0))).sum::<f64>();
+        }
+        (value, after)
+    };
+    (0..physics.n_actions(0)).map(act).collect()
+}
+
+#[test]
+fn the_other_agent_as_noise() {
+    let mut read = 0;
+    for (domain, corners, horizon, steps, seeds) in [("small", 2, 3, 2, 12), ("blind", 2, 2, 1, 6), ("tiger-joint-v1", 2, 3, 3, 4), ("tiger-joint-v2+gain,cost+fear,cost", 2, 3, 3, 3), ("uav-v1+own,post00x10+own,post02x10", 2, 2, 2, 3), ("pe-r5-v1-exits+fear,cost,exit56x200+fear,cost,exit59x200", 2, 3, 2, 1)] {
+        for seed in 0..seeds {
+            let Some(problem) = problem_of(domain, corners, horizon, steps, seed) else { continue };
+            let physics = problem.physics.clone();
+            let mut belief: BTreeMap<u32, f64> = BTreeMap::new();
+            problem.families.iter().flat_map(|f| f.prior.iter()).for_each(|&(s, w)| *belief.entry(s).or_default() += w);
+            let history = problem.history.clone();
+            let args = Args::parse(&"--game --noise --ties --threshold 4".split_whitespace().map(str::to_string).collect::<Vec<_>>());
+            let found = row(problem, &args, Some(Points::Noise)).unwrap();
+            let game = found["game"].as_array().unwrap();
+            assert!(game.len() == history.len() + 1, "{domain}, seed {seed}: {} decisions", game.len());
+            for (t, step) in game.iter().enumerate() {
+                let q = against_noise(&*physics, &belief, horizon);
+                let whole: f64 = belief.values().sum();
+                let best = q.iter().fold(f64::NEG_INFINITY, |m, x| m.max(x.0));
+                let loss = |a: usize| (best - q[a].0) / whole;
+                let named: Vec<usize> = step["best"].as_array().unwrap().iter().map(|x| physics.action_index(0, x.as_str().unwrap()).unwrap()).collect();
+                let returned = physics.action_index(0, step["returned_action"].as_str().unwrap()).unwrap();
+                assert!(step["proven"] == true && loss(returned) < 1e-3, "{domain}, seed {seed}, after {t} steps: action {returned} loses {}", loss(returned));
+                for a in 0..q.len() {
+                    // What lies between is a tie for one of the two and none for the other.
+                    assert!(if named.contains(&a) { loss(a) < 1e-6 } else { loss(a) > 1e-10 }, "{domain}, seed {seed}, after {t} steps: action {a} loses {}, the best ones are {named:?}", loss(a));
+                }
+                read += 1;
+                if let Some(&(a, o)) = history.get(t) {
+                    belief = q[a].1[&o].clone();
+                }
+            }
+        }
+    }
+    assert!(read > 60, "only {read} decisions");
 }

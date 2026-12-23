@@ -6,7 +6,7 @@
 //!   likely as the others. A game goes on until the domain ends it or until so many moves are made. The file holds the moves before the last
 //!   decision, whether the domain ended the game, and the best actions of i at every step (`perhaps_best`: the question was given up).
 //! - `ipomcp density FILE.json --game [options of a decision]` decides them again: the counts after every decision include all before it. With
-//!   `--ties` also all best actions against the models that are kept (`--mean`, `--grid N`, `--points N`), from a search of its own. If none of
+//!   `--ties` also all best actions against the models that are kept (`--mean`, `--grid N`, `--points N`, `--noise`), from a search of its own. If none of
 //!   these models can explain what was seen, the row ends there (`impossible`).
 
 use super::*;
@@ -123,6 +123,9 @@ pub fn make(args: &Args) -> Result<(), String> {
 
 /// What `--joined` and its options ask for: which models are solved, and when they are joined.
 pub fn joining(args: &Args) -> Result<(Rule, Shape), String> {
+    if args.has("noise") {
+        return Err("--joined has nothing to join where the other agent is noise (--noise)".into());
+    }
     let rule = if args.has("settle") { Rule::Met } else { Rule::Falling { by: args.float("threshold", 4.0), every: args.has("every") } };
     let opening = match args.str_or("joined-open", "cheapest") {
         "all" => Opening::All,

@@ -10,7 +10,8 @@
 //!   `--settle`: the control, every cell is cut and solved until no part above 1e-7 of the prior is open.
 //!   `--points N`: the density is replaced by N single models for each of its parts, drawn anew for each of the numbers `--draw FIRST-LAST`; with
 //!   `--even` they lie evenly, all moved by one draw. `--grid M`: they are the points of a grid with M steps between two corners. `--mean`: the one in
-//!   the middle takes the place of all.
+//!   the middle takes the place of all. `--noise`: no model at all. Agent i is itself of level 1 and holds every action of the other agent for equally
+//!   likely in every step.
 //!   `--values`: how much worse the other actions are, up to `--width` (1e-4) of the largest return. `--map`: what is known about the first
 //!   actions of the other agent, to be drawn.
 //!   `--unknown P`: with probability P the other agent is one of which nothing is known. It may do anything, now and later, whatever its goals
@@ -322,6 +323,8 @@ pub enum Points {
     Grid(usize),
     /// The one in the middle.
     Mean,
+    /// No model: the other agent is noise, every action of it equally likely in every step.
+    Noise,
 }
 
 impl Points {
@@ -336,6 +339,7 @@ impl Points {
             Points::Even(count, draw) => evenly(&mut rng(count, draw), k, count),
             Points::Grid(steps) => grid(k, steps),
             Points::Mean => vec![vec![1.0 / k as f64; k]],
+            Points::Noise => unreachable!("noise has no place among the models"),
         }
     }
 }
@@ -367,6 +371,10 @@ fn believed(minds: &mut Minds, problem: &Problem, points: Option<Points>) -> Res
     let mut atoms: Vec<Atom> = Vec::new();
     for (f, family) in problem.families.iter().enumerate() {
         match points {
+            Some(Points::Noise) => {
+                let item = minds.random[1];
+                atoms.extend(family.prior.iter().map(|&(s, w)| (s, item, w)));
+            }
             Some(points) if minds.config.at_once => {
                 let item = whole(minds, family, Some(points.places(f, family.corners.len())))?;
                 atoms.extend(family.prior.iter().map(|&(s, w)| (s, item, w)));
@@ -455,6 +463,9 @@ fn loss(minds: &Minds, t: &Tree, margin: &[f64], x: usize) -> f64 {
 }
 
 fn points_of(args: &Args, draw: usize) -> Option<Points> {
+    if args.has("noise") {
+        return Some(Points::Noise);
+    }
     match (args.int("points", 0) as usize, args.int("grid", 0) as usize) {
         (0, 0) => args.has("mean").then_some(Points::Mean),
         (0, steps) => Some(Points::Grid(steps)),
@@ -589,6 +600,9 @@ pub fn main(argv: &[String]) -> Result<(), String> {
             found.insert("points".into(), J::from(args.get("points")));
             found.insert("grid".into(), J::from(args.get("grid")));
             found.insert("mean".into(), J::from(args.has("mean")));
+            if args.has("noise") {
+                found.insert("noise".into(), J::from(true));
+            }
             found.insert("draw".into(), J::from(args.get("points").map(|_| draw)));
             writeln!(out, "{}", J::Object(found)).and_then(|_| out.flush()).map_err(|e| e.to_string())?;
         }
