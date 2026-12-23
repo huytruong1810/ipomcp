@@ -90,8 +90,11 @@ pub struct Mind {
     pub list: u32,
     /// At the lowest level its number in `level_one.rs`, if it is asked there.
     pub one: u32,
-    /// Its list in `Level::pairs`, once somebody has asked.
+    /// Its list in `Level::pairs`, once somebody has asked; the number of its physical states and actions of the other agent in `Alike`, and by own action
+    /// what the observations tell.
     pub pairs: Run,
+    pub possible: u32,
+    pub told: [u32; MOST],
     /// By own action, as far as asked for: the expected reward (else not a number), the lists in `Level::outlooks` and in `Level::afters`, and the
     /// block in `Level::nexts`.
     pub rewards: [f64; MOST],
@@ -160,6 +163,8 @@ impl Level {
             list: NONE,
             one: NONE,
             pairs: Run::NONE,
+            possible: NONE,
+            told: [NONE; MOST],
             rewards: [f64::NAN; MOST],
             outlook: [Run::NONE; MOST],
             opened: [Run::NONE; MOST],
@@ -254,6 +259,8 @@ pub struct Steps {
     pub others: usize,
     /// Whether a belief of this agent holds models that observe.
     deep: bool,
+    /// Whether any next state so far shows one of several observations. As long as none does, no two observations can tell the same.
+    pub several: bool,
     after: Vec<Run>,
     pay: Vec<Run>,
     pub steps: Vec<Step>,
@@ -274,6 +281,7 @@ impl Steps {
             n: physics.n_actions(me),
             others: physics.n_actions(1 - me),
             deep,
+            several: false,
             after: Vec::new(),
             pay: Vec::new(),
             steps: Vec::new(),
@@ -295,10 +303,17 @@ impl Steps {
     }
 
     fn law(&mut self, to: u32, joint: [usize; 2], agent: usize) -> Run {
-        let (law, from) = (self.physics.observe(to, joint, agent), self.seen.len());
-        let places = &self.places[agent];
-        *self.laws.entry(law.iter().map(|&(o, p)| (places[&o], p.to_bits())).collect()).or_insert_with(|| {
-            self.seen.extend(law.iter().map(|&(o, p)| (places[&o], p)));
+        let law = self.physics.observe(to, joint, agent);
+        self.several |= agent == self.me && law.len() > 1;
+        let law: Vec<(u32, f64)> = law.iter().map(|&(o, p)| (self.places[agent][&o], p)).collect();
+        self.keep(law.into_iter())
+    }
+
+    /// The stretch of `seen` with a law of observations.
+    pub fn keep(&mut self, law: impl Iterator<Item = (u32, f64)> + Clone) -> Run {
+        let from = self.seen.len();
+        *self.laws.entry(law.clone().map(|(o, p)| (o, p.to_bits())).collect()).or_insert_with(|| {
+            self.seen.extend(law);
             Run::new(from, self.seen.len())
         })
     }

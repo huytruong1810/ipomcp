@@ -229,6 +229,16 @@ impl Engine {
         self.known(|m, cid, out| out.extend((0..MOST).map(|a| ((cid, a), self.mind(m).rewards[a])).filter(|x| !x.1.is_nan())))
     }
 
+    /// What was found of own observations that tell the same: by model and action for each observation the first one of its kind.
+    fn firsts(&self) -> FxHashMap<(u32, usize), FxHashMap<u32, u32>> {
+        self.known(|m, cid, out| {
+            let (agent, mind) = (self.agent(m), self.mind(m));
+            let names = self.physics.all_observations(agent);
+            let first = |told: u32| (0..names.len() as u32).map(|o| (names[o as usize], names[self.alike[agent].first(told, o) as usize])).collect();
+            out.extend((0..MOST).filter(|&a| mind.told[a] != NONE).map(|a| ((cid, a), first(mind.told[a]))));
+        })
+    }
+
     /// The beliefs whose masses of physical state and other agent's action were added up.
     fn paired(&self) -> FxHashSet<u32> {
         self.all().into_iter().filter(|&m| self.mind(m).pairs.known()).map(|m| self.object(m).cid).collect()
@@ -1236,6 +1246,7 @@ fn observations_that_lead_to_the_same_model_are_one() {
                         let from = &e.steps[1 - agent].seen[law as usize..];
                         let next = |o: u32| {
                             let mind = &x.minds[k as usize];
+                            let o = if mind.told[b] == NONE { o } else { e.alike[agent].first(mind.told[b], o) };
                             if mind.opened[b].known() { x.find(mind.opened[b], o, &mut 0).unwrap() } else { x.nexts[(mind.nexts[b] + o) as usize] }
                         };
                         // The law ends where its probabilities make 1.
@@ -1271,6 +1282,43 @@ fn observations_that_lead_to_the_same_model_are_one() {
     assert!(saved["tiger"] > 1000 && saved["uav"] > 1000 && steps[0] > 4 * steps[1] && exact[0] > 4 * exact[1]);
 }
 
+/// Own observations that tell the same are found (`count_again` holds them against their definition), and to take them for one costs less than it saves.
+/// Every decision is one that the search without this allows for: the bounds of every action overlap, and the action taken is best in both.
+#[test]
+fn own_observations_that_tell_the_same_are_one() {
+    let (mut work, mut searches) = (FxHashMap::<&str, [u64; 2]>::default(), [0; 2]);
+    for (name, level, horizon, steps_before) in [("tiger-joint-v1", 2, 3, 2), ("tiger-joint-v3", 3, 2, 1), ("uav-v2", 2, 3, 1), ("uav-v1", 3, 2, 0), ("pe-r5-v1", 2, 4, 2)] {
+        let physics = variants::physics(name).unwrap();
+        for case in cases(name, &physics, level, horizon, steps_before, 2) {
+            for method in ["bb", "bb-early", "s2", "s5", "hsvi", "hsvi-early", "s3-early", "s3-early-last1"] {
+                let what = format!("{} {method}", case.name);
+                let (rules, (mut e, m)) = (Rules::named(method).unwrap(), engine(&case, method));
+                let mut apart = Engine::new(physics.clone(), level, horizon, Rules { alike: false, ..rules }, u64::MAX);
+                let ((end, x, rounds), (other, y, its_rounds)) = (e.decide(&m, None), apart.decide(&m, None));
+                assert!(end.is_ok() && other.is_ok());
+                assert!(x.iter().zip(&y).all(|(x, y)| max(x.0, y.0) <= min(x.1, y.1) + 1e-9), "{what}: {x:?} and {y:?} exclude each other");
+                for (x, y) in [(&x, &y), (&y, &x)] {
+                    assert!(y[leader(x)].1 >= ends(y).0 - 1e-9, "{what}: the action {} of {x:?} is not best in {y:?}", leader(x));
+                }
+                assert!(apart.alike.iter().all(|x| x.made == 0) && !(name.starts_with("pe") && e.alike.iter().any(|x| x.made > 0)), "{what}: looked for with no need");
+                let same = rounds == its_rounds && e.work.iter().zip(&apart.work).all(|(x, y)| x.rounds == y.rounds && x.histories == y.histories);
+                searches[!same as usize] += 1;
+                // All work above level 1, with what it takes to find the observations.
+                let above = |e: &Engine| {
+                    let of = |w: &Work| w.rows.iter().sum::<u64>() + w.lookups + w.bookkeeping.get();
+                    e.work[2..].iter().map(of).sum::<u64>() + e.alike.iter().map(|x| x.made).sum::<u64>()
+                };
+                assert!(!same || above(&e) <= above(&apart) + e.alike.iter().map(|x| x.made).sum::<u64>(), "{what}: more work than before");
+                let sums = work.entry(name.split('-').next().unwrap()).or_default();
+                (sums[0], sums[1]) = (sums[0] + above(&e), sums[1] + above(&apart));
+            }
+        }
+        belief::reset();
+    }
+    println!("all work above level 1 with this and without {work:?}; decisions with the same search, with another {searches:?}");
+    assert!(10 * work["tiger"][0] < 8 * work["tiger"][1] && 10 * work["uav"][0] < 8 * work["uav"][1] && work["pe"][0] == work["pe"][1] && searches[0] > searches[1]);
+}
+
 /// The masses added up first change neither the search nor what it finds, up to rounding. The rewards and the probabilities of observations take fewer
 /// products from them, all together.
 #[test]
@@ -1281,8 +1329,9 @@ fn masses_are_added_up_once() {
         for case in cases(name, &physics, level, horizon, steps_before, 2) {
             for method in ["bb", "bb-early", "s2", "s5", "hsvi", "hsvi-early", "s3-early", "s3-early-last1"] {
                 let what = format!("{} {method}", case.name);
-                let (rules, (mut e, m)) = (Rules::named(method).unwrap(), engine(&case, method));
-                let mut apart = Engine::new(physics.clone(), level, horizon, Rules { pooled: false, ..rules }, u64::MAX);
+                let rules = Rules { alike: false, ..Rules::named(method).unwrap() };
+                let [mut e, mut apart] = [true, false].map(|pooled| Engine::new(physics.clone(), level, horizon, Rules { pooled, ..rules }, u64::MAX));
+                let m = case.model.clone();
                 let ((end, x, rounds), (other, y, its_rounds)) = (e.decide(&m, None), apart.decide(&m, None));
                 assert!(end.is_ok() && other.is_ok());
                 assert!(leader(&x) == leader(&y) && x.iter().zip(&y).all(|(x, y)| (x.0 - y.0).abs() < 1e-9 && (x.1 - y.1).abs() < 1e-9 || rounds != its_rounds), "{what}: {x:?} is not {y:?}");
@@ -1349,7 +1398,7 @@ fn models_of_level_1_by_their_module() {
                         assert!(counted.iter().zip(&booked).all(|(x, y)| x <= y) && counted != booked, "{what}: the work of level 1");
                         close += here;
                     }
-                    let others = e.averaging + e.side.iter().map(|x| x.table_products()).sum::<u64>();
+                    let others = e.averaging + e.side.iter().map(|x| x.table_products()).sum::<u64>() + e.alike.iter().map(|x| x.made).sum::<u64>();
                     assert_eq!(e.table_making(), others + one.counts.making(), "{what}: tables");
                     let [making, reading] = one.counts.json(&e.one_before);
                     let sum = |x: &J, keys: &[&str]| keys.iter().map(|&key| x[key].as_u64().unwrap()).sum::<u64>();
@@ -1366,6 +1415,28 @@ fn models_of_level_1_by_their_module() {
     assert!(["exact-last1", "planner-last1", "bb-apart-last1", "bb-last4", "bb-last"].iter().all(|name| Rules::named(name).is_none()));
 }
 
+/// The own observations after `a` at `m` by their definition, each with the first one of those whose probabilities have the same ratio to its own
+/// wherever `m` can lead: nothing here is read off what the search has found, but for the actions of the models.
+fn first_alike(e: &Engine, m: &Rc<Model>, a: usize, laws: &FxHashMap<u32, Law>) -> FxHashMap<u32, u32> {
+    let (me, names) = (m.frame.agent, e.physics.all_observations(m.frame.agent));
+    let mut by: FxHashMap<(u32, usize), FxHashMap<u32, f64>> = FxHashMap::default();
+    if e.rules.merge && e.rules.pooled && e.rules.alike && m.frame.level > 1 {
+        for (s, other, _) in &m.belief.as_ref().unwrap().mass {
+            for &(b, _) in laws[&other.cid].iter() {
+                for t in e.physics.transition(*s, joint(me, a, b)).iter().filter(|t| !e.physics.terminal(t.to)) {
+                    by.entry((t.to, b)).or_insert_with(|| e.physics.observe(t.to, joint(me, a, b), me).iter().copied().collect());
+                }
+            }
+        }
+    }
+    let p = |law: &FxHashMap<u32, f64>, o: u32| law.get(&o).copied().unwrap_or(0.0);
+    let alike = |x: u32, y: u32| -> bool {
+        let all: [f64; 2] = [x, y].map(|o| by.values().map(|law| p(law, o)).sum());
+        all[0] > 0.0 && all[1] > 0.0 && by.values().all(|law| (p(law, x) / all[0] - p(law, y) / all[1]).abs() < 1e-12)
+    };
+    names.iter().map(|&o| (o, names.iter().copied().take_while(|&x| x != o).find(|&x| alike(x, o)).unwrap_or(o))).collect()
+}
+
 fn count_again(e: &Engine, start: &Rc<Model>) -> u64 {
     let mut models: FxHashMap<u32, Rc<Model>> = FxHashMap::default();
     let mut open = vec![start.clone()];
@@ -1377,10 +1448,17 @@ fn count_again(e: &Engine, start: &Rc<Model>) -> u64 {
         }
     }
     let (laws, opened, successors) = (e.laws(), e.opened(), e.successors());
+    // The observations that tell the same as another one, and what was found of this.
+    let first: FxHashMap<(u32, usize), FxHashMap<u32, u32>> =
+        opened.keys().copied().chain(successors.keys().map(|x| (x.0, x.1))).chain(e.outlooks().keys().copied()).map(|(cid, a)| ((cid, a), first_alike(e, &models[&cid], a, &laws))).collect();
+    for (key, mine) in e.firsts() {
+        assert!(first.get(&key).is_none_or(|first| *first == mine), "observations that tell the same: {mine:?} is not {:?}", first[&key]);
+    }
     // Observations of the other agent that lead it to the same model are one.
     let ways = |other: u32, to: u32, joint: Joint, agent: usize| -> usize {
         let law = e.physics.observe(to, joint, agent);
-        if e.rules.merge && e.rules.together { law.iter().map(|x| successors[&(other, joint[agent], x.0)].cid).collect::<FxHashSet<_>>().len() } else { law.len() }
+        let next = |o: u32| successors[&(other, joint[agent], first[&(other, joint[agent])][&o])].cid;
+        if e.rules.merge && e.rules.together { law.iter().map(|x| next(x.0)).collect::<FxHashSet<_>>().len() } else { law.len() }
     };
     // Every (action of j, next state) of an atom of `m` under `a`: what follows it, the last argument the atom's model if it is above level 0.
     let sum = |cid: &u32, a: usize, ended: bool, each: &dyn Fn(u32, Joint, usize, Option<u32>) -> usize| -> u64 {
@@ -1397,7 +1475,8 @@ fn count_again(e: &Engine, start: &Rc<Model>) -> u64 {
         }
         n as u64
     };
-    let seen = |to, joint, agent| e.physics.observe(to, joint, agent);
+    // The own observations at a next state, those that tell the same as one.
+    let seen = |key: (u32, usize), to, joint, agent| -> FxHashSet<u32> { e.physics.observe(to, joint, agent).iter().map(|x| first[&key][&x.0]).collect() };
     // From how many atoms the mass of a physical state with an action of the other agent comes.
     let pairs = |cid: &u32| -> FxHashMap<(u32, usize), u64> {
         let mut out = FxHashMap::default();
@@ -1412,18 +1491,21 @@ fn count_again(e: &Engine, start: &Rc<Model>) -> u64 {
     let known = e.outlooks();
     let outlooks = known.keys().map(|(cid, a)| {
         if !pooled(cid) {
-            return sum(cid, *a, false, &|to, j, me, _| seen(to, j, me).len());
+            return sum(cid, *a, false, &|to, j, me, _| seen((*cid, *a), to, j, me).len());
         }
         let me = models[cid].frame.agent;
-        let after = |s: u32, b: usize| e.physics.transition(s, joint(me, *a, b)).iter().filter(|t| !e.physics.terminal(t.to)).map(|t| seen(t.to, joint(me, *a, b), me).len() as u64).sum::<u64>();
+        let after = |s: u32, b: usize| e.physics.transition(s, joint(me, *a, b)).iter().filter(|t| !e.physics.terminal(t.to)).map(|t| seen((*cid, *a), t.to, joint(me, *a, b), me).len() as u64).sum::<u64>();
         pairs(cid).keys().map(|&(s, b)| after(s, b)).sum()
     });
     let outlooks = outlooks.sum::<u64>();
-    let whole = opened.keys().map(|(cid, a)| sum(cid, *a, false, &|to, j, me, other| seen(to, j, me).len() * other.map_or(1, |x| ways(x, to, j, 1 - me)))).sum::<u64>();
+    let whole = opened.keys().map(|(cid, a)| sum(cid, *a, false, &|to, j, me, other| seen((*cid, *a), to, j, me).len() * other.map_or(1, |x| ways(x, to, j, 1 - me)))).sum::<u64>();
     let single = successors.keys().filter(|(cid, a, _)| !opened.contains_key(&(*cid, *a)) || e.rules.enumerate);
-    let single = single.map(|(cid, a, o)| sum(cid, *a, false, &|to, j, me, other| 1 + other.filter(|_| seen(to, j, me).iter().any(|x| x.0 == *o)).map_or(0, |x| ways(x, to, j, 1 - me))));
-    // The masses are made for the beliefs of which a reward or the probabilities of observations were asked for, and for no other.
-    let asked: FxHashSet<u32> = e.rewards().keys().chain(e.outlooks().keys()).map(|x| x.0).filter(|cid| pooled(cid)).collect();
+    let single = single.map(|(cid, a, o)| sum(cid, *a, false, &|to, j, me, other| 1 + other.filter(|_| seen((*cid, *a), to, j, me).contains(o)).map_or(0, |x| ways(x, to, j, 1 - me))));
+    // The masses are made for the beliefs of which a reward or anything about observations was asked for, and for no other.
+    let mut asked: FxHashSet<u32> = e.rewards().keys().chain(e.outlooks().keys()).map(|x| x.0).filter(|cid| pooled(cid)).collect();
+    if e.rules.alike {
+        asked.extend(first.keys().map(|x| x.0).filter(|cid| pooled(cid)));
+    }
     assert_eq!(asked, e.paired(), "beliefs whose masses were added up");
     masses + rewards + outlooks + whole + single.sum::<u64>()
 }
@@ -1546,12 +1628,13 @@ fn lookups_again(e: &Engine, start: &Rc<Model>) -> u64 {
             }
         }
         for a in 0..e.physics.n_actions(me) {
+            let first = first_alike(e, m, a, &laws);
             let mut after: FxHashMap<u32, BTreeSet<(u32, bool)>> = FxHashMap::default();
             for &(s, b) in &behind {
                 let mut steps = BTreeSet::new();
                 for b in b.map_or(0..e.physics.n_actions(1 - me), |b| b..b + 1) {
                     for t in e.physics.transition(s, joint(me, a, b)).iter().filter(|t| t.p > 0.0 && !e.physics.terminal(t.to)) {
-                        steps.extend(e.physics.observe(t.to, joint(me, a, b), me).iter().filter(|x| x.1 > 0.0).map(|x| (x.0, t.to)));
+                        steps.extend(e.physics.observe(t.to, joint(me, a, b), me).iter().filter(|x| x.1 > 0.0).map(|x| (first[&x.0], t.to)));
                     }
                 }
                 looks += steps.len();

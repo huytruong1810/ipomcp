@@ -40,6 +40,7 @@ use crate::num::{argmax, fsum, max, min};
 use crate::physics::Physics;
 use crate::run::{greedy_policy, GAMMA};
 
+mod alike;
 mod command;
 mod lists;
 mod minds;
@@ -47,6 +48,7 @@ mod published;
 #[cfg(test)]
 mod tests;
 
+use alike::Alike;
 pub use command::main;
 use lists::{Lists, Move, Room};
 use minds::{bits, same, sum, After, Atom, Id, Level, Mind, Run, Scratch, Steps, Sums, MOST, NONE};
@@ -103,6 +105,8 @@ pub struct Rules {
     /// The masses of physical state and other agent's action are added up once for a belief, and the rewards of all own actions and the probabilities of
     /// their observations are worked out from them. Above level 1, and only with `merge`.
     pooled: bool,
+    /// Own observations that tell the same are one (`alike.rs`), above level 1. Only with `pooled`.
+    alike: bool,
     /// Models of level 1 are solved by `level_one.rs`, this many of their last steps from vectors, else by the search here.
     last: Option<usize>,
     /// A habit that it had until commit 90bdba5: a new history gets the observation probabilities of all its actions. The timed program makes them for
@@ -115,7 +119,7 @@ impl Rules {
     /// same where what several products have in common is worked out again for each of them.
     pub fn named(method: &str) -> Option<Rules> {
         if let Some(name) = method.strip_suffix("-plain") {
-            return Rules::named(name).filter(|rules| rules.merge && !rules.enumerate).map(|rules| Rules { together: false, pooled: false, ..rules });
+            return Rules::named(name).filter(|rules| rules.merge && !rules.enumerate).map(|rules| Rules { together: false, pooled: false, alike: false, ..rules });
         }
         if let Some((name, last)) = method.rsplit_once("-last") {
             let (last, rules) = ((0..4).find(|k| last == k.to_string())?, Rules::named(name)?);
@@ -141,6 +145,7 @@ impl Rules {
             habits: false,
             together: true,
             pooled: true,
+            alike: true,
             last: None,
             all_outlooks: false,
         };
@@ -392,6 +397,8 @@ pub struct Engine {
     values: Vec<FxHashMap<(u32, u32), [f64; MOST]>>,
     /// By agent the laws of the physics in lists, and what follows from them for the lists of states of the lowest level.
     steps: [Steps; 2],
+    /// Own observations that tell the same, by agent.
+    alike: [Alike; 2],
     lists: Lists,
     /// Our planner's bank, for its tolerances and, with its habits, its tables over physical states.
     base: Bank,
@@ -453,6 +460,7 @@ impl Engine {
             starts: vec![FxHashMap::default(); level + 1],
             values: vec![FxHashMap::default(); level + 1],
             steps: Self::steps(&physics, level),
+            alike: Default::default(),
             lists: Lists::default(),
             plans: [plan(0), plan(1)],
             base,
@@ -802,13 +810,40 @@ impl Engine {
         Ok(())
     }
 
-    /// The observations after `a` at `m` while the episode goes on, with their probabilities (`Bank::continuation_law`).
+    /// What the own observations after `a` at `m` tell: a number of `Alike`, 0 if no two of them tell the same.
+    fn told(&mut self, m: Id, a: usize) -> Result<u32, Error> {
+        if !self.rules.alike || !self.pooled(m.level) {
+            return Ok(0);
+        }
+        let known = self.mind(m).told[a];
+        if known != NONE {
+            return Ok(known);
+        }
+        let (me, pairs) = (self.agent(m), self.pairs(m)?);
+        let Level { pairs: all, minds, observations, .. } = &mut self.levels[m.level];
+        let (pairs, mind, steps, alike) = (&all[pairs.range()], &mut minds[m.k as usize], &mut self.steps[me], &mut self.alike[me]);
+        if !steps.several {
+            pairs.iter().for_each(|x| {
+                steps.after(x.0, a, x.1 as usize);
+            });
+        }
+        mind.told[a] = 0;
+        if steps.several {
+            if mind.possible == NONE {
+                mind.possible = alike.list(pairs.iter().map(|x| (x.0, x.1)).collect());
+            }
+            mind.told[a] = alike.after(mind.possible, a, pairs, steps, *observations);
+        }
+        Ok(mind.told[a])
+    }
+
+    /// The observations after `a` at `m` while the episode goes on, with their probabilities (`Bank::continuation_law`); those that tell the same as one.
     fn outlook(&mut self, m: Id, a: usize) -> Result<Run, Error> {
         let known = self.mind(m).outlook[a];
         if known.known() {
             return Ok(known);
         }
-        let (level, me) = (m.level, self.agent(m));
+        let (level, me, told) = (m.level, self.agent(m), self.told(m, a)?);
         let mut pairs = std::mem::take(&mut self.parts);
         self.each_pair(m, &mut pairs)?;
         let mut x = std::mem::take(&mut self.scratch[level]);
@@ -817,8 +852,9 @@ impl Engine {
         for &(state, b, mass) in &pairs {
             for step in self.steps[me].after(state, a, b as usize).range() {
                 let step = self.steps[me].steps[step];
-                rows += step.own.len() as u64;
-                x.unit(mass * step.p, 1.0, 0, step.own);
+                let own = self.alike[me].law(told, step.own);
+                rows += own.len() as u64;
+                x.unit(mass * step.p, 1.0, 0, own);
             }
         }
         self.parts = pairs;
@@ -845,9 +881,9 @@ impl Engine {
     }
 
     /// Every (atom, other agent's action, next state that does not end the episode) under `a` at `m` with the models that follow it, into `x`; with
-    /// `only` those that can lead to this observation, and the number of products behind them.
+    /// `only` those that can lead to this observation, and the number of products behind them. Observations that tell the same are one.
     fn pour(&mut self, x: &mut Scratch, m: Id, a: usize, only: Option<u32>) -> Result<u64, Error> {
-        let (level, me, atoms) = (m.level, self.agent(m), self.mind(m).atoms.clone());
+        let (level, me, told, atoms) = (m.level, self.agent(m), self.told(m, a)?, self.mind(m).atoms.clone());
         let lists = !self.rules.late_beliefs && !self.rules.enumerate;
         x.clear(atoms.len());
         let mut rows = 0;
@@ -856,13 +892,14 @@ impl Engine {
             let law = self.law(other)?;
             for b in bits(law) {
                 let weight = atom.mass * share(law);
-                let mut list = Run::NONE;
+                let (mut list, mut theirs) = (Run::NONE, 0);
                 for step in self.steps[me].after(atom.state, a, b).range() {
                     let step = self.steps[me].steps[step];
+                    let own = self.alike[me].law(told, step.own);
                     let mut likelihood = 0.0;
                     if let Some(o) = only {
                         rows += 1;
-                        likelihood = self.steps[me].seen[step.own.range()].iter().find(|x| x.0 == o).map_or(0.0, |x| x.1);
+                        likelihood = self.steps[me].seen[own.range()].iter().find(|x| x.0 == o).map_or(0.0, |x| x.1);
                         if likelihood == 0.0 {
                             continue;
                         }
@@ -878,13 +915,14 @@ impl Engine {
                         }
                     } else {
                         if lists && !list.known() && step.other.len() > 0 {
-                            list = self.open(other, b, MODEL)?;
+                            (list, theirs) = (self.open(other, b, MODEL)?, self.told(other, b)?);
                         }
                         let mut near = 0;
                         for k in step.other.range() {
                             let (seen, p) = self.steps[me].seen[k];
                             let next = if lists {
-                                self.levels[level - 1].find(list, seen, &mut near).ok_or_else(|| self.impossible(other, b, seen))?
+                                let first = self.alike[1 - me].first(theirs, seen);
+                                self.levels[level - 1].find(list, first, &mut near).ok_or_else(|| self.impossible(other, b, seen))?
                             } else {
                                 self.successor(other, b, seen, MODEL)?
                             };
@@ -895,7 +933,7 @@ impl Engine {
                             most = self.together(other, b, step.other, x, from);
                         }
                     }
-                    x.unit(weight * step.p, most, from, step.own);
+                    x.unit(weight * step.p, most, from, own);
                     if let Some(o) = only {
                         rows += if level == 1 { 0 } else { x.parts() - from } as u64;
                         x.follows(o, likelihood);
@@ -924,6 +962,8 @@ impl Engine {
 
     /// The model after `a` and `o` while the episode goes on (`belief::advance`), as the belief of a history or inside one (`kind`).
     fn successor(&mut self, m: Id, a: usize, o: u32, kind: usize) -> Result<u32, Error> {
+        let told = self.told(m, a)?;
+        let o = self.alike[self.agent(m)].first(told, o);
         let (known, list, level) = (self.mind(m).nexts[a], self.mind(m).opened[a], &self.levels[m.level]);
         if known != NONE && level.nexts[(known + o) as usize] != NONE {
             return Ok(level.nexts[(known + o) as usize]);
@@ -962,7 +1002,7 @@ impl Engine {
     }
 
     /// Every observation after `a` at `m` with its probability and the model after it, all of them in one pass over the atoms (Algorithm 4), as the beliefs
-    /// of histories or inside them (`kind`): a list of `Level::afters`.
+    /// of histories or inside them (`kind`): a list of `Level::afters`. Observations that tell the same are one.
     fn open(&mut self, m: Id, a: usize, kind: usize) -> Result<Run, Error> {
         let known = self.mind(m).opened[a];
         if known.known() {
@@ -1229,6 +1269,7 @@ impl Engine {
         } else {
             // `Bank::node_bounds`: j's modeled actions now, the tables afterwards, the best line of the tables for each observation.
             let pairs = if self.pooled(level) { self.pairs(m)? } else { Run::NONE };
+            let names = self.physics.all_observations(agent);
             let mut sums = std::mem::take(&mut self.sums);
             let mut parts: Vec<((u32, usize), f64)> = Vec::new();
             if known {
@@ -1249,13 +1290,23 @@ impl Engine {
             }
             let (mut q, mut branches) = ([(0.0, 0.0); MOST], Vec::with_capacity(n));
             for (a, q) in q[..n].iter_mut().enumerate() {
+                let told = self.told(m, a)?;
                 let mut looks = 0;
                 sums.clear(parts.len());
                 for &((state, b), weight) in &parts {
-                    self.first_steps(agent, state, a, b, |o, s, p| {
+                    let mut each = |o: u32, s: u32, p: f64| {
                         looks += 1;
                         sums.add((o as u64) << 32 | s as u64, weight * p);
-                    });
+                    };
+                    if told == 0 {
+                        self.first_steps(agent, state, a, b, each);
+                        continue;
+                    }
+                    let after = self.steps[agent].after(state, a, b).range();
+                    for step in &self.steps[agent].steps[after] {
+                        let own = self.alike[agent].law(told, step.own).range();
+                        self.steps[agent].seen[own].iter().for_each(|&(o, l)| each(names[o as usize], step.to, step.p * l));
+                    }
                 }
                 self.work[level].lookups += looks;
                 self.looks += looks;
@@ -1775,7 +1826,8 @@ impl Engine {
         if !self.rules.habits {
             let sequences = if self.rules.free { 0 } else { self.published.iter().map(|x| x.made).sum::<u64>() };
             let one = self.one.as_ref().map_or(0, |x| x.counts.making());
-            return self.averaging + self.side.iter().map(|x| x.table_products()).sum::<u64>() + sequences + one;
+            let alike = self.alike.iter().map(|x| x.made).sum::<u64>();
+            return self.averaging + self.side.iter().map(|x| x.table_products()).sum::<u64>() + sequences + one + alike;
         }
         let mut products = 0;
         for (agent, f) in self.base.frontier.iter().enumerate() {
@@ -1807,6 +1859,7 @@ impl Engine {
         if forget == Forget::Everything {
             self.one = Self::one(&self.physics, top, self.horizon, self.rules);
             self.steps = Self::steps(&self.physics, top);
+            self.alike = Default::default();
             self.lists = Lists::default();
             self.side = [0, 1].map(|agent| Side::new(&self.physics, agent, self.gamma, self.horizon));
             self.published = Self::published(&self.physics, self.rules);
