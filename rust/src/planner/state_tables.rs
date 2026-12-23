@@ -8,11 +8,12 @@
 //!   several can, a next action is left out if another one is as good at every one of them.
 //! - Joint actions of one state with the same law of the next state and of the observations share all that comes later.
 //! - The bounds by the own first action are the largest and the smallest entries over the other agent's first action.
+//! - States that lead on in the same way have one entry, that of the first of them (`onward`).
 //!
 //! All numbers of one kind stand in one list, a row for each state, so that an entry asks for no memory of its own.
 //!
 //! `table_products` counts one for every expected reward and one for every product of a probability with a likelihood, with the share of an action
-//! of level 0, or with a later entry.
+//! of level 0, or with a later entry; and one for every state looked at to find those that lead on in the same way, where there are any.
 //! Transitions and observation laws themselves belong to the physics and are not counted.
 //!
 //! Beyond the last step an upper entry is moved up and a lower one down by `PAD` of the largest return, which is more than rounding can move it:
@@ -21,6 +22,9 @@
 use std::ops::Range;
 use std::rc::Rc;
 
+use rustc_hash::FxHashMap;
+
+use super::level_one::onward;
 use crate::num::{fsum, max, min};
 use crate::physics::{Law, Physics, Trans};
 
@@ -161,6 +165,9 @@ pub struct Side {
     lowered: [Vec<Vec<u32>>; 2],
     /// `best` and `repeated` for those who keep them, by steps to go.
     kept: [[Vec<ByState<Rc<[f64]>>>; 2]; 2],
+    /// By state the first one met that leads on in the same way, counted from 1, or 0.
+    firsts: Vec<u32>,
+    by_onward: FxHashMap<u64, u32>,
     /// What an entry is moved outward by, by steps to go.
     pads: Vec<f64>,
     made: u64,
@@ -424,6 +431,8 @@ impl Side {
             lowers: entries.map(|x| by_steps(horizon, || Rows::new(x + n))),
             lowered: entries.map(|_| by_steps(horizon, Vec::new)),
             kept: [0, 1].map(|_| entries.map(|_| by_steps(horizon, Vec::new))),
+            firsts: Vec::new(),
+            by_onward: FxHashMap::default(),
             pads,
             made: 0,
             paper: Paper::default(),
@@ -487,7 +496,7 @@ impl Side {
         self.laws(state, a, 0, true);
         let (share, agent, laws) = (self.share(true), self.agent, &self.paper.laws);
         let reward = total(laws.len(), |b| share * expected(&laws[b].1, agent));
-        self.sights(a, true);
+        self.sights(a, true, false);
         let rows = &mut self.paper.rows;
         let own = (self.others + rows.len()) as u64;
         rows.retain(|x| x.2 > 0.0);
@@ -507,17 +516,35 @@ impl Side {
         }
     }
 
-    /// Writes down (own observation, next state, probability of both) for each outcome of `Paper::laws`, own action `a`.
-    fn sights(&mut self, a: usize, known: bool) {
+    /// Writes down (own observation, next state, probability of both) for each outcome of `Paper::laws`, own action `a`. With `first` a next state is
+    /// the first of its kind; `place` has asked for all of them.
+    fn sights(&mut self, a: usize, known: bool, first: bool) {
         let mut rows = std::mem::take(&mut self.paper.rows);
         rows.clear();
         for (b, law) in &self.paper.laws {
             let (joint, share) = (self.joint(a, *b), self.share(known));
             for t in law.iter().filter(|t| t.p > 0.0 && !self.physics.terminal(t.to)) {
-                rows.extend(self.physics.observe(t.to, joint, self.agent).iter().map(|&(o, l)| (o, t.to, share * (t.p * l))));
+                let to = if first { self.firsts[t.to as usize] - 1 } else { t.to };
+                rows.extend(self.physics.observe(t.to, joint, self.agent).iter().map(|&(o, l)| (o, to, share * (t.p * l))));
             }
         }
         self.paper.rows = rows;
+    }
+
+    /// The first state met that leads on in the same way as this one.
+    pub fn first(&mut self, state: u32) -> u32 {
+        if let Some(first) = self.firsts.get(state as usize).and_then(|x| x.checked_sub(1)) {
+            return first;
+        }
+        let first = match onward(&*self.physics, state) {
+            Some(way) => {
+                self.made += 1;
+                *self.by_onward.entry(way).or_insert(state)
+            }
+            None => state,
+        };
+        enter(&mut self.firsts, state, first as usize);
+        first
     }
 
     // ------------------------------------------------------------ the tables
@@ -529,6 +556,7 @@ impl Side {
     }
 
     fn reward_row(&mut self, state: u32, known: bool) -> usize {
+        let state = self.first(state);
         if let Some(row) = self.rewards[known as usize].find(state) {
             return row;
         }
@@ -551,6 +579,7 @@ impl Side {
     }
 
     fn place(&mut self, state: u32, known: bool) -> usize {
+        let state = self.first(state);
         if let Some(p) = self.places[known as usize].at.get(state as usize).and_then(|&p| (p as usize).checked_sub(1)) {
             return p;
         }
@@ -560,20 +589,26 @@ impl Side {
         let width = self.width(known);
         for (a, entry) in (0..self.n * width).map(|x| (x / width, x % width)) {
             self.laws(state, a, entry, known);
-            let Paper { laws, pairs, to, .. } = &mut self.paper;
-            pairs.clear();
-            for (_, law) in laws.iter() {
-                let from = pairs.len();
-                for t in law.iter().filter(|t| t.p > 0.0 && !self.physics.terminal(t.to)) {
+            self.paper.pairs.clear();
+            let laws = std::mem::take(&mut self.paper.laws);
+            for (_, law) in &laws {
+                let from = self.paper.pairs.len();
+                for t in law.iter().filter(|t| t.p > 0.0) {
+                    if self.physics.terminal(t.to) {
+                        continue;
+                    }
+                    let to = self.first(t.to);
                     // The products are those of the different next states.
-                    self.made += (known && pairs[from..].iter().all(|x| x.0 != t.to)) as u64;
-                    pairs.push((t.to, share * t.p));
+                    self.made += (known && self.paper.pairs[from..].iter().all(|x| x.0 != to)) as u64;
+                    self.paper.pairs.push((to, share * t.p));
                 }
             }
+            self.paper.laws = laws;
+            let Paper { pairs, to, .. } = &mut self.paper;
             to.clear();
             merge(pairs, to);
             if to.len() > 1 {
-                self.sights(a, known);
+                self.sights(a, known, true);
                 self.made += self.paper.rows.len() as u64;
                 self.paper.sort_out();
             } else {
@@ -595,6 +630,7 @@ impl Side {
     }
 
     fn upper(&mut self, r: usize, state: u32, known: bool) -> usize {
+        let state = self.first(state);
         let k = known as usize;
         if let Some(row) = self.uppers[k][r].find(state) {
             return row;
@@ -633,6 +669,7 @@ impl Side {
     }
 
     fn lower(&mut self, r: usize, state: u32, a: usize, known: bool) -> usize {
+        let state = self.first(state);
         let k = known as usize;
         let row = self.lowers[k][r].find(state);
         if let Some(row) = row.filter(|&row| self.lowered[k][r][row] >> a & 1 == 1) {
@@ -681,6 +718,7 @@ impl Side {
 
     /// `lower` for every own action.
     fn lower_all(&mut self, r: usize, state: u32, known: bool) -> usize {
+        let state = self.first(state);
         let done = &self.lowered[known as usize][r];
         match self.lowers[known as usize][r].find(state).filter(|&row| done[row] == (1 << self.n) - 1) {
             Some(row) => row,
