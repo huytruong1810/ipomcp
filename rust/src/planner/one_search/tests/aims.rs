@@ -122,6 +122,48 @@ fn parts_of_the_reward() {
     }
 }
 
+/// A place pays for every step that ends there while the game goes on, an exit pays when j leaves by it, and every step to another place costs `rest`.
+/// Where j stands is read here from the text of a state.
+#[test]
+fn places_pay_where_a_step_ends() {
+    for (domain, aim, at, place, pay) in [
+        ("uav-v1", "post02x10", 1, "[0, 2]", 10.0),
+        ("uav-v4", "rest5", 1, "", -5.0),
+        ("rc-cap4-v2", "post7x30", 1, "7", 30.0),
+        ("rc-cap4-v1", "rest2", 1, "", -2.0),
+        ("pe-r54-v1-exits", "exit5x200", 0, "5", 200.0),
+        ("pe-r54-v1-exits", "exit2x300", 0, "2", 300.0),
+    ] {
+        let [own, with] = ["own", aim].map(|x| aims::physics(&format!("{domain}+{x}")).unwrap());
+        let stands = |state: u32| own.state_value(state).to_json()[0][at].to_string().replace(',', ", ");
+        let (mut found, mut front) = (HashSet::new(), own.initial().iter().map(|x| x.0).collect::<Vec<_>>());
+        assert_eq!(front, with.initial().iter().map(|x| x.0).collect::<Vec<_>>());
+        // Steps that come to the place, that leave it, and that are paid.
+        let mut seen = [0; 3];
+        while let Some(state) = front.pop() {
+            if found.len() > 3000 || !found.insert(state) || own.terminal(state) {
+                continue;
+            }
+            for (a, b) in (0..own.n_actions(0)).flat_map(|a| (0..own.n_actions(1)).map(move |b| (a, b))) {
+                let (law, paid) = (own.transition(state, [a, b]), with.transition(state, [a, b]));
+                for (next, paid) in law.iter().zip(paid.iter()) {
+                    let (before, after) = (stands(state), stands(next.to));
+                    let pays = match &aim[..4] {
+                        "post" => after == place && !own.terminal(next.to),
+                        "exit" => after == place && next.r[1] > 0.0,
+                        _ => after != before,
+                    };
+                    assert_eq!((paid.to, paid.r), (next.to, [next.r[0], if pays { pay } else { 0.0 }]), "{domain}+{aim}: from {before} to {after}");
+                    seen = [seen[0] + (before != after && after == place) as usize, seen[1] + (before != after && before == place) as usize, seen[2] + pays as usize];
+                    front.push(next.to);
+                }
+            }
+        }
+        assert!(seen[2] > 0 && (place.is_empty() || seen[0] > 0), "{domain}+{aim}: {seen:?}");
+        assert!(!aim.starts_with("post") || seen[1] > 0, "{domain}+{aim}: nobody leaves the place");
+    }
+}
+
 /// Places that lie evenly are places in the simplex, two neighbours between two corners have one distance, and the middle of all is the middle.
 #[test]
 fn even_places() {
