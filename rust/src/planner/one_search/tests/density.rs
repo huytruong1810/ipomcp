@@ -491,7 +491,7 @@ fn examine_density(problem: &Problem, points: Option<Points>, fall: Option<Fall>
     Ok((seen, rounds, proven))
 }
 
-/// Runs lines "DOMAIN CORNERS HORIZON STEPS FIRST-LAST [UNKNOWN [POINTS [THRESHOLD]]]" and panics at the end if anything was wrong.
+/// Runs lines "DOMAIN CORNERS HORIZON STEPS FIRST-LAST [UNKNOWN [POINTS [THRESHOLD [every]]]]" and panics at the end if anything was wrong.
 fn run_densities(lines: &[&str]) {
     let lines: Vec<String> = lines.iter().map(|x| x.to_string()).collect();
     let all = move || {
@@ -500,7 +500,7 @@ fn run_densities(lines: &[&str]) {
             let words: Vec<&str> = line.split_whitespace().collect();
             let number = |k: usize| words[k].parse::<usize>().unwrap();
             let (first, last) = words[4].split_once('-').unwrap();
-            let fall = words.get(7).map(|x| Fall::new(x.parse().unwrap()));
+            let fall = words.get(7).map(|x| Fall::new(x.parse().unwrap(), words.len() > 8));
             let points = words.get(6).filter(|&&x| x != "all").map(|x| {
                 let (kind, count) = x.split_once(':').unwrap();
                 let count = count.parse().unwrap();
@@ -592,6 +592,22 @@ fn a_threshold_in_the_place_of_the_widest_part() {
         "uav-v4+own,post00x10+own,post22x10 2 2 1 0-1 0 all 4",
         "uav-v4+own,post00x10+own,post22x10 2 2 1 0-1 0 grid:5 4",
         "tiger-joint-v3 2 3 2 0-3 0 even:7 4",
+    ]);
+}
+
+#[test]
+fn a_threshold_for_every_part() {
+    run_densities(&[
+        "small 2 2 1 0-59 0 all 4 every",
+        "small 3 2 1 0-9 0 all 4 every",
+        "blind 2 2 1 0-9 0.05 all 4 every",
+        "blind 2 3 1 0-9 0 all 8 every",
+        "tiger-joint-v1 2 3 0 0-1 0 all 4 every",
+        "tiger-joint-v3 2 2 2 0-3 0 all 4 every",
+        "tiger-joint-v1+gain+fear 2 2 1 0-1 0.1 all 4 every",
+        "uav-v4+own,post00x10+own,post22x10 2 2 1 0-1 0 all 4 every",
+        "uav-v4+own,post00x10+own,post22x10 2 2 1 0-1 0 grid:5 4 every",
+        "tiger-joint-v3 2 3 2 0-3 0 even:7 4 every",
     ]);
 }
 

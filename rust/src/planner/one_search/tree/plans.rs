@@ -66,23 +66,25 @@ impl Widest {
 }
 
 /// The other rule: every open part that the two plans meet with at least the probability `least` is worked on. When nothing so likely is open any
-/// more, `least` falls to the largest probability of an open part, divided by `by`. A part that makes no difference to the two plans is passed over.
+/// more, `least` falls to the largest probability of an open part, divided by `by`. A part that makes no difference to the two plans is passed over,
+/// unless `every` part is wanted.
 #[derive(Clone, Copy)]
 pub struct Fall {
     pub by: f64,
+    pub every: bool,
     pub least: f64,
 }
 
 impl Fall {
-    pub fn new(by: f64) -> Fall {
+    pub fn new(by: f64, every: bool) -> Fall {
         assert!(by > 1.0, "the threshold has to fall");
-        Fall { by, least: f64::INFINITY }
+        Fall { by, every, least: f64::INFINITY }
     }
 }
 
 /// What a part of this width and this probability counts for the choice.
 pub(super) fn weight_of(t: &Tree, width: f64, probability: impl FnOnce() -> f64) -> f64 {
-    if t.fall.is_none() || width <= 0.0 { width } else { probability() }
+    if t.fall.is_some_and(|fall| fall.every || width > 0.0) { probability() } else { width }
 }
 
 /// What the plans have to hear of.

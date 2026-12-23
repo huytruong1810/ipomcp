@@ -18,7 +18,7 @@
 //!   is to be learned about the other models.
 //!   `--threshold C`: another choice of the next work, by probability alone. Every part of the density that the plans of the two best actions meet
 //!   with at least the probability p is worked on, until what it does is known or its pieces are less likely than p; then p falls to the largest
-//!   probability of an open part, divided by C. A part that makes no difference to the two plans is passed over.
+//!   probability of an open part, divided by C. A part that makes no difference to the two plans is passed over; with `--every` it is not.
 //!
 //! "Solved" counts the beliefs at which the other agent's problem was solved, for every first action. No clock is read.
 
@@ -420,7 +420,7 @@ fn row(problem: &Problem, args: &Args, draw: usize) -> Result<Map<String, J>, St
         minds.cap = Cap { products: limit.parse().map_err(|_| format!("bad --limit {limit}"))?, ..Cap::NONE };
     }
     let mut tree = begin(&mut minds, problem, points).map_err(|e| e.to_string())?;
-    tree.fall = args.get("threshold").map(|_| Fall::new(args.float("threshold", 0.0)));
+    tree.fall = args.get("threshold").map(|_| Fall::new(args.float("threshold", 0.0), args.has("every")));
     let (leader, loss, end) = decide(&mut minds, &mut tree, |_, _| {});
     let action = |a: usize| problem.physics.action_name(0, a);
     let names = |set: u32| J::from(bits(set).map(action).collect::<Vec<_>>());
@@ -519,7 +519,7 @@ pub fn main(argv: &[String]) -> Result<(), String> {
                 found.insert("unknown".into(), J::from(unknown));
             }
             found.insert("problem".into(), J::from(Path::new(path).file_stem().map(|x| x.to_string_lossy().into_owned())));
-            let threshold = args.get("threshold").map(|by| format!("threshold {by}"));
+            let threshold = args.get("threshold").map(|by| format!("threshold {by}{}", if args.has("every") { ", every part" } else { "" }));
             found.insert("setting".into(), J::from(if args.has("settle") { "settle" } else { threshold.as_deref().unwrap_or("") }));
             found.insert("points".into(), J::from(args.get("points")));
             found.insert("grid".into(), J::from(args.get("grid")));
