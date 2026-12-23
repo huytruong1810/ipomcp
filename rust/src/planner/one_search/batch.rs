@@ -633,6 +633,10 @@ impl Minds {
             // The lead of x over b lies between -gap and room.
             let (gap, room) = (-margins[x * own + b], -margins[b * own + x]);
             let Plans { waits, open, at: places } = self.plans(g, who, root, x, b);
+            if self.config.look_again && self.look_at_waiting(g, who, waits.iter().map(|x| x.0)) {
+                charged = !leaves;
+                continue;
+            }
             if self.look_over(g, who, root, &places, run)? {
                 charged = !leaves;
                 continue;
@@ -657,6 +661,7 @@ impl Minds {
             #[cfg(test)]
             let enough = enough && !self.config.deep;
             if !waits.is_empty() && !(enough && leaves) {
+                let waits = if self.config.one_by_one { vec![self.cheapest(g, level, &waits)] } else { waits };
                 self.open_all(g, who, waits)?;
                 charged = !leaves;
                 continue;
@@ -748,6 +753,14 @@ impl Minds {
             }
         }
         Ok(())
+    }
+
+    /// `Config::one_by_one`: the history with the most width for each model that has to be solved there. Its number of models and its width are read, and one is
+    /// divided by the other.
+    fn cheapest(&mut self, g: &Graph, level: usize, waits: &[(u32, usize, f64)]) -> (u32, usize, f64) {
+        self.counts.reads[level] += 3 * waits.len() as u64;
+        let worth: Vec<f64> = waits.iter().map(|&(n, _, width)| width / (1 + g.stories[n as usize].not_settled().count()) as f64).collect();
+        waits[first_best(&worth, 0.0)]
     }
 
     fn open_all(&mut self, g: &mut Graph, who: (usize, usize), waits: Vec<(u32, usize, f64)>) -> Result<(), Error> {

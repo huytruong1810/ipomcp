@@ -73,8 +73,10 @@ pub(super) struct Story {
     /// For the checks: the round in which its mass went on first.
     #[cfg(test)]
     since: u32,
-    /// Models that are not told apart here, since all of them are solved before their mass goes on.
+    /// Models that are not told apart here, since all of them are solved before their mass goes on; and how many models of their level were known when these
+    /// were last asked for (`Config::look_again`).
     unsolved: Vec<u32>,
+    asked: u64,
     pub atoms: Rc<[Atom]>,
     /// The settled mass by state and by the law of the models.
     by_law: Vec<(u32, u32, f64)>,
@@ -206,7 +208,7 @@ impl Minds {
         self.counts.nodes[level] += 1;
         g.last += if r == 1 && self.horizon > 2 { atoms.len() } else { 0 };
         let mut story = Story::new(r, self.side[agent].n, atoms);
-        story.round = g.round;
+        (story.round, story.asked) = (g.round, self.counts.known(level - 1));
         self.take_in(who, &mut story, came, meets);
         let n = g.stories.len() as u32;
         if matches!(meets, Meets::Look | Meets::Leave) && !self.config.likeliest {
@@ -491,16 +493,46 @@ impl Minds {
         if !story.unsolved() {
             return Ok(());
         }
-        let open: FxHashSet<u32> = story.unsolved.iter().copied().collect();
-        let rest: Vec<Mass> = by_model(&story.atoms).into_iter().filter(|x| open.contains(&x.0)).collect();
+        let rest = story.waiting();
         for &(item, _) in &rest {
             self.solve(item)?;
         }
+        self.tell_apart(g, who, n, rest);
+        Ok(())
+    }
+
+    /// The models that were not told apart at a history are read again: those that are solved by now become part of its settled mass.
+    fn tell_apart(&mut self, g: &mut Graph, who: (usize, usize), n: u32, rest: Vec<Mass>) {
         let mut story = g.take(n);
         story.unsolved.clear();
         self.take_in(who, &mut story, rest, Meets::Later);
         self.put_back(g, who.1, n, story);
-        Ok(())
+    }
+
+    /// `Config::look_again`: at these histories what has been learnt since about the models that wait there is read, and none is solved for it. Whether
+    /// anything was. For each history it is asked how many models of their level are known, and if there are more than the last time, for each model that
+    /// waits whether it is one of them.
+    pub(super) fn look_at_waiting(&mut self, g: &mut Graph, who: (usize, usize), waits: impl Iterator<Item = u32>) -> bool {
+        let (known, mut any) = (self.counts.known(who.1 - 1), false);
+        for n in waits {
+            let story = &mut g.stories[n as usize];
+            if !story.unsolved() {
+                continue;
+            }
+            self.counts.reads[who.1] += 1;
+            if std::mem::replace(&mut story.asked, known) == known {
+                continue;
+            }
+            if story.unsolved.iter().any(|&x| self.items[x as usize].done) {
+                // `take_in` books the question for each of them.
+                let rest = story.waiting();
+                self.tell_apart(g, who, n, rest);
+                any = true;
+            } else {
+                self.counts.reads[who.1] += story.unsolved.len() as u64;
+            }
+        }
+        any
     }
 
     /// The open models at a history that are solved by now become part of its settled mass. Nothing has gone on there yet.
@@ -754,6 +786,7 @@ impl Story {
             #[cfg(test)]
             since: 0,
             unsolved: Vec::new(),
+            asked: 0,
             atoms,
             by_law: Vec::new(),
             cells: Vec::new(),
@@ -777,6 +810,12 @@ impl Story {
 
     pub fn unsolved(&self) -> bool {
         !self.unsolved.is_empty()
+    }
+
+    /// The mass of the models that are not told apart here.
+    fn waiting(&self) -> Vec<Mass> {
+        let open: FxHashSet<u32> = self.unsolved.iter().copied().collect();
+        by_model(&self.atoms).into_iter().filter(|x| open.contains(&x.0)).collect()
     }
 
     /// The models whose mass is open here and may stay so, one by one or once for every state.
@@ -1062,6 +1101,79 @@ fn the_tables_are_read_before_a_history_goes_on() {
             assert_eq!(read(&mut gone, true), apart + 2, "level {level}, {r} steps to go, action {a}");
             assert_eq!((gone.stories[n as usize].opened >> a & 1, read(&mut gone, true)), if r > 1 { (1, 0) } else { (0, 2) });
         }
+    }
+}
+
+/// `Config::look_again`: where a model waits that has been solved for another history, the history is read as if it were met only now, once for each time that
+/// anything was learnt. A decision of the UAV after one step takes two models less with it, but not if the histories go on one by one.
+#[test]
+fn a_model_solved_elsewhere_is_known_where_it_waits() {
+    let physics = crate::planner::variants::physics("uav-v4").unwrap();
+    let config = super::super::Config { batch: true, settle_late: true, last: Some(1), ..Default::default() };
+    let look = super::super::Config { look_again: true, ..config.clone() };
+    let history = [(4, 2)];
+    for (level, r) in [(2, 1), (2, 2), (2, 3), (3, 1), (3, 3)] {
+        let (mut minds, who) = (Minds::new(&physics, 3, crate::run::GAMMA, look.clone()), (0, level));
+        let atoms = minds.atoms_of(&crate::exact::build(&physics, level)).unwrap();
+        let atoms = minds.belief_after(who, atoms, history[0].0, history[0].1).unwrap();
+        let atoms = minds.scaled(who, atoms).0;
+        let mut g = Graph::default();
+        let n = minds.story_of(&mut g, who, r, atoms.clone(), Meets::Later).unwrap();
+        let waits = g.stories[n as usize].unsolved.clone();
+        assert!(waits.len() > 2 && !minds.look_at_waiting(&mut g, who, [n].into_iter()));
+        for (k, &x) in waits.iter().enumerate() {
+            minds.solve(x).unwrap();
+            let before = minds.counts.reads[level];
+            assert!(minds.look_at_waiting(&mut g, who, [n].into_iter()));
+            assert!(minds.counts.reads[level] - before > (waits.len() - k) as u64);
+            let mut new = Graph::default();
+            let m = minds.story_of(&mut new, who, r, atoms.clone(), Meets::Later).unwrap();
+            let (old, new) = (&g.stories[n as usize], &new.stories[m as usize]);
+            assert_eq!((&old.unsolved, old.unsolved.len()), (&new.unsolved, waits.len() - k - 1));
+            let near = |p: &[f64], q: &[f64]| p.iter().zip(q).all(|(x, y)| (x - y).abs() < 1e-9);
+            assert!(near(&old.lo, &new.lo) && near(&old.up, &new.up) && near(&old.gaps, &new.gaps), "level {level}, {r} steps to go");
+            assert!(r < 3 || near(&old.margins(), &new.margins()));
+            let before = minds.counts.reads[level];
+            assert!(!minds.look_at_waiting(&mut g, who, [n].into_iter()));
+            let left = (waits.len() - k - 1) as u64;
+            assert_eq!(minds.counts.reads[level] - before, (left > 0) as u64);
+            // As if a model had been solved that does not wait here, by a search or by its tables: of the level of those that wait, and of the one below it,
+            // which is not asked for.
+            for (l, by_tables, asked) in [(level - 1, 0, 1 + left), (level - 1, 1, 1 + left), (level - 2, 0, 1), (level - 2, 1, 1)] {
+                let before = minds.counts.reads[level];
+                minds.counts.settled[l] += 1 - by_tables;
+                minds.counts.by_tables[l] += by_tables;
+                assert!(!minds.look_at_waiting(&mut g, who, [n].into_iter()));
+                assert_eq!(minds.counts.reads[level] - before, if left > 0 { asked } else { 0 });
+            }
+        }
+    }
+    // Of several histories every one is read. If they go on one by one, the one does that has the most width for each model to be solved there and one more.
+    let (mut minds, who) = (Minds::new(&physics, 3, crate::run::GAMMA, super::super::Config { one_by_one: true, ..look.clone() }), (0, 2));
+    let first = minds.atoms_of(&crate::exact::build(&physics, 2)).unwrap();
+    let second = minds.belief_after(who, first.clone(), history[0].0, history[0].1).unwrap();
+    let mut g = Graph::default();
+    let all: Vec<u32> = [(3, &first), (2, &second), (1, &second)].map(|(r, atoms)| { let atoms = minds.scaled(who, atoms.clone()).0; minds.story_of(&mut g, who, r, atoms, Meets::Later).unwrap() }).to_vec();
+    let many: Vec<usize> = all.iter().map(|&n| g.stories[n as usize].not_settled().count()).collect();
+    assert!(many[0] < many[1] && many[1] > 3, "{many:?}");
+    let widths = [[1.0, 1.1, 0.9], [1.0, 9.0, 4.0], [1.0, 4.0, 9.0], [0.0, 0.0, 0.1], [0.5, many[1] as f64, 0.1]];
+    let picked = widths.map(|widths| {
+        let (waits, before) = (all.iter().zip(widths).map(|(&n, width)| (n, 0, width)).collect::<Vec<_>>(), minds.counts.reads[2]);
+        let (n, _, width) = minds.cheapest(&g, 2, &waits);
+        assert_eq!(minds.counts.reads[2] - before, 9);
+        let place = all.iter().position(|&x| x == n).unwrap();
+        assert!((0..3).all(|k| widths[k] * (1 + many[place]) as f64 <= width * (1 + many[k]) as f64));
+        place
+    });
+    assert_eq!(picked[..4], [0, 1, 2, 2]);
+    let x = *g.stories[all[1] as usize].unsolved.last().unwrap();
+    minds.solve(x).unwrap();
+    assert!(minds.look_at_waiting(&mut g, who, all.iter().copied()) && all.iter().all(|&n| !g.stories[n as usize].unsolved.contains(&x)));
+    // One of the models is that of the first belief, whose action the update needs.
+    for (config, solved) in [(config, 1 + 33), (look.clone(), 1 + 31), (super::super::Config { one_by_one: true, ..look }, 1 + 33)] {
+        let mut minds = Minds::new(&physics, 3, crate::run::GAMMA, config);
+        let v = minds.decide_in_batches(&crate::exact::build(&physics, 2), &history).unwrap();
+        assert_eq!((v.certain, minds.counts.settled[1]), (1 << 2, solved));
     }
 }
 

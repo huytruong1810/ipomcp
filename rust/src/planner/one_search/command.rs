@@ -17,7 +17,8 @@
 //! - `--proof FILE`, for one problem and with `--from-start`: afterwards the proof of the decision is written there (`proof.rs`). It changes nothing in
 //!   the row. Without a proven decision there is no file, and a line on the error stream says so.
 //! - `--sizes`: what the searches hold at the end, and the memory of the process then and at its largest.
-//! - `--batch`: the decision by whole models, in rounds (`batch.rs`). With it go `--settle`, `--settle-late`, `--every-level`, `--set`, `--no-share` and
+//! - `--batch`: the decision by whole models, in rounds (`batch.rs`). With it go `--settle`, `--settle-late` (also with `--look-again`, and with
+//!   `--look-again --one-by-one`), `--every-level`, `--set`, `--no-share` and
 //!   `--shared`, and of the switches above all but `--sizes`; `--proof` not with `--every-level`. `--last N`: models of level 1 are looked up and solved by
 //!   `LevelOne`, which works out the last N of their steps once for all of them (not with `--no-share` and `--shared`). `--share N` (for
 //!   `Config::part` = 1/N), `--paid`, `--on-the-way`, `--likeliest`, `--threshold N`: see `Config`. The search is given up as soon as its work reaches the budget or a cap,
@@ -113,6 +114,7 @@ fn config(args: &Args) -> Result<Config, String> {
     (c.settle_first, c.merge, c.eager) = (args.has("settle"), !args.has("no-merge"), args.has("eager"));
     (c.joint, c.open_past, c.shared) = (args.has("joint"), args.has("open-past"), args.has("shared"));
     (c.batch, c.every_level, c.settle_late) = (args.has("batch"), args.has("every-level"), args.has("settle-late"));
+    (c.look_again, c.one_by_one) = (args.has("look-again"), args.has("one-by-one"));
     c.record = c.batch && (args.has("trace") || args.has("widths"));
     c.last = numbers(args, "last")?.pop().map(|last| last as usize);
     (c.on_the_way, c.paid, c.likeliest) = (args.has("on-the-way"), args.has("paid"), args.has("likeliest"));
@@ -160,6 +162,9 @@ fn config(args: &Args) -> Result<Config, String> {
     if args.has("proof") {
         // The mass of every history is asked for afterwards.
         c.hold = usize::MAX;
+    }
+    if (c.look_again && !c.settle_late) || (c.one_by_one && !c.look_again) {
+        return Err("--look-again goes with --settle-late, and --one-by-one with both".into());
     }
     if [c.settle_first, c.settle_late, c.every_level].iter().filter(|&&x| x).count() > 1 {
         return Err("only one of --settle, --settle-late and --every-level".into());
@@ -364,6 +369,9 @@ fn search(problem: &Problem, start: &Start, args: &Args) -> Result<Map<String, J
             json!({"batch": true, "settle": config.settle_first, "settle_late": config.settle_late, "every_level": config.every_level, "last": config.last, "part": config.part, "paid": config.paid, "on_the_way": config.on_the_way, "likeliest": config.likeliest, "threshold": config.threshold,
                    "share": config.share, "shared": config.shared, "set": config.set}),
         );
+        if config.look_again {
+            row["options"]["look_again"] = json!({"one_by_one": config.one_by_one});
+        }
     }
     row.insert("replay".into(), J::from(start.replay.as_str()));
     row.insert("replay_work".into(), J::from(start.work));

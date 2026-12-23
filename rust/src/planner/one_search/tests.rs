@@ -719,18 +719,18 @@ fn examine_all(domain: &str, level: usize, horizon: usize, steps: usize, seeds: 
             (quick, true),
             (Config { likeliest: true, last: Some((seed as usize + 2) % 4), ..batch.clone() }, false),
             (Config { likeliest: true, last: Some((seed as usize + 3) % 4), ..batch.clone() }, true),
-            (Config { likeliest: true, set: seed % 3 == 2, ..batch.clone() }, seed % 2 == 1),
+            (Config { likeliest: true, look_again: seed % 4 < 2, set: seed % 3 == 2, ..batch.clone() }, seed % 2 == 1),
             (Config { threshold: Some(2), last: Some((seed as usize + 1) % 4), ..batch.clone() }, false),
             (Config { threshold: Some(4), last: Some(seed as usize % 4), ..batch.clone() }, true),
             (Config { threshold: Some(2 + seed as u32 % 4), set: seed % 3 == 1, ..batch.clone() }, seed % 2 == 0),
             (Config { settle_first: true, set: seed % 3 == 0, ..batch.clone() }, seed % 2 == 0),
-            (Config { settle_late: true, set: seed % 3 == 1, ..batch.clone() }, seed % 2 == 1),
+            (Config { settle_late: true, look_again: seed % 3 != 0, one_by_one: seed % 3 == 1, set: seed % 3 == 1, ..batch.clone() }, seed % 2 == 1),
             (Config { every_level: true, set: seed % 2 == 0, ..batch.clone() }, false),
             (Config { set: seed % 2 == 1, share: seed % 5 != 0, shared: seed % 4 == 0, every_level: seed % 3 == 1, ..batch }, seed % 3 == 0),
             (up.clone(), false),
             (Config { last: Some((seed as usize + 1) % 4), ..up.clone() }, true),
             (Config { settle_first: true, set: seed % 3 == 1, last: Some((seed as usize + 2) % 4), ..up.clone() }, seed % 2 == 1),
-            (Config { settle_late: true, set: seed % 3 == 0, last: Some((seed as usize + 3) % 4), ..up.clone() }, seed % 2 == 0),
+            (Config { settle_late: true, look_again: seed % 4 > 1, one_by_one: seed % 4 == 3, set: seed % 3 == 0, last: Some((seed as usize + 3) % 4), ..up.clone() }, seed % 2 == 0),
             (Config { every_level: true, set: seed % 2 == 1, ..up }, seed % 3 == 1),
         ];
         // All but the first ten go through all combinations of what may change about the rounds.
@@ -1036,7 +1036,8 @@ fn a_proof_of_every_decision() {
             [("tiger-joint-v1", 2, 3, 2), ("tiger-joint-v3", 3, 2, 2), ("uav-v2", 2, 2, 1), ("rc-cap4-v1", 2, 4, 2), ("pe-r2-v1", 2, 2, 1), ("small", 1, 3, 2), ("small", 2, 3, 2), ("small", 3, 2, 2)]
         {
             let batch = Config { batch: true, ..Config::default() };
-            let control = [Config { settle_first: true, ..batch.clone() }, Config { settle_late: true, ..batch.clone() }];
+            let late = Config { settle_late: true, ..batch.clone() };
+            let control = [Config { settle_first: true, ..batch.clone() }, late.clone(), Config { look_again: true, ..late.clone() }, Config { look_again: true, one_by_one: true, ..late }];
             let up = (0..4).map(|last| Config { last: Some(last), settle_late: last == 3, ..batch.clone() }).collect::<Vec<_>>();
             let quick = Config { on_the_way: true, paid: true, part: 0.25, ..batch.clone() };
             let likely = [Config { likeliest: true, ..batch.clone() }, Config { threshold: Some(2), ..batch.clone() }, Config { threshold: Some(4), set: true, ..batch.clone() }];
@@ -1471,11 +1472,15 @@ fn marks_and_a_later_decision() {
 fn a_whole_game() {
     let (mut games, mut solved_before, mut looked, mut same) = (0, 0, 0, 0);
     let batch = Config { batch: true, ..Config::default() };
+    let late = Config { settle_late: true, ..batch.clone() };
+    let again = Config { look_again: true, ..late.clone() };
     let forms = [
         Config { threshold: Some(4), ..batch.clone() },
         Config { likeliest: true, ..batch.clone() },
-        Config { settle_late: true, ..batch.clone() },
+        late,
         Config { settle_first: true, ..batch },
+        Config { one_by_one: true, ..again.clone() },
+        again,
     ];
     for (domain, level, horizon, steps, seeds) in
         [("tiger-joint-v1", 2, 3, 3, 3), ("tiger-joint-v3", 3, 2, 2, 2), ("uav-v2", 2, 3, 2, 2), ("uav-v3", 3, 2, 1, 2), ("pe-r23-v2", 2, 3, 3, 2), ("any-tiger", 2, 3, 4, 3)]
@@ -1569,12 +1574,13 @@ fn the_row_of_a_whole_game() {
         let case = played(&physics, 2, 3, steps, seed).unwrap();
         let json = problem_of(&physics, domain, 3, seed, &case);
         let start = problem_of(&physics, domain, 3, seed, &Case { model: build(&physics, 2), history: Vec::new(), probability: 1.0 });
-        for form in ["--threshold 4", "--likeliest", "--settle-late", "--settle"] {
+        for form in ["--threshold 4", "--likeliest", "--settle-late", "--settle-late --look-again", "--settle-late --look-again --one-by-one", "--settle"] {
             let form = format!("--registered --replay exact --batch --last {last} {form}");
             let (whole, first) = (row_of(&json, &format!("{form} --game")), row_of(&start, &form));
             assert!(whole["proven"] == true && whole["stopped_by"].is_null() && whole["game"].as_array().unwrap().len() == steps + 1);
             // What a limit is about, from the making alone on.
             let (work, made) = (whole["work"].as_u64().unwrap(), whole["made"].as_u64().unwrap());
+            assert_eq!(whole["options"], first["options"]);
             for (key, value) in whole["game"][0].as_object().unwrap().iter().filter(|x| !x.0.ends_with("_so_far")) {
                 assert_eq!(&first[key], value, "{domain} {form}: {key} of the first decision");
             }

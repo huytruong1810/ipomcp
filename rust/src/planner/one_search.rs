@@ -116,6 +116,12 @@ pub struct Config {
     /// With `batch`, the control in a second form: agent i's own search as well solves a model as soon as its mass has to go on. With `settle_first`
     /// it solves every model that it meets.
     pub settle_late: bool,
+    /// With `settle_late` or `likeliest`: before models are solved at the histories of the two plans where they wait, what has been learnt about them since is
+    /// read there. A model solved for one history can close another.
+    pub look_again: bool,
+    /// With `look_again`: the mass goes on at one of these histories and not at all of them, before the plans are looked at again: at the one with the most
+    /// width for each model that has to be solved there, one added to their number.
+    pub one_by_one: bool,
     /// With `batch`: models of level 1 are looked up and solved by `LevelOne`, which works out so many of their last steps once for all of them. Else each has
     /// a search in the graph of `floor.rs`.
     pub last: Option<usize>,
@@ -177,6 +183,8 @@ impl Default for Config {
             batch: false,
             every_level: false,
             settle_late: false,
+            look_again: false,
+            one_by_one: false,
             last: None,
             part: 0.5,
             paid: false,
@@ -255,6 +263,11 @@ impl Counts {
     /// whole and divided by it. What is read to choose or to compare is not in it.
     pub fn cost(&self) -> u64 {
         self.work() + self.scaled.iter().sum::<u64>()
+    }
+
+    /// Models of a level that are solved, by their tables or by a search.
+    pub fn known(&self, level: usize) -> u64 {
+        self.by_tables[level] + self.settled[level]
     }
 
     /// The work and the bookkeeping.
