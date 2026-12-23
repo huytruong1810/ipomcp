@@ -37,10 +37,11 @@ struct Small {
 }
 
 impl Small {
-    fn new(seed: u64) -> Small {
-        let mut rng = PyRandom::from_text(&format!("one-search/small/{seed}"));
+    /// `wide`: agent i has more actions, so that the two that are followed change more often.
+    fn new(seed: u64, wide: bool) -> Small {
+        let mut rng = PyRandom::from_text(&format!("one-search/{}/{seed}", if wide { "wide" } else { "small" }));
         let (states, observations) = (2 + rng.choice(3), 2 + rng.choice(2));
-        let actions = [2 + rng.choice(2), 2 + rng.choice(2)];
+        let actions = [if wide { 4 } else { 2 } + rng.choice(2), 2 + rng.choice(2)];
         let (ends, whole, noise) = (states > 2 && rng.choice(3) == 0, rng.choice(2) == 0, [0.0, 0.1, 0.3][rng.choice(3)]);
         let rows = states * actions[0] * actions[1];
         let mut moves = Vec::new();
@@ -75,7 +76,7 @@ impl Native for Small {
         ("tests", "Small", V::Int(self.seed as i64))
     }
     fn actions(&self, agent: usize) -> &'static [&'static str] {
-        &["a", "b", "c"][..self.actions[agent]]
+        &["a", "b", "c", "d", "e"][..self.actions[agent]]
     }
     fn initial(&self) -> Vec<(u8, f64)> {
         let n = self.states - self.ends as usize;
@@ -107,7 +108,7 @@ impl Native for Small {
     }
 }
 
-/// A variant of `variants::physics`; "small", a domain made at random; or "any-..." for a domain of the study with sensors, rewards or starts
+/// A variant of `variants::physics`; "small" or "wide", a domain made at random; or "any-..." for a domain of the study with sensors, rewards or starts
 /// drawn by the seed.
 fn physics_of(domain: &str, seed: u64) -> Rc<dyn Physics> {
     let mut rng = PyRandom::from_text(&format!("one-search/{domain}/{seed}"));
@@ -117,7 +118,7 @@ fn physics_of(domain: &str, seed: u64) -> Rc<dyn Physics> {
         Rc::new(crate::physics::Tables::new(domain, name))
     }
     match domain {
-        "small" => tables(Small::new(seed), &name),
+        "small" | "wide" => tables(Small::new(seed, domain == "wide"), &name),
         "any-tiger" => {
             let growl = [between(0.55, 0.97), between(0.55, 0.97)];
             tables(Tiger { growl, creak: between(0.4, 0.97), solo_penalty: between(0.0, 10.0).round(), ..Tiger::joint(between(5.0, 60.0).round()) }, &name)
@@ -483,6 +484,9 @@ fn examine_batches(physics: &Rc<dyn Physics>, horizon: usize, case: &Case, confi
     let q = judge.exact.q_values(&case.model, horizon).map_err(|e| e.to_string())?;
     let mut minds = Minds::new(physics, horizon, GAMMA, config.clone());
     let v = if from_start { minds.decide_in_batches(&build(physics, case.model.frame.level), &case.history) } else { minds.decide_in_batches(&case.model, &[]) };
+    if let Some(text) = Minds::not_as_defined() {
+        return Err(text);
+    }
     let v = v.map_err(|e| e.to_string())?;
     let mut atoms = minds.atoms_of(&case.model).map_err(|e| e.to_string())?;
     atoms.iter_mut().for_each(|x| x.0 = minds.side[case.model.frame.agent].first(x.0));
@@ -771,7 +775,7 @@ fn run_lines(lines: &[&str]) {
             all_rounds += rounds;
             all_wrong.extend(wrong);
         }
-        println!("in all: {all} problems, {all_rounds} rounds checked, {} wrong", all_wrong.len());
+        println!("in all: {all} problems, {all_rounds} rounds checked, {} wrong; {} leads made again from their definition", all_wrong.len(), Minds::leads_compared());
         assert!(all > 0 && all_wrong.is_empty(), "{} decisions are wrong, the first: {}", all_wrong.len(), all_wrong.first().map_or("", |x| x));
     };
     std::thread::Builder::new().stack_size(256 << 20).spawn(run).unwrap().join().unwrap();
@@ -804,6 +808,25 @@ fn returns_are_worked_out_again_for_a_changed_plan() {
             belief::reset();
             let (physics, case) = made(domain, 2, 3, steps, seed);
             examine(&physics, 3, &case, &Config { threshold: Some(part), ..batch.clone() }, false).unwrap();
+        }
+    };
+    std::thread::Builder::new().stack_size(256 << 20).spawn(run).unwrap().join().unwrap();
+}
+
+/// Every lower bound of the form by batches is that of one policy of agent i, the one that its histories hold, against the worst of the open models: it is made
+/// again from this definition (`tests/definition.rs`) wherever the search claims something, and `examine_batches` asks for it after each decision. In these
+/// decisions an action is followed anew after the open mass was charged, and it leads to a history of an earlier round where a model has been solved since. What
+/// lay behind it is forgotten and i goes on there in another way, so the open mass has to be charged again; else its part would be that of the old policy.
+#[test]
+fn a_lower_bound_is_that_of_one_policy() {
+    let run = || {
+        let batch = Config { batch: true, record: true, ..Config::default() };
+        for (domain, steps, seed, part, last) in [("wide", 2, 813, 4, None), ("wide", 2, 813, 4, Some(1)), ("wide", 2, 149, 3, Some(1)), ("small", 1, 199, 2, None), ("small", 2, 191, 2, None)] {
+            belief::reset();
+            let (physics, before) = (physics_of(domain, seed), Minds::leads_compared());
+            let case = played(&physics, 2, 3, steps, seed).unwrap();
+            examine(&physics, 3, &case, &Config { threshold: Some(part), last, ..batch.clone() }, false).unwrap();
+            assert!(Minds::leads_compared() > before);
         }
     };
     std::thread::Builder::new().stack_size(256 << 20).spawn(run).unwrap().join().unwrap();

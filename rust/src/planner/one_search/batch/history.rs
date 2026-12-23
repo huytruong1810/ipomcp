@@ -1304,3 +1304,7 @@ impl Graph {
         (self.stories[n as usize].margins(), &self.stories[n as usize].atoms)
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/definition.rs"]
+mod definition;

@@ -580,6 +580,8 @@ impl Minds {
     fn first_look(&mut self, g: &Graph, (agent, level): (usize, usize), root: u32, one: bool) -> Pass {
         let story = &g.stories[root as usize];
         let (v, margins) = self.judged(story, agent);
+        #[cfg(test)]
+        self.compare_with_the_definition(g, (agent, level), root);
         self.counts.reads[level] += story.margins_read();
         self.stand_by(v, &margins, story.lo.len(), self.even[agent]);
         if !known(v, one) {
@@ -609,6 +611,10 @@ impl Minds {
             let (v, margins) = self.judged(story, agent);
             self.counts.reads[level] += story.margins_read();
             let holds = charged || story.opened == 0;
+            #[cfg(test)]
+            if holds {
+                self.compare_with_the_definition(g, who, root);
+            }
             if holds && top {
                 self.stand_by(v, &margins, own, even);
                 #[cfg(test)]
@@ -855,6 +861,8 @@ impl Minds {
         let story = &self.batch.graphs[who.1].stories[n as usize];
         let (v, _) = self.judged(story, who.0);
         self.counts.reads[who.1] += story.margins_read();
+        #[cfg(test)]
+        self.compare_inside(who, n);
         self.hold(x, v);
         self.counts.by_tables[who.1] += self.items[x as usize].done as u64;
         Ok(())
@@ -939,6 +947,11 @@ impl Minds {
             let story = &g.stories[root as usize];
             let v = verdict(own, |x, b| story.lo[x] - story.up[b], story.value().0, story.value().1, self.rounding[agent]);
             if v.possible == v.certain {
+                // With `Config::hold` at 0 the plan is no longer there.
+                #[cfg(test)]
+                if self.config.hold > 0 {
+                    self.compare_with_the_definition(g, who, root);
+                }
                 return Ok(v);
             }
             let mut waits = Vec::new();
