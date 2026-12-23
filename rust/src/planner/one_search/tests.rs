@@ -1358,18 +1358,65 @@ fn a_cap_leaves_what_is_proven() {
     assert!(stopped > 40 && inside > 5, "too few searches were given up: {stopped}, {inside} of them with an action excluded");
 }
 
+/// The row of the command for a made problem, which stands in a file for that time.
+fn row_of(json: &serde_json::Map<String, serde_json::Value>, flags: &str) -> serde_json::Map<String, serde_json::Value> {
+    belief::reset();
+    let path = std::env::temp_dir().join(format!("one_search_{}_{:?}.json", std::process::id(), std::thread::current().id()));
+    std::fs::write(&path, serde_json::Value::Object(json.clone()).to_string()).unwrap();
+    let problem = variants::load(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    let words: Vec<String> = flags.split_whitespace().map(String::from).collect();
+    super::command::decide(&problem, &crate::run::Args::parse(&words)).unwrap()
+}
+
+/// The problem of a played history as `row_of` takes it.
+fn problem_of(physics: &Rc<dyn Physics>, domain: &str, horizon: usize, seed: u64, case: &Case) -> serde_json::Map<String, serde_json::Value> {
+    let history: Vec<serde_json::Value> = case.history.iter().map(|&(a, o)| serde_json::json!([physics.action_name(0, a), physics.obs_value(o).to_json()])).collect();
+    // As the command makes it: another way to the same belief differs in last digits.
+    let model = replayed(physics, 2, horizon, GAMMA, &case.history, Cap::NONE, false).unwrap().0;
+    let digest = belief::digest_of(model.belief.as_ref().unwrap()).to_string();
+    let json = serde_json::json!({"domain": domain, "level": 2, "horizon": horizon, "steps": case.history.len(), "seed": seed, "history": history, "digest": digest});
+    json.as_object().unwrap().clone()
+}
+
+/// Wherever a limit of products or of memory stops the first decision, the row says so and there is no later one; a proven decision has a proven later one.
+#[test]
+fn a_stopped_row_has_no_later_decision() {
+    let (mut proven, mut stopped) = (0, [0; 2]);
+    for (domain, steps, seed, last) in [("tiger-joint-v1", 1, 0, 2), ("tiger-joint-v1", 2, 1, 2), ("uav-v2", 1, 2, 1)] {
+        belief::reset();
+        let physics = variants::physics(domain).unwrap();
+        let json = problem_of(&physics, domain, 3, seed, &played(&physics, 2, 3, steps, seed).unwrap());
+        for form in ["--threshold 4", "--likeliest", "--on-the-way --paid --share 4", "--on-the-way --paid", "--settle-late", "--settle"] {
+            // A limit that stops the replay leaves an error instead of a row; the exact replay has none.
+            let form = format!("--registered --replay exact --batch --again --last {last} {form}");
+            let whole = row_of(&json, &form);
+            // Limits up to beyond the last count, most of them from the making alone on, which a later decision begins with; and sizes from less than any
+            // process has.
+            let (work, made) = (whole["work"].as_u64().unwrap(), whole["made"].as_u64().unwrap());
+            let products = (1..=8).map(|k| k * made / 8).chain((made..made + work + 40).step_by(work as usize / 60 + 1)).map(|x| (0, x));
+            let memory = [1, 1000].into_iter().chain((0..6).map(|k| resident_kib() + (1 << k) * 64)).map(|x| (1, x));
+            for (kind, limit) in products.chain(memory) {
+                let row = row_of(&json, &format!("{form} {} {limit}", ["--limit", "--memory-kib"][kind]));
+                let what = format!("{domain} seed {seed} {form}, {kind} up to {limit}");
+                if row["proven"] == true {
+                    assert!(row["stopped_by"].is_null() && row["again"]["proven"] == true && row["everything"] == whole["everything"], "{what}");
+                    assert!(row["again"]["everything"] == whole["again"]["everything"] && row["again"]["made"] == 0, "{what}");
+                    proven += 1;
+                } else {
+                    assert!(row["stopped_by"] == ["products", "memory"][kind] && !row.contains_key("again") && row["end"].as_str().unwrap().starts_with("unfinished"), "{what}");
+                    stopped[kind] += 1;
+                }
+            }
+        }
+    }
+    assert!(proven > 100 && stopped[0] > 200 && stopped[1] >= 24, "{proven} proven, {stopped:?} stopped");
+}
+
 /// One run with marks notes what runs with these budgets return, and a later decision with the same tables is the same decision.
 #[test]
 fn marks_and_a_later_decision() {
-    let run = |json: &serde_json::Map<String, serde_json::Value>, flags: &str| {
-        belief::reset();
-        let path = std::env::temp_dir().join(format!("one_search_marks_{}.json", std::process::id()));
-        std::fs::write(&path, serde_json::Value::Object(json.clone()).to_string()).unwrap();
-        let problem = variants::load(&path).unwrap();
-        std::fs::remove_file(&path).unwrap();
-        let words: Vec<String> = flags.split_whitespace().map(String::from).collect();
-        super::command::decide(&problem, &crate::run::Args::parse(&words)).unwrap()
-    };
+    let run = row_of;
     let (mut reached, mut problems, mut stopped) = (0, 0, 0);
     for (domain, horizon, steps) in [("tiger-joint-v1", 3, 1), ("tiger-joint-v4", 3, 2), ("uav-v2", 2, 1), ("rc-cap7-v2", 5, 1)] {
         for seed in 0..4 {
@@ -1377,12 +1424,7 @@ fn marks_and_a_later_decision() {
             let physics = variants::physics(domain).unwrap();
             let Some(case) = played(&physics, 2, horizon, steps, seed) else { continue };
             problems += 1;
-            let history: Vec<serde_json::Value> = case.history.iter().map(|&(a, o)| serde_json::json!([physics.action_name(0, a), physics.obs_value(o).to_json()])).collect();
-            // As the command makes it: another way to the same belief differs in last digits.
-            let model = replayed(&physics, 2, horizon, GAMMA, &case.history, Cap::NONE, false).unwrap().0;
-            let digest = belief::digest_of(model.belief.as_ref().unwrap()).to_string();
-            let json = serde_json::json!({"domain": domain, "level": 2, "horizon": horizon, "steps": steps, "seed": seed, "history": history, "digest": digest});
-            let json = json.as_object().unwrap();
+            let json = &problem_of(&physics, domain, horizon, seed, &case);
             // The belief is made here, so no list of known ones is needed.
             for form in ["", "--batch", "--batch --from-start", "--batch --settle", "--batch --settle-late --set", "--batch --last 1", "--batch --last 2 --from-start", "--batch --last 0 --settle-late", "--batch --likeliest", "--batch --likeliest --last 1", "--batch --threshold 2", "--batch --threshold 4 --last 1 --from-start"] {
                 let whole = run(json, &format!("--registered --again --trace --marks 0,50,1000,5000,20000,1000000000000 {form}"));

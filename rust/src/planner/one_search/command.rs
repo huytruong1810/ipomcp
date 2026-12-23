@@ -3,8 +3,8 @@
 //! - `--budget N`: stop after the first round at which the work (`Counts::work`) reaches N, and return the leader with its certified regret.
 //! - `--marks N,N,...`: note in one run what a run with each of these budgets would return, for the budgets that the work reaches.
 //! - `--trace`: one line for the state before the first round and after every round, so that one run holds the whole curve.
-//! - `--again`: afterwards everything but the physics and the tables over physical states is forgotten, and the same decision is made once
-//!   more, as a later decision with the same tables would be. It has to come out the same, with no product for tables.
+//! - `--again`: after a proven decision everything but the physics and the tables over physical states is forgotten, and the same decision is made
+//!   once more, as a later decision with the same tables would be. It has to come out the same, with no product for tables.
 //! - `--top pair|upper|both`, `--inside RULE,...` (levels 1, 2, ...; also `threat`), `--half`, `--own-first`, `--branch`, `--settle`, `--eager`, `--no-share`, `--shared`, `--no-merge`,
 //!   `--reuse`, `--proven`, `--single`, `--joint`, `--open-past`, `--set`: see `Config`.
 //! - `--from-start`: the search begins at the start of the game and also does the work of agent i's own updates; `past_products` and
@@ -353,8 +353,12 @@ fn search(problem: &Problem, start: &Start, args: &Args) -> Result<Map<String, J
     let mut minds = Minds::new(&problem.physics, problem.horizon, GAMMA, config);
     minds.cap = cap(args)?;
     let first = decision(&mut minds, problem, &start.model, args, budget)?;
-    if args.has("again") {
-        let again = decision(&mut minds.later(&problem.physics), problem, &start.model, args, budget)?;
+    if args.has("again") && first["proven"] == true {
+        // It has no limits of its own: it does what the first one did within them. As it begins with all that the first one has made, a limit could
+        // stop it all the same, before it has done as much.
+        let mut later = minds.later(&problem.physics);
+        later.cap = Cap::NONE;
+        let again = decision(&mut later, problem, &start.model, args, budget)?;
         let made = |key: &str| matches!(key, "table_products" | "made" | "everything" | "level_one" | "cpu_seconds" | "marks" | "trace");
         let own = |row: &Map<String, J>| row.iter().filter(|x| !made(x.0)).map(|x| x.1.clone()).collect::<Vec<J>>();
         if own(&again) != own(&first) || again["table_products"] != json!([0, 0]) || again.get("made").is_some_and(|made| *made != 0) {

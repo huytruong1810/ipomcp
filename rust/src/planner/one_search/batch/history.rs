@@ -477,7 +477,12 @@ impl Minds {
     pub(super) fn solve_and_go_on(&mut self, g: &mut Graph, who: (usize, usize), n: u32, a: usize) -> Result<(), Error> {
         self.solve_here(g, who, n)?;
         let (story, even) = (&g.stories[n as usize], self.even[who.0]);
-        if story.opened >> a & 1 == 0 && story.table[a].1 > story.table[a].0 + even { self.go_on_from(g, who, n, a, Meets::Later) } else { Ok(()) }
+        if story.opened >> a & 1 == 1 {
+            return Ok(());
+        }
+        // Both ends of what the tables say about the action now.
+        self.counts.reads[who.1] += 2;
+        if story.table[a].1 > story.table[a].0 + even { self.go_on_from(g, who, n, a, Meets::Later) } else { Ok(()) }
     }
 
     /// The models at a history that were not told apart are solved, and its bounds are read again.
@@ -1031,6 +1036,32 @@ impl Minds {
         }
         known.insert((n, a, s, k), value);
         Ok(value)
+    }
+}
+
+/// `solve_and_go_on` reads both ends of what the tables say about the action once more than its two parts do, and nothing if the action has gone on.
+#[test]
+fn the_tables_are_read_before_a_history_goes_on() {
+    let physics = crate::planner::variants::physics("tiger-joint-v1").unwrap();
+    for (level, r) in [(2, 3), (2, 1), (3, 3), (3, 2)] {
+        let config = super::super::Config { batch: true, settle_late: true, last: Some(1), ..Default::default() };
+        let (mut minds, who) = (Minds::new(&physics, 3, crate::run::GAMMA, config), (0, level));
+        let atoms = minds.atoms_of(&crate::exact::build(&physics, level)).unwrap();
+        let (atoms, mut g) = (minds.scaled(who, atoms).0, Graph::default());
+        let n = minds.story_of(&mut g, who, r, atoms, Meets::Later).unwrap();
+        minds.solve_here(&mut g, who, n).unwrap();
+        for a in 0..3 {
+            // What is made once for all is there after the first time.
+            let mut read = |g: &mut Graph, whole: bool| {
+                let before = minds.counts.reads[level];
+                if whole { minds.solve_and_go_on(g, who, n, a) } else { minds.go_on_from(g, who, n, a, Meets::Later) }.unwrap();
+                minds.counts.reads[level] - before
+            };
+            read(&mut g.clone(), false);
+            let (mut gone, apart) = (g.clone(), if r > 1 { read(&mut g.clone(), false) } else { 0 });
+            assert_eq!(read(&mut gone, true), apart + 2, "level {level}, {r} steps to go, action {a}");
+            assert_eq!((gone.stories[n as usize].opened >> a & 1, read(&mut gone, true)), if r > 1 { (1, 0) } else { (0, 2) });
+        }
     }
 }
 
