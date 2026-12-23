@@ -1245,6 +1245,52 @@ fn products_counted_twice() {
     }
 }
 
+/// A belief as it may come from outside: half of one mass stands on a model that differs from its own by rounding alone.
+fn with_a_twin(m: &Rc<Model>) -> Rc<Model> {
+    let another = |of: &Rc<Model>, mass: Vec<(u32, Rc<Model>, f64)>| belief::model(&of.frame, Some(belief::from_rows(mass).unwrap()));
+    let rows = &m.belief.as_ref().unwrap().mass;
+    // Scaled to total 1 the first mass of a model may be the same as before; one of a few others is not.
+    let twins = rows.iter().enumerate().flat_map(|(at, (_, other, _))| (1..5).map(move |k| (at, other, 1.0 + k as f64 * f64::EPSILON)));
+    let twins = twins.map(|(at, other, more)| {
+        let mass = other.belief.as_ref().unwrap().mass.iter().enumerate().map(|(k, x)| (x.0, x.1.clone(), if k == 0 { x.2 * more } else { x.2 }));
+        (at, another(other, mass.collect()))
+    });
+    let (at, twin) = twins.into_iter().find(|(at, twin)| rows.iter().all(|x| x.1.cid != twin.cid) && rows[*at].1.cid != twin.cid).expect("another model");
+    let mut mass = rows.clone();
+    mass[at].2 /= 2.0;
+    mass.push((mass[at].0, twin, mass[at].2));
+    another(m, mass)
+}
+
+/// Models that differ by rounding alone become one when a belief comes from outside, and their masses are added up: that counts, and the belief is put
+/// together again. Where no two beliefs are taken for one they stay two.
+#[test]
+fn a_belief_from_outside_is_put_together_again() {
+    for (name, level, horizon, steps) in [("tiger-joint-v1", 2, 3, 2), ("uav-v2", 2, 2, 2), ("tiger-joint-v3", 3, 2, 1)] {
+        let physics = variants::physics(name).unwrap();
+        for case in cases(name, &physics, level, horizon, steps, 2) {
+            let m = with_a_twin(&case.model);
+            let n = m.belief.as_ref().unwrap().mass.len() as u64;
+            for method in LADDER.iter().chain(&OTHERS).chain(PLAIN.iter().filter(|x| !x.contains("-last"))) {
+                let what = format!("{} {method}", case.name);
+                let (mut e, _) = engine(&case, method);
+                let (before, again) = (e.work[level].rows[HISTORY], entered_again(&mut e, &m)[level]);
+                // At level 3 more of them may be one, with the models inside.
+                assert!(if e.rules.merge { again[0] > 1 && again[1] < n && again[1] == again[2] } else { again == [0, 0, n] }, "{what}: two models are one: {again:?}");
+                e.restart(Forget::Everything);
+                assert_eq!((before, e.work[level].rows[HISTORY]), (0, 0));
+                e.enter(&m, &mut FxHashMap::default()).unwrap();
+                assert_eq!([e.work[level].rows[HISTORY], e.work[level].scaled / 2, e.work[level].equal], again, "{what}: what it takes to enter the belief");
+                e.restart(Forget::Everything);
+                e.decide(&m, None).0.unwrap();
+                assert_eq!(count_again(&mut e, &m), e.spent, "{what}: products");
+                assert_eq!(finished_again(&mut e, &m), e.work.iter().map(|w| [w.scaled, w.equal]).collect::<Vec<_>>(), "{what}: what it takes to finish beliefs");
+            }
+        }
+        belief::reset();
+    }
+}
+
 /// The tables that our planner keeps for itself, counted a second time from the transitions and observations behind every entry.
 #[test]
 fn tables_of_our_planner_counted_a_second_time() {
