@@ -6,13 +6,12 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
-use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
-use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::super::tree::Onward;
-use super::super::{bits, by_model, distance, joined, quantized, Atom, Error, Item, Mass, Minds, SAME};
+use super::super::{bits, by_model, distance, joined, mark_of, quantized, Atom, Error, Item, Mass, Minds, SAME};
 use super::alike::Alike;
 use super::Meets;
 use crate::num::{argmax, max};
@@ -80,8 +79,8 @@ pub struct Graph {
     pub(super) stories: Vec<Story>,
     /// By steps to go and mass.
     index: FxHashMap<(usize, u64), Vec<u32>>,
-    /// The pairs of a state and a model that have come to histories with one step to go since `let_go`. None with two steps in all: there the models
-    /// after the first are made from this mass.
+    /// The pairs of a state and a model at histories with one step to go. None are counted with two steps in all: there the models after the first are
+    /// made from this mass.
     last: usize,
     stale: BTreeSet<(usize, u32)>,
     /// `Returns::blind` of the last `charge`.
@@ -112,12 +111,6 @@ pub struct Page {
 /// Mass and rows merged here are the same up to this part of `SAME`.
 const CLOSE: f64 = SAME / 2.0;
 
-fn mark_of(atoms: &[Atom]) -> u64 {
-    let mut mark = FxHasher::default();
-    atoms.iter().for_each(|&(s, m, w)| (s, m, quantized(w)).hash(&mut mark));
-    mark.finish()
-}
-
 /// The smallest value over these actions.
 pub(super) fn least(among: u32, value: impl Fn(usize) -> f64) -> f64 {
     bits(among).map(value).fold(f64::INFINITY, |m, v| if v < m { v } else { m })
@@ -130,18 +123,23 @@ pub(super) fn first_best(values: &[f64], even: f64) -> usize {
 }
 
 impl Minds {
-    /// The history with this mass, and the mass.
-    pub(super) fn begin(&mut self, g: &mut Graph, who: (usize, usize), r: usize, mut mass: Vec<Atom>, meets: Meets) -> Result<(u32, f64), Error> {
-        self.allowed()?;
-        let (agent, level) = who;
+    /// Mass of this agent's search at the first states of their kind, joined and scaled to total 1; and its total.
+    pub fn scaled(&mut self, agent: usize, mut mass: Vec<Atom>) -> (Rc<[Atom]>, f64) {
         mass.iter_mut().for_each(|x| x.0 = self.side[agent].first(x.0));
         let total: f64 = mass.iter().map(|x| x.2).sum();
         let mut atoms = joined(mass);
         atoms.iter_mut().for_each(|x| x.2 /= total);
+        (atoms.into(), total)
+    }
+
+    /// The history with `r` steps to go and this mass, as `scaled` returns it.
+    pub(super) fn story_of(&mut self, g: &mut Graph, who: (usize, usize), r: usize, atoms: Rc<[Atom]>, meets: Meets) -> Result<u32, Error> {
+        self.allowed()?;
+        let (agent, level) = who;
         let place = (r, mark_of(&atoms));
         let same = |n: &&u32| distance(&g.stories[**n as usize].atoms, &atoms, (1.0, 1.0)) <= CLOSE;
         if let Some(&n) = g.index.get(&place).and_then(|found| found.iter().find(same)) {
-            return Ok((n, total));
+            return Ok(n);
         }
         let came = by_model(&atoms);
         for &(item, _) in &came {
@@ -153,12 +151,12 @@ impl Minds {
         }
         self.counts.nodes[level] += 1;
         g.last += if r == 1 && self.horizon > 2 { atoms.len() } else { 0 };
-        let mut story = Story::new(r, self.side[agent].n, atoms.into());
+        let mut story = Story::new(r, self.side[agent].n, atoms);
         self.take_in(who, &mut story, came, meets != Meets::Later);
         let n = g.stories.len() as u32;
         g.stories.push(story);
         g.index.entry(place).or_default().push(n);
-        Ok((n, total))
+        Ok(n)
     }
 
     /// The settled part of this mass is added to the settled mass of a history. The rest is its open mass. `apart`: open models are told apart by what is
@@ -331,8 +329,8 @@ impl Minds {
         flat.atoms.into_iter().for_each(|(o, m, s, w)| behind.entry(o).or_default().push((s, m, w)));
         let mut seen: Vec<(u32, u32, f64)> = Vec::new();
         for (o, mass) in behind {
-            let (kid, p) = self.begin(g, who, r - 1, mass, meets)?;
-            seen.push((o, kid, p));
+            let (mass, p) = self.scaled(agent, mass);
+            seen.push((o, self.story_of(g, who, r - 1, mass, meets)?, p));
         }
         for &(o, first, factor) in &alike.others {
             let &(_, kid, p) = seen.iter().find(|x| x.0 == first).expect("the first observation of a kind has mass where another one has");
@@ -662,16 +660,23 @@ impl Graph {
         self.stale.clear();
     }
 
-    /// Once the models at a history with one step to go are solved, its mass serves to find equal histories alone. If more than `most` pairs of a state
-    /// and a model have come to such histories the mass is let go. A later search then makes a history of its own where it would have found one.
+    /// Between two searches: if more than `most` pairs of a state and a model stand at histories with one step to go, these histories are let go. Those
+    /// before them keep their bounds, but nothing has gone on from them any more; a later search that needs more than the bounds lets it go on again.
     pub(super) fn let_go(&mut self, most: usize) {
         if self.last <= most {
             return;
         }
-        let Graph { stories, index, last, .. } = self;
-        index.iter_mut().filter(|x| x.0 .0 == 1).for_each(|x| x.1.retain(|&n| stories[n as usize].unsolved()));
-        stories.iter_mut().filter(|x| x.r == 1 && !x.unsolved()).for_each(|x| x.atoms = Rc::from([]));
-        *last = 0;
+        self.last = 0;
+        self.index.retain(|place, _| place.0 != 1);
+        for story in &mut self.stories {
+            if story.r == 1 {
+                *story = Story::new(1, 0, Rc::from([]));
+            } else if story.r == 2 {
+                story.opened = 0;
+                story.kids.iter_mut().for_each(|x| *x = Vec::new());
+                story.seen.iter_mut().for_each(|x| *x = Vec::new());
+            }
+        }
     }
 
     /// Takes a history out to be read again, without the bounds of its open mass.
@@ -771,7 +776,7 @@ impl Minds {
                 for &(o, kid, p) in &story.seen[a] {
                     let (mut mass, kid) = (behind.remove(&o).unwrap_or_default(), &g.stories[kid as usize]);
                     kid.atoms.iter().for_each(|&(s, x, w)| *mass.entry((s, x)).or_default() -= p * w);
-                    if (!kid.atoms.is_empty() && mass.values().any(|w| far(*w, 0.0))) || kid.r + 1 != story.r {
+                    if mass.values().any(|w| far(*w, 0.0)) || kid.r + 1 != story.r {
                         return wrong(format!("the mass behind action {a} and observation {o} is off by {mass:?}"));
                     }
                     value = (value.0 + self.gamma * p * kid.value().0, value.1 + self.gamma * p * kid.value().1);

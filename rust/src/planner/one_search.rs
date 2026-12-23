@@ -5,9 +5,10 @@
 //! it. The search of a model is the same procedure one level down, and it is shared by all histories at which the model occurs.
 //! Work is counted in products (state, other agent's action, next state, observations); no clock is read unless `--clock` is given.
 
+use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHasher};
 
 use super::rounding_allowance;
 use super::state_tables::Side;
@@ -124,8 +125,8 @@ pub struct Config {
     pub paid: bool,
     /// With `batch`: a pass solves a model at once where it meets it as wide as a batch would have solved it so far.
     pub on_the_way: bool,
-    /// With `batch`: so many pairs of a state and a model may stand where models of level 2 and above have one step to go before their mass is let go
-    /// (`batch::Graph::let_go`).
+    /// With `batch`: so many pairs of a state and a model may stand at histories where models of level 2 and above have one step to go, before these
+    /// histories are let go (`batch::Graph::let_go`).
     pub hold: usize,
     /// With `batch`: what every round found and chose is noted.
     pub record: bool,
@@ -288,6 +289,8 @@ enum Met {
     Belief(u32),
     /// Above: the mass of the items in its belief, and its own steps since the first of them.
     Mass { steps: Vec<(usize, u32)>, mass: Vec<Waiting> },
+    /// Above, with `Config::batch`: its belief.
+    Atoms(Rc<[Atom]>),
 }
 
 /// (own steps since, item, mass over states).
@@ -302,9 +305,9 @@ pub struct Minds {
     pub horizon: usize,
     pub gamma: f64,
     pub items: Vec<Item>,
-    /// Items by content: level 1 by belief of the graph or number in `LevelOne`, above by (agent, level, atoms).
+    /// Items by content: level 1 by belief of the graph or number in `LevelOne`, above by agent, level and `mark_of` their atoms.
     points: [FxHashMap<u32, u32>; 2],
-    trees: FxHashMap<(usize, usize, Box<[(u32, u32, u64)]>), Vec<(u32, Rc<[Atom]>)>>,
+    trees: FxHashMap<(usize, usize, u64), Vec<(u32, Rc<[Atom]>)>>,
     random: [u32; 2],
     /// The item of every nested belief that was read, by the content id of its model. The ids hold until `belief::reset`, which comes only
     /// between two decisions.
@@ -344,6 +347,12 @@ const SAME: f64 = 1e-13;
 
 fn quantized(p: f64) -> u64 {
     (p * 1e11).round() as u64
+}
+
+fn mark_of(atoms: &[Atom]) -> u64 {
+    let mut mark = FxHasher::default();
+    atoms.iter().for_each(|&(s, m, w)| (s, m, quantized(w)).hash(&mut mark));
+    mark.finish()
 }
 
 impl Minds {
@@ -556,22 +565,27 @@ impl Minds {
 
     /// The model of level 2 or above with these atoms, in any order and scale.
     fn tree_item(&mut self, agent: usize, level: usize, atoms: Vec<Atom>) -> Result<u32, Error> {
-        let (flat, mass) = by_item(atoms);
-        let key: Box<[(u32, u32, u64)]> = flat.iter().map(|&(s, m, w)| (s, m, quantized(w))).collect();
-        if let Some(found) = self.trees.get(&(agent, level, key.clone())) {
-            for (item, atoms) in found {
-                if distance(atoms, &flat, (1.0, 1.0)) <= SAME {
-                    return Ok(*item);
-                }
-            }
+        let atoms = if self.config.batch { self.scaled(agent, atoms).0 } else { by_item(atoms).0.into() };
+        self.item_holding(agent, level, atoms)
+    }
+
+    /// The same for atoms that are joined and of total 1.
+    fn item_holding(&mut self, agent: usize, level: usize, atoms: Rc<[Atom]>) -> Result<u32, Error> {
+        let place = (agent, level, mark_of(&atoms));
+        if let Some(found) = self.trees.get(&place).and_then(|found| found.iter().find(|x| distance(&x.1, &atoms, (1.0, 1.0)) <= SAME)) {
+            return Ok(found.0);
         }
-        let item = self.new_tree_item(agent, level, Vec::new(), mass.into_iter().map(|(item, mass)| (NOW, item, mass)).collect())?;
-        self.trees.entry((agent, level, key)).or_default().push((item, flat.into()));
+        let item = if self.config.batch {
+            self.only_met(agent, level, Met::Atoms(atoms.clone()))
+        } else {
+            self.new_tree_item(agent, level, Vec::new(), by_model(&atoms).into_iter().map(|(item, mass)| (NOW, item, mass)).collect())?
+        };
+        self.trees.entry(place).or_default().push((item, atoms));
         Ok(item)
     }
 
     fn new_tree_item(&mut self, agent: usize, level: usize, steps: Vec<(usize, u32)>, mass: Vec<Waiting>) -> Result<u32, Error> {
-        if self.config.batch || self.puts_off(agent) {
+        if self.puts_off(agent) {
             return Ok(self.only_met(agent, level, Met::Mass { steps, mass }));
         }
         let tree = self.plant_at(agent, level, steps, mass)?;

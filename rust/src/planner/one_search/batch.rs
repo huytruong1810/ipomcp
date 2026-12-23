@@ -28,6 +28,7 @@ mod history;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
+use std::rc::Rc;
 
 use rustc_hash::FxHashMap;
 
@@ -249,14 +250,14 @@ impl Minds {
 
     /// The rounds of a search: `one` action proven best, or the whole set of best actions.
     fn in_rounds(&mut self, who: (usize, usize), atoms: Vec<Atom>, one: bool) -> Result<Verdict, Error> {
-        let (mut g, mut run) = (Graph::default(), Run::default());
+        let (mut g, mut run, atoms) = (Graph::default(), Run::default(), self.scaled(who.0, atoms).0);
         // Models of level 0 have nothing to be looked up, a model inside has had its first look (`glance`), and where models are solved only when their
         // mass has to go on the first pass begins with this look.
         let mut first = who.1 == self.batch.top && who.1 > 1 && self.meets() != Meets::Later;
         loop {
             g.new_round();
             let start = self.counts.work();
-            let (root, _) = self.begin(&mut g, who, self.horizon, atoms.clone(), if first { Meets::Later } else { self.meets() })?;
+            let root = self.story_of(&mut g, who, self.horizon, atoms.clone(), if first { Meets::Later } else { self.meets() })?;
             let pass = if std::mem::take(&mut first) { self.first_look(&g, who, root, one) } else { self.pass(&mut g, who, root, one, &mut run)? };
             #[cfg(test)]
             self.batch.passes.push((who, root, g.clone()));
@@ -569,14 +570,19 @@ impl Minds {
             return Ok(n);
         }
         let Item { agent, level, .. } = self.items[x as usize];
-        let Kind::Met(Met::Mass { mass, .. }) = &self.items[x as usize].kind else { unreachable!("a model above level 1 that no other search holds") };
-        let atoms = mass.iter().flat_map(|(_, item, mass)| mass.iter().map(|&(s, w)| (s, *item, w))).collect();
+        let atoms = self.belief(x);
         let mut g = std::mem::take(&mut self.batch.graphs[level]);
-        let found = self.begin(&mut g, (agent, level), self.horizon, atoms, Meets::Later);
+        let found = self.story_of(&mut g, (agent, level), self.horizon, atoms, Meets::Later);
         self.batch.graphs[level] = g;
-        let n = found?.0;
+        let n = found?;
         self.batch.roots.insert(x, n);
         Ok(n)
+    }
+
+    /// The belief of a model above level 1.
+    fn belief(&self, x: u32) -> Rc<[Atom]> {
+        let Kind::Met(Met::Atoms(atoms)) = &self.items[x as usize].kind else { unreachable!("a model above level 1 that no other search holds") };
+        atoms.clone()
     }
 
     fn solve_above(&mut self, x: u32) -> Result<(), Error> {
@@ -586,14 +592,14 @@ impl Minds {
         }
         let who = (self.items[x as usize].agent, self.items[x as usize].level);
         let v = if self.config.every_level {
-            let Kind::Met(Met::Mass { mass, .. }) = &self.items[x as usize].kind else { unreachable!("a model above level 1 that no other search holds") };
-            let atoms = mass.iter().flat_map(|(_, item, mass)| mass.iter().map(|&(s, w)| (s, *item, w))).collect();
-            self.in_rounds(who, atoms, false)?
+            self.in_rounds(who, self.belief(x).to_vec(), false)?
         } else {
             let root = self.root_story(x)?;
             let mut g = std::mem::take(&mut self.batch.graphs[who.1]);
             let result = self.whole_set(&mut g, who, root);
-            g.let_go(self.config.hold);
+            if result.is_ok() {
+                g.let_go(self.config.hold);
+            }
             self.batch.graphs[who.1] = g;
             result?
         };
@@ -685,15 +691,15 @@ impl Minds {
             opened = self.go_on_from(&mut g, who, root, action, Meets::Later);
         }
         // Observations that lead to the same history lead to the same model.
-        let mut kids: BTreeMap<u32, (Vec<Atom>, Vec<u32>)> = BTreeMap::new();
+        let mut kids: BTreeMap<u32, (Rc<[Atom]>, Vec<u32>)> = BTreeMap::new();
         for &(o, kid, _) in &g.stories[root as usize].seen[action] {
-            kids.entry(kid).or_insert_with(|| (g.stories[kid as usize].atoms.to_vec(), Vec::new())).1.push(o);
+            kids.entry(kid).or_insert_with(|| (g.stories[kid as usize].atoms.clone(), Vec::new())).1.push(o);
         }
         self.batch.graphs[level] = g;
         opened?;
         for (atoms, observations) in kids.into_values() {
             self.counts.reads[level] += atoms.len() as u64;
-            let next = self.tree_item(agent, level, atoms)?;
+            let next = self.item_holding(agent, level, atoms)?;
             observations.into_iter().for_each(|o| _ = self.items[x as usize].next.insert((action, o), next));
         }
         self.items[x as usize].next.get(&(action, observation)).copied().ok_or_else(|| {

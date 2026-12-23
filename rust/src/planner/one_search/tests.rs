@@ -778,7 +778,7 @@ fn wrong_sums_prove_nothing() {
     std::thread::Builder::new().stack_size(256 << 20).spawn(run).unwrap().join().unwrap();
 }
 
-/// The mass at the last steps of a model's search serves to find equal histories alone: without it the search has the same rounds with the same values.
+/// Without the last steps of earlier searches inside models the decision has the same rounds with the same values.
 #[test]
 fn what_is_let_go_changes_no_answer() {
     let run = || {

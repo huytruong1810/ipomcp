@@ -177,6 +177,7 @@ impl Minds {
         match &self.items[x as usize].kind {
             Kind::Tree(Some(t)) => t.nodes[0].entries.iter().map(|e| e.item).chain(t.past.waiting().map(|late| late.item)).collect(),
             Kind::Met(Met::Mass { mass, .. }) => mass.iter().map(|x| x.1).collect(),
+            Kind::Met(Met::Atoms(atoms)) => atoms.chunk_by(|x, y| x.1 == y.1).map(|x| x[0].1).collect(),
             _ => Vec::new(),
         }
     }
@@ -239,8 +240,8 @@ impl Minds {
         let (may, sure) = (self.items[x as usize].possible, self.sure(x));
         let agent = self.items[x as usize].agent;
         match &mut self.items[x as usize].kind {
-            Kind::Random | Kind::Mind { .. } | Kind::Met(Met::Belief(_)) => unreachable!("nothing is told about this model"),
-            Kind::Met(Met::Mass { .. }) => self.stand_above(x),
+            Kind::Random | Kind::Mind { .. } | Kind::Met(Met::Belief(_) | Met::Mass { .. }) => unreachable!("nothing is told about this model"),
+            Kind::Met(Met::Atoms(_)) => self.stand_above(x),
             &mut Kind::Point { point, .. } => loop {
                 // The intervals in the shared graph only shrink. More has to be opened only where another model's solution has settled this one.
                 let (floor, side, counts) = (&mut self.floor[agent], &mut self.side[agent], &mut self.counts);
@@ -292,8 +293,8 @@ impl Minds {
     fn plan_of(&self, w: &mut Writer, x: u32) -> u32 {
         let item = &self.items[x as usize];
         match &item.kind {
-            Kind::Random | Kind::Mind { .. } | Kind::Met(Met::Belief(_)) => unreachable!("nothing is told about this model"),
-            Kind::Met(Met::Mass { .. }) => self.pieces_behind(w, (item.agent, item.level), &self.batch.graphs[item.level], self.batch.roots[&x]),
+            Kind::Random | Kind::Mind { .. } | Kind::Met(Met::Belief(_) | Met::Mass { .. }) => unreachable!("nothing is told about this model"),
+            Kind::Met(Met::Atoms(_)) => self.pieces_behind(w, (item.agent, item.level), &self.batch.graphs[item.level], self.batch.roots[&x]),
             Kind::Point { point, .. } => self.pieces_below(w, item.agent, *point),
             Kind::Tree(tree) => self.pieces_of(w, tree.as_ref().expect("a model does not occur inside itself")),
         }
