@@ -19,6 +19,8 @@
 //!   `--threshold C`: another choice of the next work, by probability alone. Every part of the density that the plans of the two best actions meet
 //!   with at least the probability p is worked on, until what it does is known or its pieces are less likely than p; then p falls to the largest
 //!   probability of an open part, divided by C. A part that makes no difference to the two plans is passed over; with `--every` it is not.
+//!   `--at-once`: where the weights of aims are unknown, the other agent's problem is solved for all of them at once (`cells/fronts.rs`), and with
+//!   `--vectors K` the last K steps for all beliefs with the same places as well.
 //! - Whole games: `density/whole.rs`.
 //!
 //! "Solved" counts the beliefs at which the other agent's problem was solved, for every first action. No clock is read.
@@ -33,7 +35,7 @@ use rustc_hash::FxHashMap;
 use serde_json::{json, Map, Value as J};
 
 use super::aims::{self, Aims};
-use super::cells::{vertex, Given};
+use super::cells::{vertex, Given, Place};
 use super::tree::Fall;
 use super::{bits, undecided, Atom, Cap, Config, Item, Kind, Minds, Tree};
 use crate::belief::Error;
@@ -332,12 +334,19 @@ impl Points {
     }
 }
 
-/// The item of all models of a family.
-fn whole(minds: &mut Minds, family: &Family) -> Result<u32, Error> {
+/// The item of all models of a family, or of those in `places` alone, each a simplex whose corners are one.
+fn whole(minds: &mut Minds, family: &Family, places: Option<Vec<Vec<f64>>>) -> Result<u32, Error> {
     let (n, k) = (minds.side[1].n, family.corners.len());
     family.corners.iter().for_each(|belief| minds.counts.finished(1, belief.len()));
     let given: Given = family.corners.iter().map(|belief| (minds.floor[1].model(belief.clone(), n), 1.0)).collect();
-    minds.region(1, given, vec![((0..k).map(|c| vertex(k, c)).collect(), 1.0)])
+    let simplices = match places {
+        None => vec![((0..k).map(|c| vertex(k, c)).collect(), 1.0)],
+        Some(places) => {
+            let part = 1.0 / places.len() as f64;
+            places.into_iter().map(|x| (vec![Place::from(x); k], part)).collect()
+        }
+    };
+    minds.region(1, given, simplices)
 }
 
 /// An agent of which nothing is known: every action is possible, now and later, and there is nothing to be worked on.
@@ -352,6 +361,10 @@ pub fn begin(minds: &mut Minds, problem: &Problem, points: Option<Points>) -> Re
     let mut atoms: Vec<Atom> = Vec::new();
     for (f, family) in problem.families.iter().enumerate() {
         match points {
+            Some(points) if minds.config.at_once => {
+                let item = whole(minds, family, Some(points.places(f, family.corners.len())))?;
+                atoms.extend(family.prior.iter().map(|&(s, w)| (s, item, w)));
+            }
             Some(points) => {
                 let places = points.places(f, family.corners.len());
                 for x in &places {
@@ -361,7 +374,7 @@ pub fn begin(minds: &mut Minds, problem: &Problem, points: Option<Points>) -> Re
                 }
             }
             None => {
-                let item = whole(minds, family)?;
+                let item = whole(minds, family, None)?;
                 atoms.extend(family.prior.iter().map(|&(s, w)| (s, item, w)));
             }
         }
@@ -377,7 +390,15 @@ pub fn begin(minds: &mut Minds, problem: &Problem, points: Option<Points>) -> Re
 }
 
 pub fn config(settle: bool) -> Config {
-    Config { shared: true, open_past: true, settle_first: settle, eager: true, last: true, alike: true, ..Config::default() }
+    // The tests of densities ask for the other solver by a name in the environment.
+    let vectors = if cfg!(test) { std::env::var("AT_ONCE").ok().and_then(|x| x.parse().ok()) } else { None };
+    Config { shared: true, open_past: true, settle_first: settle, eager: true, last: true, alike: true, at_once: vectors.is_some(), vectors: vectors.unwrap_or(0), ..Config::default() }
+}
+
+/// The search that the command asks for.
+pub fn asked(args: &Args) -> Config {
+    let config = config(args.has("settle"));
+    Config { at_once: config.at_once || args.has("at-once"), vectors: args.int("vectors", config.vectors as i64) as usize, ..config }
 }
 
 /// Works until an action is proven to lose at most `LOSS`, and returns it with what it can lose (see there). `look` sees every round.
@@ -427,7 +448,7 @@ fn points_of(args: &Args, draw: usize) -> Option<Points> {
 /// One decision and its counts.
 fn row(problem: &Problem, args: &Args, draw: usize) -> Result<Map<String, J>, String> {
     let points = points_of(args, draw);
-    let mut minds = Minds::new(&problem.physics, problem.horizon, GAMMA, config(args.has("settle")));
+    let mut minds = Minds::new(&problem.physics, problem.horizon, GAMMA, asked(args));
     if let Some(limit) = args.get("limit") {
         minds.cap = Cap { products: limit.parse().map_err(|_| format!("bad --limit {limit}"))?, ..Cap::NONE };
     }
@@ -450,7 +471,7 @@ fn row(problem: &Problem, args: &Args, draw: usize) -> Result<Map<String, J>, St
     out.insert("possible_actions".into(), names(tree.verdict.possible));
     let margin = bits(tree.verdict.possible).filter(|&b| b != leader).map(|b| tree.proven[leader * n + b]).fold(f64::INFINITY, crate::num::min);
     out.insert("margin".into(), J::from(margin / minds.reach(&tree).1));
-    out.insert("solved".into(), J::from(minds.floor[1].solved()));
+    out.insert("solved".into(), J::from(minds.floor[1].solved() as u64 + minds.cells[1].fronts.solved));
     // The part whose cells or models are still open: of the mass that has come to a history, and of the mass of the past.
     let waits = |item: u32, mass: &[(u32, f64)]| if minds.items[item as usize].done { 0.0 } else { mass.iter().map(|x| x.1).sum() };
     let open = |h: usize| -> f64 { tree.nodes[h].entries.iter().map(|e| waits(e.item, &e.mass)).sum() };
@@ -485,7 +506,7 @@ fn row(problem: &Problem, args: &Args, draw: usize) -> Result<Map<String, J>, St
         let theirs = |set: u32| bits(set).map(|b| problem.physics.action_name(1, b)).collect::<Vec<_>>();
         let mut maps = Vec::new();
         for family in &problem.families {
-            let item = whole(&mut minds, family).map_err(|e| e.to_string())?;
+            let item = whole(&mut minds, family, None).map_err(|e| e.to_string())?;
             let (simplices, solved) = minds.picture(item);
             let simplices: Vec<J> = simplices.iter().map(|(done, set, corners)| json!([done, theirs(*set), corners.iter().map(|c| c.to_vec()).collect::<Vec<_>>()])).collect();
             let at: Vec<J> = family.prior.iter().map(|x| problem.physics.state_value(x.0).to_json()).collect();
@@ -535,7 +556,8 @@ pub fn main(argv: &[String]) -> Result<(), String> {
             }
             found.insert("problem".into(), J::from(Path::new(path).file_stem().map(|x| x.to_string_lossy().into_owned())));
             let threshold = args.get("threshold").map(|by| format!("threshold {by}{}", if args.has("every") { ", every part" } else { "" }));
-            found.insert("setting".into(), J::from(if args.has("settle") { "settle" } else { threshold.as_deref().unwrap_or("") }));
+            let setting = if args.has("settle") { "settle" } else { threshold.as_deref().unwrap_or("") };
+            found.insert("setting".into(), J::from(if args.has("at-once") { format!("{setting}, all weights at once") } else { setting.into() }));
             found.insert("points".into(), J::from(args.get("points")));
             found.insert("grid".into(), J::from(args.get("grid")));
             found.insert("mean".into(), J::from(args.has("mean")));

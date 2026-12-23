@@ -133,6 +133,10 @@ pub struct Config {
     pub all: bool,
     /// States that lead on in the same way are one (`state_tables::Alike`), from the first step on.
     pub alike: bool,
+    /// Where nobody knows how the other agent weighs its aims: its problem is solved for all weights at once (`cells/fronts.rs`).
+    pub at_once: bool,
+    /// With `at_once`: so many of the last steps are worked out for all beliefs with the same places at once.
+    pub vectors: usize,
 }
 
 impl Default for Config {
@@ -159,6 +163,8 @@ impl Default for Config {
             last: false,
             all: false,
             alike: false,
+            at_once: false,
+            vectors: 0,
         }
     }
 }
@@ -345,7 +351,9 @@ fn quantized(p: f64) -> u64 {
 }
 
 impl Minds {
-    pub fn new(physics: &Rc<dyn Physics>, horizon: usize, gamma: f64, config: Config) -> Minds {
+    pub fn new(physics: &Rc<dyn Physics>, horizon: usize, gamma: f64, mut config: Config) -> Minds {
+        // Only the weights of aims leave the beliefs over physical states as they are.
+        config.at_once &= physics.as_any().is::<aims::Aims>();
         let bounds = [physics.reward_bounds(0), physics.reward_bounds(1)];
         let largest = bounds.map(|b| (0..horizon).fold(0.0, |x, _| 1.0 + gamma * x) * max(b.0.abs(), b.1.abs()));
         // Rounding, and the return that a belief can lose by being merged with its equal, at every step.

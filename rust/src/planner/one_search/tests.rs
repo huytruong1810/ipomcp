@@ -465,6 +465,8 @@ fn settings() -> Vec<Config> {
                 last: false,
                 all: false,
                 alike: k != 1,
+                at_once: false,
+                vectors: 0,
             });
         }
     }

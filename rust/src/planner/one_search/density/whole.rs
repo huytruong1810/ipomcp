@@ -1,7 +1,7 @@
 //! Whole games of an agent i that holds a density over the models of the other one (`density.rs`). It decides at every step with one store, so
 //! that nothing is solved twice, and performs one of its best actions.
 //!
-//! - `ipomcp density games FOLDER --domain NAME --corners K --count N [--from SEED] [--most 8]` plays them, one for each seed. The other agent is
+//! - `ipomcp density games FOLDER --domain NAME --corners K --count N [--from SEED] [--most 8] [--at-once [--vectors K]]` plays them, one for each seed. The other agent is
 //!   drawn from the density and performs one of its best actions, i one of its own against the whole density; if several are best, each is as
 //!   likely as the others. A game goes on until the domain ends it or until so many moves are made. The file holds the moves before the last
 //!   decision, whether the domain ended the game, and the best actions of i at every step (`perhaps_best`: the question was given up).
@@ -26,11 +26,11 @@ pub struct Game {
 }
 
 /// The actions that are as good as `x`, which a search has proven to be best and left with these margins, and those that may be.
-fn as_good(problem: &Problem, x: usize, t: &Tree) -> Result<(Vec<usize>, Vec<usize>), Error> {
+fn as_good(problem: &Problem, x: usize, t: &Tree, base: &Config) -> Result<(Vec<usize>, Vec<usize>), Error> {
     let n = problem.physics.n_actions(0);
     let (mut good, mut open) = (vec![x], Vec::new());
     for b in (0..n).filter(|&b| b != x && t.verdict.possible >> b & 1 == 1 && t.proven[x * n + b] <= 0.0) {
-        let mut all = Minds::new(&problem.physics, problem.horizon, GAMMA, Config { all: true, ..config(false) });
+        let mut all = Minds::new(&problem.physics, problem.horizon, GAMMA, Config { all: true, ..base.clone() });
         all.cap = Cap { products: ASKED, ..Cap::NONE };
         let mut tree = begin(&mut all, problem, None)?;
         match all.difference(&mut tree, x, b, TIE) {
@@ -50,11 +50,11 @@ fn against(minds: &mut Minds, problem: &Problem, points: Points) -> Result<Vec<u
     Ok(bits(tree.verdict.certain).collect())
 }
 
-/// A game of at most so many moves, by the numbers that `rng` draws.
-pub fn played(problem: &mut Problem, most: usize, rng: &mut PyRandom) -> Result<Game, Error> {
+/// A game of at most so many moves, by the numbers that `rng` draws. How the searches work (`base`) changes nothing in it.
+pub fn played(problem: &mut Problem, most: usize, rng: &mut PyRandom, base: &Config) -> Result<Game, Error> {
     let physics = problem.physics.clone();
     let mut single = Minds::new(&physics, problem.horizon, GAMMA, Config::default());
-    let mut own = Minds::new(&physics, problem.horizon, GAMMA, config(false));
+    let mut own = Minds::new(&physics, problem.horizon, GAMMA, base.clone());
     let weights: Vec<f64> = problem.families.iter().map(|f| f.prior.iter().map(|x| x.1).sum()).collect();
     let family = &problem.families[rng.choices(&weights, 1)[0]];
     let mut state = family.prior[rng.choices(&family.prior.iter().map(|x| x.1).collect::<Vec<_>>(), 1)[0]].0;
@@ -66,7 +66,7 @@ pub fn played(problem: &mut Problem, most: usize, rng: &mut PyRandom) -> Result<
         tree.fall = Some(Fall::new(4.0, false));
         let (leader, _, end) = decide(&mut own, &mut tree, |_, _| {});
         end?;
-        let mine = as_good(problem, leader, &tree)?;
+        let mine = as_good(problem, leader, &tree, base)?;
         let a = mine.0[rng.choice(mine.0.len())];
         best.push(mine);
         single.close(model)?;
@@ -102,7 +102,7 @@ pub fn make(args: &Args) -> Result<(), String> {
         let mut problem = Problem { name: name.into(), physics: physics.clone(), horizon, families: families(&*physics, name, corners)?, history: Vec::new(), unknown: 0.0 };
         let mut rng = PyRandom::from_text(&format!("density/games/{name}/{corners}/{horizon}/{seed}"));
         let path = folder.join(format!("g_{name}_k{corners}_h{horizon}_{seed}.json"));
-        match played(&mut problem, most, &mut rng) {
+        match played(&mut problem, most, &mut rng, &asked(args)) {
             Ok(game) => {
                 let mut json = to_json(&Problem { history: game.history, ..problem });
                 json["ended"] = J::from(game.ended);
@@ -120,11 +120,11 @@ pub fn make(args: &Args) -> Result<(), String> {
 /// `density FILE --game`: the whole game with one store.
 pub fn row(problem: Problem, args: &Args, points: Option<Points>) -> Result<Map<String, J>, String> {
     let physics = problem.physics.clone();
-    let mut minds = Minds::new(&physics, problem.horizon, GAMMA, config(args.has("settle")));
+    let mut minds = Minds::new(&physics, problem.horizon, GAMMA, asked(args));
     if let Some(limit) = args.get("limit") {
         minds.cap = Cap { products: limit.parse().map_err(|_| format!("bad --limit {limit}"))?, ..Cap::NONE };
     }
-    let mut sets = Minds::new(&physics, problem.horizon, GAMMA, config(false));
+    let mut sets = Minds::new(&physics, problem.horizon, GAMMA, Config { settle_first: false, ..asked(args) });
     let (history, mut now, mut game) = (problem.history.clone(), problem, Vec::new());
     for steps in 0..=history.len() {
         now.history = history[..steps].to_vec();
@@ -135,9 +135,11 @@ pub fn row(problem: Problem, args: &Args, points: Option<Points>) -> Result<Map<
         if !impossible {
             end.map_err(|e| format!("after {steps} steps: {e}"))?;
         }
-        let c = &minds.counts;
-        let mut step = json!({"returned_action": physics.action_name(0, leader), "proven": loss <= LOSS, "solved": minds.floor[1].solved(),
-                              "everything": c.all() + minds.table_counts().iter().sum::<u64>(), "scaled": c.scaled.iter().sum::<u64>(), "equal": c.equal.iter().sum::<u64>()});
+        let (c, tables) = (&minds.counts, minds.table_counts());
+        let of = |level: usize| [&c.rows, &c.updates, &c.vectors, &c.lookups, &c.plans, &c.asked, &c.reads, &c.scaled, &c.equal, &c.added].iter().map(|x| x[level]).sum::<u64>();
+        let mut step = json!({"returned_action": physics.action_name(0, leader), "proven": loss <= LOSS, "solved": minds.floor[1].solved() as u64 + minds.cells[1].fronts.solved,
+                              "everything": c.all() + tables.iter().sum::<u64>(), "scaled": c.scaled.iter().sum::<u64>(), "equal": c.equal.iter().sum::<u64>(),
+                              "levels": (1..5).map(of).collect::<Vec<u64>>(), "tables": tables.to_vec()});
         if impossible {
             step["returned_action"] = J::Null;
             step["impossible"] = J::from(true);

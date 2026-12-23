@@ -33,7 +33,10 @@ use std::rc::Rc;
 
 use rustc_hash::FxHashMap;
 
+mod fronts;
+
 use super::floor::normalized;
+use fronts::{Front, Fronts};
 use super::{bits, quantized, undecided, Item, Kind, Minds, Verdict, SAME};
 use crate::belief::Error;
 use crate::num::{argmax, argmin, max, min};
@@ -81,6 +84,8 @@ struct Spot {
     up: Vec<f64>,
     best: usize,
     reach: f64,
+    /// With `Config::at_once`: the return of every plan of the front.
+    values: Vec<f64>,
 }
 
 /// All models between some corners.
@@ -183,6 +188,9 @@ pub struct Cells {
     index: FxHashMap<Box<[u64]>, Vec<(Vec<f64>, u32)>>,
     /// The items that stand for many others where one step is left, by the state of the open ones and the possible actions (`tree/last.rs`).
     pub sets: FxHashMap<(Option<u32>, u32), u32>,
+    /// With `Config::at_once`: what was worked out for all weights, and by chart its front and when it was made (`now`).
+    pub fronts: Fronts,
+    fronted: FxHashMap<usize, (Rc<Front>, u64)>,
     /// Cells that were closed, and simplices that were cut.
     pub closed: u64,
     pub cuts: u64,
@@ -440,7 +448,7 @@ impl Minds {
         for cell in &cells.cells {
             for c in cell.simplices.iter().flat_map(|x| &x.corners).filter(|c| c.weight > 0.0) {
                 let spot = c.spot.borrow();
-                if spot.seen == 0 {
+                if spot.seen == 0 || !spot.values.is_empty() {
                     continue;
                 }
                 let tile = &cells.charts[cell.chart][spot.tile];
@@ -476,6 +484,9 @@ impl Minds {
             return Ok(at.1);
         }
         let (possible, chart) = ((1 << self.side[agent].n) - 1, self.chart(agent, &given));
+        if self.config.at_once && self.config.settle_first && !self.cells[agent].fronted.contains_key(&chart) {
+            self.front_of(agent, chart);
+        }
         // Simplices with a common corner share what is known there.
         let mut made: FxHashMap<*const f64, Rc<Corner>> = FxHashMap::default();
         let whole = |(places, volume): (Vec<Place>, f64)| {
@@ -498,7 +509,7 @@ impl Minds {
         // The corners of the first tile are the given beliefs that are possible.
         let parts = given.iter().zip(position.iter()).filter(|x| x.0.1 > 0.0).map(|x| *x.1).collect();
         let (up, slip) = (vec![f64::INFINITY; self.side[agent].n], f64::NAN);
-        Rc::new(Corner { place, weight, spot: RefCell::new(Spot { position, tile: 0, parts, slip, seen: 0, up, best: 0, reach: f64::NEG_INFINITY }) })
+        Rc::new(Corner { place, weight, spot: RefCell::new(Spot { position, tile: 0, parts, slip, seen: 0, up, best: 0, reach: f64::NEG_INFINITY, values: Vec::new() }) })
     }
 
     fn cell_item(&mut self, agent: usize, simplices: Vec<Simplex>, given: Given, chart: usize, v: Verdict) -> u32 {
@@ -514,6 +525,9 @@ impl Minds {
 
     /// The tiles in which the corners of these simplices lie.
     fn tiles_of(&self, agent: usize, chart: usize, simplices: &[Simplex]) -> Vec<usize> {
+        if self.cells[agent].fronted.contains_key(&chart) {
+            return Vec::new();
+        }
         let mut tiles: Vec<usize> = simplices.iter().flat_map(|x| &x.corners).filter(|c| c.weight > 0.0).map(|c| c.spot.borrow().tile).collect();
         tiles.sort_unstable();
         tiles.dedup();
@@ -568,6 +582,12 @@ impl Minds {
         if self.too_small(x) {
             return Err(undecided());
         }
+        let chart = self.cells[agent].cells[id].chart;
+        if self.config.at_once && !self.cells[agent].fronted.contains_key(&chart) {
+            self.front_of(agent, chart);
+            self.judge(x, true);
+            return Ok(());
+        }
         let simplices = &mut self.cells[agent].cells[id].simplices;
         self.counts.reads[1] += simplices.len() as u64;
         let widest = argmax(simplices.iter().map(|s| s.volume)).unwrap();
@@ -583,7 +603,9 @@ impl Minds {
                 corner
             }
         };
-        if let Some(belief) = self.telling(agent, id, &corner) {
+        if self.config.at_once {
+            // All is known at the new corner.
+        } else if let Some(belief) = self.telling(agent, id, &corner) {
             if !self.cells[agent].known[&belief].solved {
                 let (side, counts) = (&mut self.side[agent], &mut self.counts);
                 let k = self.floor[agent].solve(side, counts, &self.config, self.narrow[agent], belief);
@@ -616,6 +638,10 @@ impl Minds {
     /// Whether a tile in which a corner of a cell lies has changed since the cell was judged. The tiles learn first what has been solved since.
     fn stale(&mut self, agent: usize, id: usize) -> bool {
         let Cell { chart, judged, .. } = self.cells[agent].cells[id];
+        if let Some(front) = self.cells[agent].fronted.get(&chart) {
+            self.counts.reads[1] += 1;
+            return judged < front.1;
+        }
         let tiles = std::mem::take(&mut self.cells[agent].cells[id].tiles);
         self.counts.reads[1] += 1 + tiles.len() as u64;
         let changed = tiles.iter().fold(judged == 0, |changed, &tile| {
@@ -706,8 +732,9 @@ impl Minds {
             return Next::Open;
         }
         x.seen = self.cells[agent].now;
-        let tiles: Vec<&Tile> = spots.iter().map(|s| &self.cells[agent].charts[chart][s.tile]).collect();
-        if spots.iter().all(|s| s.tile == spots[0].tile) {
+        let front = self.cells[agent].fronted.get(&chart).map(|x| x.0.clone());
+        let tiles: Vec<&Tile> = spots.iter().filter(|_| front.is_none()).map(|s| &self.cells[agent].charts[chart][s.tile]).collect();
+        if !tiles.is_empty() && spots.iter().all(|s| s.tile == spots[0].tile) {
             x.possible &= tiles[0].possible;
             assert!(x.possible != 0, "An action is always left");
             if x.possible.count_ones() == 1 {
@@ -715,7 +742,8 @@ impl Minds {
             }
         }
         // The plans that matter around the corners.
-        let mut plans: Vec<usize> = spots.iter().map(|s| s.best).chain(tiles.iter().flat_map(|t| t.lead.iter().copied())).collect();
+        let level_with_best = |s: &Ref<Spot>| (0..s.values.len()).filter(|&p| s.values[p] >= s.reach - near).collect::<Vec<usize>>();
+        let mut plans: Vec<usize> = spots.iter().map(|s| s.best).chain(tiles.iter().flat_map(|t| t.lead.iter().copied())).chain(spots.iter().flat_map(level_with_best)).collect();
         plans.sort_unstable();
         plans.dedup();
         let around: Vec<Vec<u32>> = tiles.iter().map(|t| t.corners.iter().map(|c| c.0).collect()).collect();
@@ -723,7 +751,7 @@ impl Minds {
             let one = |&p: &usize| if p == s.best { s.reach } else { s.mixed(around.iter().map(|&b| self.plan_at(agent, p, b))) - s.slip };
             plans.iter().map(one).collect::<Vec<f64>>()
         };
-        let returns: Vec<Vec<f64>> = spots.iter().zip(&around).map(returned).collect();
+        let returns: Vec<Vec<f64>> = if front.is_some() { spots.iter().map(|s| plans.iter().map(|&p| s.values[p]).collect()).collect() } else { spots.iter().zip(&around).map(returned).collect() };
         self.counts.asked[1] += ((plans.len() - 1) * around.iter().map(|a| a.len() + 1).sum::<usize>()) as u64;
         let mut read = 0;
         let up: Vec<&[f64]> = spots.iter().map(|s| &s.up[..]).collect();
@@ -765,7 +793,7 @@ impl Minds {
         let top: Vec<f64> = up.iter().map(|up| bits(possible).fold(f64::NEG_INFINITY, |m, y| max(m, up[y]))).collect();
         // The largest upper value at each corner, which plan reaches it everywhere, and what lies between it and the best plan there.
         self.counts.reads[1] += (live.len() * (possible.count_ones() as usize + 2 * plans.len() + 2)) as u64;
-        let first = |p: usize| self.cells[agent].plans[plans[p]].1;
+        let first = |p: usize| front.as_ref().map_or_else(|| self.cells[agent].plans[plans[p]].1, |f| f.plans[plans[p]].0);
         let everywhere = |y: usize| (0..plans.len()).any(|p| first(p) == y && corners.clone().all(|k| returns[k][p] >= top[k] - near));
         if possible.count_ones() == 1 || bits(possible).all(everywhere) {
             return Next::Closed;
@@ -823,6 +851,20 @@ impl Minds {
     /// What is known at a corner of a cell comes up to date with its tile.
     fn read(&mut self, agent: usize, chart: usize, corner: &Corner, latest: bool) {
         let spot = &mut *corner.spot.borrow_mut();
+        if let Some((front, since)) = self.cells[agent].fronted.get(&chart) {
+            self.counts.reads[1] += 1;
+            if spot.seen < *since {
+                spot.seen = *since;
+                spot.values = front.plans.iter().map(|p| p.1.iter().zip(spot.position.iter()).map(|(v, x)| v * x).sum()).collect();
+                spot.up.fill(f64::NEG_INFINITY);
+                front.plans.iter().zip(&spot.values).for_each(|(p, &v)| spot.up[p.0] = max(spot.up[p.0], v));
+                spot.best = argmax(spot.values.iter().copied()).expect("a plan");
+                spot.reach = spot.values[spot.best];
+                self.counts.asked[1] += (front.plans.len() * spot.position.len()) as u64;
+                self.counts.reads[1] += front.plans.len() as u64;
+            }
+            return;
+        }
         let tiles = &self.cells[agent].charts[chart];
         let mut products = spot.descend(tiles);
         if spot.slip.is_nan() {
@@ -960,7 +1002,9 @@ impl Minds {
             self.cells[agent].plans = (0..self.side[agent].n).map(|y| (None, y)).collect();
         }
         let corners: Vec<(u32, Place)> = given.iter().enumerate().filter(|x| x.1.1 > 0.0).map(|(k, g)| (g.0, vertex(given.len(), k))).collect();
-        corners.iter().for_each(|c| self.know_at(agent, c.0));
+        if !(self.config.at_once && self.config.settle_first) {
+            corners.iter().for_each(|c| self.know_at(agent, c.0));
+        }
         let cells = &mut self.cells[agent];
         cells.charts.push(vec![Tile::new(corners, 1.0)]);
         cells.chart_of.insert(key, cells.charts.len() - 1);
@@ -1116,7 +1160,11 @@ impl Minds {
         let Cell { simplices, given, .. } = &self.cells[agent].cells[id];
         let simplices: Vec<(Vec<Place>, f64)> = simplices.iter().map(|x| (x.corners.iter().map(|c| c.place.clone()).collect(), x.volume)).collect();
         let given = given.clone();
-        let after: Vec<Option<After>> = given.iter().map(|g| (g.1 > 0.0).then(|| self.after(agent, g.0, action))).collect();
+        let after: Vec<Option<After>> = if self.config.at_once {
+            self.after_with_aims(agent, &given, action)
+        } else {
+            given.iter().map(|g| (g.1 > 0.0).then(|| self.after(agent, g.0, action))).collect()
+        };
         let mut seen: Vec<u32> = after.iter().flatten().flat_map(|a| a.iter().map(|x| x.0)).collect();
         seen.sort_unstable();
         seen.dedup();
