@@ -260,6 +260,8 @@ pub struct Joined {
 
 type Compared = (usize, Vec<(usize, f64)>, (f64, f64));
 
+type Ahead = (Rc<[f64]>, Rc<[f64]>);
+
 /// The first of the largest values, up to rounding, and rather one that is opened: which of two equal actions is taken does not depend on the order in
 /// which numbers were added.
 fn first_of(values: &[f64], near: f64, opened: impl Fn(usize) -> bool) -> usize {
@@ -272,8 +274,11 @@ fn scaled(mass: &[(u32, f64)], share: f64) -> Mass {
     mass.iter().map(|&(s, w)| (s, w * share)).collect()
 }
 
-fn joined(mass: &mut Mass, more: Mass) {
+/// Joins two masses. How many numbers were added to one another.
+fn joined(mass: &mut Mass, more: Mass) -> u64 {
+    let apart = mass.len() + more.len();
     more.into_iter().for_each(|(s, w)| add_to(mass, s, w));
+    2 * (apart - mass.len()) as u64
 }
 
 impl Joined {
@@ -338,11 +343,13 @@ impl Joined {
             return parts.iter().try_for_each(|&(part, share)| self.place(minds, step, part, scaled(&mass, share)));
         }
         if step == self.steps.len() {
-            joined(self.now.entry(item).or_default(), mass);
+            minds.counts.added[TOP] += joined(self.now.entry(item).or_default(), mass);
             return Ok(());
         }
+        // Is it solved?
+        minds.counts.reads[TOP] += 1;
         if !minds.items[item as usize].done {
-            joined(self.late.entry((step, item)).or_default(), mass);
+            minds.counts.added[TOP] += joined(self.late.entry((step, item)).or_default(), mass);
             return Ok(());
         }
         let (a, o) = self.steps[step];
@@ -379,6 +386,7 @@ impl Joined {
     /// Items of the belief that were solved: their mass goes on, or to their parts.
     fn place_again(&mut self, minds: &mut Minds) -> Result<(), Error> {
         let from = Self::own_count(minds);
+        minds.counts.reads[TOP] += (self.late.len() + self.now.len()) as u64;
         let solved = |x: u32| minds.items[x as usize].done || minds.items[x as usize].parts.is_some();
         let late: Vec<(usize, u32)> = self.late.keys().copied().filter(|k| solved(k.1)).collect();
         let now: Vec<u32> = self.now.keys().copied().filter(|&x| minds.items[x as usize].parts.is_some()).collect();
@@ -437,6 +445,7 @@ impl Joined {
             bits(possible).for_each(|b| rows[b] = (rows[b].0 + w * since[b].0, rows[b].1 + w * since[b].1));
         }
         minds.counts.lookups[TOP] += 2 * mass.len() as u64 * possible.count_ones() as u64;
+        minds.counts.reads[TOP] += 2 * possible.count_ones() as u64;
         bits(possible).fold((f64::INFINITY, 0.0), |(l, m), b| (min(l, rows[b].0), max(m, rows[b].1)))
     }
 
@@ -612,19 +621,21 @@ impl Joined {
         self.known.clear();
         self.news.clear();
         self.now_at = 0;
-        let mut mass: BTreeMap<u32, Mix> = BTreeMap::new();
+        let (mut mass, mut open): (BTreeMap<u32, Mix>, FxHashMap<(u32, u32), u64>) = Default::default();
+        minds.counts.reads[TOP] += self.now.len() as u64;
         for (&x, at) in &self.now {
             for &(s, w) in at {
                 let mix = mass.entry(s).or_default();
                 if minds.items[x as usize].done {
                     add_to(&mut mix.going, x, w);
                 } else {
-                    let (before, possible) = (mix.open.len(), minds.items[x as usize].possible);
+                    let possible = minds.items[x as usize].possible;
                     add_to(&mut mix.open, possible, w);
-                    minds.counts.added[TOP] += (mix.open.len() == before) as u64;
+                    *open.entry((s, possible)).or_default() += 1;
                 }
             }
         }
+        minds.counts.added[TOP] += open.values().filter(|n| **n > 1).sum::<u64>();
         self.node(minds, minds.horizon, Vec::new(), mass.into_iter().collect());
         let mut todo = vec![0];
         while let Some(n) = todo.pop() {
@@ -644,15 +655,16 @@ impl Joined {
         let mut acts = vec![Own::default(); own];
         let ends = if r == 1 { 1 } else { 2 };
         for (s, mix) in &mass {
-            let (mut played, mut entries) = (vec![0.0; others], mix.acts.len());
+            let (mut played, mut entries, mut shared) = (vec![0.0; others], mix.acts.len(), false);
             mix.acts.iter().for_each(|x| played[x.action] += x.weight);
             for &(x, w) in &mix.going {
                 let possible = minds.items[x as usize].possible;
                 bits(possible).for_each(|b| played[b] += w / possible.count_ones() as f64);
                 entries += possible.count_ones() as usize;
+                shared |= possible.count_ones() > 1;
             }
             let met = played.iter().filter(|w| **w > 0.0).count();
-            minds.counts.added[TOP] += if entries > met { entries as u64 } else { 0 };
+            minds.counts.added[TOP] += if entries > met || shared { entries as u64 } else { 0 };
             {
                 let pair = minds.side[ME].pair(r, *s);
                 for ((b, w), a) in played.iter().enumerate().filter(|x| *x.1 > 0.0).flat_map(|x| (0..own).map(move |a| (x, a))) {
@@ -719,6 +731,7 @@ impl Joined {
                         minds.counts.added[TOP] += if next.other.len() > after.len() + open.len() { next.other.len() as u64 } else { 0 };
                         let mut parts = Vec::new();
                         after.iter().for_each(|&(y, p)| parts_of(minds, y, p, &mut parts));
+                        minds.counts.reads[TOP] += parts.len() as u64;
                         let (going, left): (Vec<(u32, f64)>, Vec<(u32, f64)>) = parts.into_iter().partition(|y| minds.items[y.0 as usize].done);
                         left.iter().for_each(|&(y, p)| add_to(&mut open, minds.items[y as usize].possible, p));
                         minds.counts.added[TOP] += if left.len() > open.len() { left.len() as u64 } else { 0 };
@@ -810,6 +823,7 @@ impl Joined {
             let opened = |a: usize| node.acts[a].opened;
             (node.act_lo, node.act_up) = (first_of(&node.lo, near, opened), first_of(&node.up, near, opened));
             minds.counts.reads[TOP] += 2 * self.own as u64;
+            minds.counts.reads[TOP] += node.above.len() as u64;
             for (above, a) in node.above.clone() {
                 let above_node = &mut self.nodes[above as usize];
                 above_node.dirty |= 1 << a;
@@ -897,6 +911,7 @@ impl Joined {
         }
         let (mut x, kids) = (act.reward, act.kids.clone());
         minds.counts.vectors[TOP] += kids.len() as u64;
+        minds.counts.added[TOP] += 1;
         for (_, kid, p) in kids {
             x += minds.gamma * p * self.low_at(minds, kid);
         }
@@ -933,6 +948,10 @@ impl Joined {
         let lower = self.went_low(minds, 0, x);
         let mut margins: Vec<f64> = rivals.iter().map(|&y| lower - self.went_high(minds, y)).collect();
         minds.counts.added[TOP] += 2 * rivals.len() as u64;
+        for act in rivals.iter().map(|&y| &self.nodes[0].acts[y]).filter(|act| act.opened) {
+            minds.counts.vectors[TOP] += act.kids.len() as u64;
+            minds.counts.added[TOP] += 1;
+        }
         // What waits at the decision plays one action, the same in all its states and against both.
         let open: Vec<(u32, Mass)> = self.now.iter().map(|z| (&minds.items[*z.0 as usize], z.1)).filter(|z| !z.0.done).map(|z| (z.0.possible, z.1.clone())).collect();
         for (possible, mass) in &open {
@@ -947,6 +966,7 @@ impl Joined {
             let of = possible.count_ones() as usize;
             minds.counts.lookups[TOP] += (mass.len() * of * (1 + rivals.len())) as u64;
             minds.counts.reads[TOP] += (of * rivals.len()) as u64;
+            minds.counts.added[TOP] += rivals.len() as u64;
             margins.iter_mut().zip(rows.chunks_exact(others)).for_each(|(m, row)| *m += bits(*possible).map(|b| row[b]).fold(f64::INFINITY, min));
         }
         let arrived: f64 = self.now.values().flatten().map(|x| x.1).sum();
@@ -955,18 +975,19 @@ impl Joined {
         let from = Self::own_count(minds);
         let (mut least, mut most) = (arrived, arrived);
         let late: Vec<(usize, u32, Mass)> = self.late.iter().map(|x| (x.0.0, minds.items[x.0.1 as usize].possible, x.1.clone())).collect();
-        let mut ahead: FxHashMap<(usize, u32), Rc<[f64]>> = FxHashMap::default();
+        let mut ahead: FxHashMap<(usize, u32), Ahead> = FxHashMap::default();
         for (step, possible, mass) in &late {
             let chance = self.chance(minds, *step, *possible, mass);
             (least, most) = (least + chance.0, most + chance.1);
             let mut rows = vec![0.0; rivals.len() * others];
             for &(s, w) in mass {
-                let row = self.ahead(minds, *step, s, x, &rivals, &mut ahead);
+                let row = self.ahead(minds, *step, s, x, &rivals, &mut ahead).0;
                 rows.iter_mut().zip(row.iter()).for_each(|(v, d)| *v += w * d);
             }
             let of = possible.count_ones() as usize * rivals.len();
             minds.counts.lookups[TOP] += (mass.len() * of) as u64;
             minds.counts.reads[TOP] += of as u64;
+            minds.counts.added[TOP] += 2 + rivals.len() as u64;
             margins.iter_mut().zip(rows.chunks_exact(others)).for_each(|(m, row)| *m += bits(*possible).map(|b| row[b]).fold(f64::INFINITY, min));
         }
         self.book(minds, from, 7);
@@ -990,10 +1011,11 @@ impl Joined {
         (if short > 0.0 { short / least / minds.largest[ME] } else { 0.0 }, margins[k].0)
     }
 
-    /// From state `s` at a step of the past: by rival and by what the other did then, the lower end of the lead of `x` now, times the probability of what agent i has seen since.
-    fn ahead(&mut self, minds: &mut Minds, step: usize, s: u32, x: usize, rivals: &[usize], known: &mut FxHashMap<(usize, u32), Rc<[f64]>>) -> Rc<[f64]> {
-        if let Some(row) = known.get(&(step, s)) {
-            return row.clone();
+    /// From state `s` at a step of the past: by rival and by what the other did then, the lower end of the lead of `x` now, times the probability of what agent i has
+    /// seen since; and by rival the least of them.
+    fn ahead(&mut self, minds: &mut Minds, step: usize, s: u32, x: usize, rivals: &[usize], known: &mut FxHashMap<(usize, u32), Ahead>) -> Ahead {
+        if let Some(ahead) = known.get(&(step, s)) {
+            return ahead.clone();
         }
         let others = self.others;
         let mut rows = vec![0.0; rivals.len() * others];
@@ -1007,18 +1029,17 @@ impl Joined {
         } else {
             for b in 0..others {
                 for &(to, p) in self.law(minds, step, s, b).iter() {
-                    let later = self.ahead(minds, step + 1, to, x, rivals, known);
-                    for (k, row) in later.chunks_exact(others).enumerate() {
-                        rows[k * others + b] += p * row.iter().copied().fold(f64::INFINITY, min);
-                    }
+                    let least = self.ahead(minds, step + 1, to, x, rivals, known).1;
+                    least.iter().enumerate().for_each(|(k, v)| rows[k * others + b] += p * v);
                     minds.counts.vectors[TOP] += rivals.len() as u64;
                 }
             }
-            minds.counts.reads[TOP] += rows.len() as u64;
         }
-        let rows: Rc<[f64]> = rows.into();
-        known.insert((step, s), rows.clone());
-        rows
+        minds.counts.reads[TOP] += rows.len() as u64;
+        let least = rows.chunks_exact(others).map(|row| row.iter().copied().fold(f64::INFINITY, min)).collect();
+        let ahead: Ahead = (rows.into(), least);
+        known.insert((step, s), ahead.clone());
+        ahead
     }
 
     // ------------------------------------------------------------ open models by name
@@ -1034,7 +1055,7 @@ impl Joined {
         while let Some((n, weight)) = todo.pop() {
             let (node, a) = (&self.nodes[n as usize], self.planned(n, first));
             let act = &node.acts[a];
-            minds.counts.reads[TOP] += 1 + act.kids.len() as u64;
+            minds.counts.reads[TOP] += 1 + if act.opened { 2 * act.kids.len() as u64 } else { 3 };
             if act.opened {
                 todo.extend(act.kids.iter().map(|&(_, kid, p)| (kid, weight * minds.gamma * p)));
             } else if node.r > 1 && weight * (act.settled.1 - act.settled.0) > narrow {
@@ -1144,11 +1165,13 @@ impl Joined {
             }
             for (model, mass) in behind {
                 if fresh.contains(&model) {
+                    minds.counts.added[TOP] += if mass.len() > 1 { mass.len() as u64 } else { 0 };
                     self.grown = max(self.grown, mass.values().sum());
                 }
                 let mut parts = Vec::new();
                 parts_of(minds, model, 1.0, &mut parts);
                 minds.counts.added[TOP] += if parts.len() > 1 { (parts.len() * mass.len()) as u64 } else { 0 };
+                minds.counts.reads[TOP] += parts.len() as u64;
                 for (part, share) in parts {
                     let places: Places = mass.iter().map(|(&(n, s), w)| (n, s, w * share)).collect();
                     if minds.items[part as usize].done {
@@ -1172,7 +1195,9 @@ impl Joined {
                         }
                         if !sum.is_empty() {
                             let met = walk.met.entry(part).or_default();
-                            minds.counts.added[TOP] += if met.0 > 0.0 { sum.len() as u64 } else { in_a_sum(&sum) };
+                            minds.counts.added[TOP] += if met.0 > 0.0 { 1 + sum.len() as u64 } else { in_a_sum(&sum) };
+                            // Is it the likeliest one now?
+                            minds.counts.reads[TOP] += 1;
                             *met = (met.0 + sum.iter().sum::<f64>(), met.1.max(most));
                         }
                     }
@@ -1218,6 +1243,7 @@ impl Joined {
         }
         let late: Vec<((usize, u32), Mass)> = self.late.iter().filter(|z| !minds.too_small(z.0.1)).map(|z| (*z.0, z.1.clone())).collect();
         for ((step, z), mass) in late {
+            minds.counts.added[TOP] += 1;
             *both.entry(z).or_default() += self.chance(minds, step, minds.items[z as usize].possible, &mass).1;
         }
         let mut walks = [self.walk(minds, x), self.walk(minds, y)];
@@ -1247,7 +1273,7 @@ impl Joined {
         if self.grown >= least {
             return Ok(Found::More);
         }
-        minds.counts.reads[TOP] += walks.iter().map(|x| x.met.len() as u64).sum::<u64>();
+        minds.counts.reads[TOP] += both.len() as u64 + walks.iter().map(|x| x.met.len() as u64).sum::<u64>();
         let [of_leader, of_rival] = &walks;
         let mut likely = Self::likely(of_leader, &both, least);
         if likely.is_empty() || !self.shape.leader_first {
