@@ -2,7 +2,7 @@
 //! `KNOWN_BELIEFS=LIST cargo test --release` also looks every belief up in the list of beliefs that may not be used.
 //! The long run: `cargo test --release two_thousand -- --ignored`, in parts with `PART=1/4`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use indexmap::IndexMap;
 
@@ -1395,12 +1395,14 @@ fn own_observations_that_tell_the_same_are_one() {
         for case in cases(name, &physics, level, horizon, steps_before, 2) {
             for method in ["bb", "bb-early", "s2", "s5", "hsvi", "hsvi-early", "s3-early", "s3-early-last1"] {
                 let what = format!("{} {method}", case.name);
-                let (rules, (mut e, m)) = (Rules::named(method).unwrap(), engine(&case, method));
-                let mut apart = Engine::new(physics.clone(), level, horizon, Rules { alike: false, ..rules }, u64::MAX);
+                let rules = Rules { paying: false, ..Rules::named(method).unwrap() };
+                let [mut e, mut apart] = [true, false].map(|alike| Engine::new(physics.clone(), level, horizon, Rules { alike, ..rules }, u64::MAX));
+                let m = case.model.clone();
                 let ((end, x, rounds), (other, y, its_rounds)) = (e.decide(&m, None), apart.decide(&m, None));
                 assert!(end.is_ok() && other.is_ok());
                 agree(&x, &y, &what);
                 assert!(apart.alike.iter().all(|x| x.made == 0) && !(name.starts_with("pe") && e.alike.iter().any(|x| x.made > 0)), "{what}: looked for with no need");
+                assert_eq!([0, 1].map(|agent| looks_for_the_same(&mut e, agent)), [0, 1].map(|agent| e.alike[agent].made), "{what}: what it takes to find them");
                 let same = rounds == its_rounds && e.work.iter().zip(&apart.work).all(|(x, y)| x.rounds == y.rounds && x.histories == y.histories);
                 searches[!same as usize] += 1;
                 // All work above level 1, with what it takes to find the observations.
@@ -1429,7 +1431,7 @@ fn masses_are_added_up_once() {
         for case in cases(name, &physics, level, horizon, steps_before, 2) {
             for method in ["bb", "bb-early", "s2", "s5", "hsvi", "hsvi-early", "s3-early", "s3-early-last1"] {
                 let what = format!("{} {method}", case.name);
-                let rules = Rules { alike: false, ..Rules::named(method).unwrap() };
+                let rules = Rules { alike: false, paying: false, ..Rules::named(method).unwrap() };
                 let [mut e, mut apart] = [true, false].map(|pooled| Engine::new(physics.clone(), level, horizon, Rules { pooled, ..rules }, u64::MAX));
                 let m = case.model.clone();
                 let ((end, x, rounds), (other, y, its_rounds)) = (e.decide(&m, None), apart.decide(&m, None));
@@ -1456,6 +1458,52 @@ fn masses_are_added_up_once() {
     }
     println!("products behind rewards and observations with the masses and without {saved:?}; decisions with the same search, with another {steps:?}");
     assert!(saved["tiger"][0] < saved["tiger"][1] && saved["uav"][0] < saved["uav"][1] && saved["pe"][0] <= saved["pe"][1] && steps[0] > 4 * steps[1]);
+}
+
+/// An expected reward above level 1 takes a product for each physical state and action of the other agent whose reward is not zero, by the definition of
+/// the rewards, and none for the others. What these are is looked for once for each list of them, a look for every one of the list, and only where
+/// anything pays nothing. Nothing else changes, to the last bit.
+#[test]
+fn rewards_take_only_what_pays() {
+    let mut products = FxHashMap::<&str, [u64; 3]>::default();
+    for (name, level, horizon, steps_before) in [("tiger-joint-v3", 3, 2, 1), ("uav-v2", 2, 3, 1), ("uav-v1", 3, 2, 0), ("uav-v3", 3, 3, 1), ("pe-r5-v1", 2, 4, 2)] {
+        let physics = variants::physics(name).unwrap();
+        for case in cases(name, &physics, level, horizon, steps_before, 2) {
+            for method in ["bb", "bb-early", "s5", "hsvi", "hsvi-early", "hsvi-early-last1", "s3-early-last1"] {
+                let (what, (mut e, m)) = (format!("{} {method}", case.name), engine(&case, method));
+                let mut whole = Engine::new(physics.clone(), level, horizon, Rules { paying: false, ..e.rules }, u64::MAX);
+                let (x, y) = (e.decide(&m, None), whole.decide(&m, None));
+                assert!(x.0.is_ok() && y.0.is_ok());
+                let bits = |q: &[(f64, f64)]| q.iter().map(|x| [x.0.to_bits(), x.1.to_bits()]).collect::<Vec<_>>();
+                assert_eq!((bits(&x.1), x.2), (bits(&y.1), y.2), "{what}: another search");
+                let rest = |e: &Engine| e.work.iter().map(|w| (w.rows[REWARD + 1..].to_vec(), w.lookups, w.bookkeeping.get(), w.histories, w.openings)).collect::<Vec<_>>();
+                assert_eq!(rest(&e), rest(&whole), "{what}: other work");
+                assert_eq!(e.work[1].rows, whole.work[1].rows, "{what}: other work at level 1");
+                let (laws, models): (_, FxHashMap<u32, Rc<Model>>) = (e.laws(), e.known(|m, cid, out| {
+                    out.insert(cid, e.object(m));
+                }));
+                let (mut paying, mut whole_lists, mut looks, mut lists) = (vec![0; level + 1], vec![0; level + 1], [0; 2], FxHashSet::default());
+                for (cid, a) in e.rewards().into_keys().filter(|x| models[&x.0].frame.level > 1) {
+                    let (me, at, all) = (models[&cid].frame.agent, models[&cid].frame.level, held(&models[&cid], &laws));
+                    let n = all.len() as u64;
+                    whole_lists[at] += n;
+                    paying[at] += all.iter().filter(|&&(s, b)| physics.transition(s, joint(me, a, b)).iter().any(|t| t.p > 0.0 && t.r[me] != 0.0)).count() as u64;
+                    if e.steps[me].unpaid && lists.insert((me, a, all)) {
+                        looks[me] += n;
+                    }
+                }
+                for at in 2..=level {
+                    assert_eq!((e.work[at].rows[REWARD], whole.work[at].rows[REWARD]), (paying[at], whole_lists[at]), "{what}: products behind the rewards of level {at}");
+                }
+                assert_eq!([0, 1].map(|k| e.alike[k].made - whole.alike[k].made), looks, "{what}: looks for what pays");
+                let sums = products.entry(name.split('-').next().unwrap()).or_default();
+                *sums = [sums[0] + paying.iter().sum::<u64>(), sums[1] + looks[0] + looks[1], sums[2] + whole_lists.iter().sum::<u64>()];
+            }
+        }
+        belief::reset();
+    }
+    println!("products behind the rewards above level 1, looks for what pays, products with what pays nothing: {products:?}");
+    assert!(["tiger", "pe"].iter().all(|x| products[x][1] == 0 && products[x][0] == products[x][2]) && 2 * (products["uav"][0] + products["uav"][1]) < products["uav"][2]);
 }
 
 /// With `level_one.rs` the search above level 1 is the same and does no more than without it. Its reading is all the work of level 1 and its making a
@@ -1543,6 +1591,67 @@ fn first_alike(e: &Engine, m: &Rc<Model>, a: usize, laws: &FxHashMap<u32, Law>) 
     names.iter().map(|&o| (o, names.iter().copied().take_while(|&x| x != o).find(|&x| alike(x, o)).unwrap_or(o))).collect()
 }
 
+/// The physical states and actions of the other agent that a belief above level 1 holds possible.
+fn held(m: &Model, laws: &FxHashMap<u32, Law>) -> BTreeSet<(u32, usize)> {
+    m.belief.as_ref().unwrap().mass.iter().flat_map(|(s, other, _)| laws[&other.cid].iter().map(|x| (*s, x.0))).collect()
+}
+
+/// What it takes to find the own observations that tell the same, counted a second time: for each list and own action that was asked for every law read
+/// off a transition; for each set of laws every probability compared, two observations law by law until their ratio is another one, and every probability
+/// that is added to another one. Nothing where a next state shows one observation only.
+fn looks_for_the_same(e: &mut Engine, agent: usize) -> u64 {
+    let (laws, asked, names) = (e.laws(), e.firsts(), e.physics.all_observations(agent).len() as u32);
+    let models: FxHashMap<u32, Rc<Model>> = e.known(|m, cid, out| {
+        out.insert(cid, e.object(m));
+    });
+    let (mut lists, mut sets, mut n) = (FxHashSet::default(), FxHashSet::default(), 0);
+    let p = |law: &[(u32, f64)], o: u32| law.iter().find(|x| x.0 == o).map_or(0.0, |x| x.1);
+    let (steps, own) = (&mut e.steps[agent], |cid: u32| models[&cid].frame.agent == agent && models[&cid].frame.level > 1);
+    let several = steps.several;
+    for (cid, a) in asked.into_keys().filter(|x| several && own(x.0)) {
+        let held = held(&models[&cid], &laws);
+        if !lists.insert((a, held.clone())) {
+            continue;
+        }
+        // The laws in the order in which they were first met.
+        let mut met: BTreeMap<usize, Vec<(u32, f64)>> = BTreeMap::new();
+        for (s, b) in held {
+            for k in steps.after(s, a, b).range() {
+                let own = steps.steps[k].own.range();
+                met.insert(own.start, steps.seen[own].to_vec());
+                n += 1;
+            }
+        }
+        if !sets.insert(met.keys().copied().collect::<Vec<_>>()) {
+            continue;
+        }
+        let mut kinds: Vec<Vec<u32>> = Vec::new();
+        for o in (0..names).filter(|&o| met.values().any(|law| p(law, o) > 0.0)) {
+            let same = kinds.iter().position(|kind| {
+                let mut ratio = None;
+                met.values().all(|law| {
+                    n += 1;
+                    let (x, y) = (p(law, kind[0]), p(law, o));
+                    let first = *ratio.get_or_insert(if x > 0.0 { y / x } else { 1.0 });
+                    if x == 0.0 {
+                        ratio = None;
+                    }
+                    (x > 0.0) == (y > 0.0) && (x == 0.0 || (y / x / first - 1.0).abs() < 1e-12)
+                })
+            });
+            match same {
+                Some(k) => kinds[k].push(o),
+                None => kinds.push(vec![o]),
+            }
+        }
+        if kinds.iter().any(|kind| kind.len() > 1) {
+            let added = |law: &Vec<(u32, f64)>, kind: &Vec<u32>| Some(kind.iter().filter(|&&o| p(law, o) > 0.0).count() as u64).filter(|&many| many > 1).unwrap_or(0);
+            n += met.values().map(|law| kinds.iter().map(|kind| added(law, kind)).sum::<u64>()).sum::<u64>();
+        }
+    }
+    n
+}
+
 fn count_again(e: &Engine, start: &Rc<Model>) -> u64 {
     let mut models: FxHashMap<u32, Rc<Model>> = FxHashMap::default();
     let mut open = vec![start.clone()];
@@ -1593,7 +1702,12 @@ fn count_again(e: &Engine, start: &Rc<Model>) -> u64 {
     };
     let pooled = |cid: &u32| e.pooled(models[cid].frame.level);
     let masses = e.paired().iter().map(|cid| pairs(cid).values().filter(|&&n| n > 1).sum::<u64>()).sum::<u64>();
-    let rewards = e.rewards().keys().map(|(cid, a)| if pooled(cid) { pairs(cid).len() as u64 } else { sum(cid, *a, true, &|_, _, _, _| 0) }).sum::<u64>();
+    let pays = |cid: &u32, a: usize, s: u32, b: usize| -> bool {
+        let me = models[cid].frame.agent;
+        !e.rules.paying || e.physics.transition(s, joint(me, a, b)).iter().any(|t| t.p > 0.0 && t.r[me] != 0.0)
+    };
+    let of_pairs = |cid: &u32, a: usize| pairs(cid).keys().filter(|x| pays(cid, a, x.0, x.1)).count() as u64;
+    let rewards = e.rewards().keys().map(|(cid, a)| if pooled(cid) { of_pairs(cid, *a) } else { sum(cid, *a, true, &|_, _, _, _| 0) }).sum::<u64>();
     let known = e.outlooks();
     let outlooks = known.keys().map(|(cid, a)| {
         if !pooled(cid) {

@@ -1,7 +1,10 @@
-//! Own observations that tell the same. If the probabilities of two observations have one ratio wherever a belief can lead, the beliefs after them are
-//! equal; so the two are taken for one, the first of them, with their probabilities added up. What tells the same follows from the own action and from
-//! the physical states and actions of the other agent that the belief holds possible, whatever their masses are. It is found once for each such list,
-//! with a law for every law of observations in which the ones that tell the same are one.
+//! What follows from the own action and from the physical states and actions of the other agent that a belief holds possible, whatever their masses are.
+//! It is found once for each such list.
+//!
+//! - Own observations that tell the same. If the probabilities of two observations have one ratio wherever a belief can lead, the beliefs after them are
+//!   equal; so the two are taken for one, the first of them, with their probabilities added up. Every law of observations gets one in which the ones that
+//!   tell the same are one.
+//! - The pairs of state and action that pay or cost anything. The others have no part in an expected reward.
 
 use rustc_hash::FxHashMap;
 
@@ -17,10 +20,14 @@ pub struct Alike {
     lists: FxHashMap<Box<[(u32, u32)]>, u32>,
     /// By list and own action what the observations tell (`after`), or `NONE`.
     after: Vec<[u32; MOST]>,
+    /// By list and own action a stretch of `places`: which of the list pay or cost anything.
+    paying: Vec<[Run; MOST]>,
+    places: Vec<u32>,
     /// The same by the laws of observations that can be met, whatever leads to them.
     sets: FxHashMap<Box<[u32]>, u32>,
     found: Vec<Found>,
-    /// One for every law read off a transition, every probability compared and every one that is added to another. All of it follows from the physics.
+    /// One for every law read off a transition, every probability compared and every one that is added to another, and one for every pair of a list that
+    /// is looked at for its reward. All of it follows from the physics.
     pub made: u64,
 }
 
@@ -32,15 +39,29 @@ struct Found {
 }
 
 impl Alike {
-    /// The number of a list of (physical state, action of the other agent), whatever their order.
-    pub fn list(&mut self, mut pairs: Vec<(u32, u32)>) -> u32 {
-        pairs.sort_unstable();
-        let new = self.after.len() as u32;
-        let list = *self.lists.entry(pairs.into()).or_insert(new);
-        if list == new {
-            self.after.push([NONE; MOST]);
+    /// The number of the list of physical states and actions of the other agent in `pairs`; `known` keeps it.
+    pub fn list(&mut self, known: &mut u32, pairs: &[(u32, u32, f64)]) -> u32 {
+        if *known == NONE {
+            let new = self.after.len() as u32;
+            *known = *self.lists.entry(pairs.iter().map(|x| (x.0, x.1)).collect()).or_insert(new);
+            if *known == new {
+                self.after.push([NONE; MOST]);
+                self.paying.push([Run::NONE; MOST]);
+            }
         }
-        list
+        *known
+    }
+
+    /// The places in the list of those with a reward other than zero after the own action `a`, rising. Every pair is looked at once.
+    pub fn paying(&mut self, list: u32, a: usize, pairs: &[(u32, u32, f64)], steps: &mut Steps) -> &[u32] {
+        let known = &mut self.paying[list as usize][a];
+        if !known.known() {
+            self.made += pairs.len() as u64;
+            let from = self.places.len();
+            self.places.extend((0..pairs.len()).filter(|&k| !steps.pays(pairs[k].0, a, pairs[k].1 as usize).is_empty()).map(|k| k as u32));
+            *known = Run::new(from, self.places.len());
+        }
+        &self.places[known.range()]
     }
 
     /// What the observations tell after the own action `a`: 0 if no two tell the same, else the number of a `Found`, counted from 1.

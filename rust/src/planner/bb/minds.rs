@@ -90,8 +90,8 @@ pub struct Mind {
     pub list: u32,
     /// At the lowest level its number in `level_one.rs`, if it is asked there.
     pub one: u32,
-    /// Its list in `Level::pairs`, once somebody has asked; the number of its physical states and actions of the other agent in `Alike`, and by own action
-    /// what the observations tell.
+    /// Its list in `Level::pairs`, once somebody has asked; the number of its physical states and actions of the other agent in `Alike`, once that has
+    /// been asked, and by own action what the observations tell.
     pub pairs: Run,
     pub possible: u32,
     pub told: [u32; MOST],
@@ -113,7 +113,7 @@ pub struct Level {
     /// The number of the agent's observations.
     pub observations: usize,
     pub minds: Vec<Mind>,
-    /// (physical state, action of the other agent, mass of both) for each model.
+    /// (physical state, action of the other agent, mass of both) for each model, by state and action.
     pub pairs: Vec<(u32, u32, f64)>,
     /// (observation, probability) and what follows it, for each model and action one after the other.
     pub outlooks: Vec<(u32, f64)>,
@@ -261,6 +261,8 @@ pub struct Steps {
     deep: bool,
     /// Whether any next state so far shows one of several observations. As long as none does, no two observations can tell the same.
     pub several: bool,
+    /// Whether any physical state and actions of both agents so far pay and cost nothing.
+    pub unpaid: bool,
     after: Vec<Run>,
     pay: Vec<Run>,
     pub steps: Vec<Step>,
@@ -282,6 +284,7 @@ impl Steps {
             others: physics.n_actions(1 - me),
             deep,
             several: false,
+            unpaid: false,
             after: Vec::new(),
             pay: Vec::new(),
             steps: Vec::new(),
@@ -342,6 +345,7 @@ impl Steps {
             let (physics, me, from) = (self.physics.clone(), self.me, self.pays.len());
             self.pays.extend(physics.transition(state, super::joint(me, a, b)).iter().map(|t| (t.p, t.r[me])).filter(|x| x.0 != 0.0 && x.1 != 0.0));
             put(&mut self.pay, slot, Run::new(from, self.pays.len()));
+            self.unpaid |= self.pays.len() == from;
         }
         &self.pays[self.pay[slot].range()]
     }

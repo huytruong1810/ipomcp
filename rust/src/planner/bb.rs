@@ -20,7 +20,8 @@
 //!   vectors serve all of them, the last step from vectors; `-last0`, `-last2`, `-last3` in the same way.
 //! - `NAME-plain`: the same where what several products or beliefs above level 1 have in common is worked out again for each: observations of the other
 //!   agent that lead it to one model, the masses of physical state and other agent's action, own observations that tell the same, and physical states
-//!   that lead on in the same way (`Rules::together`, `pooled`, `alike`, `places`).
+//!   that lead on in the same way (`Rules::together`, `pooled`, `alike`, `places`); and where a mass is multiplied by its reward even if that is zero
+//!   (`Rules::paying`).
 //! - `s1` to `s5`, `planner`: the ladder, each step on top of the one before (`Rules::named`). The last is our planner with exact beliefs, as it was at
 //!   commit 90bdba5; `planner-timed` is the one of the timed program, which leaves out products that nothing asks for.
 //! - `exact`: the exact solver of `exact.rs` with its products counted.
@@ -110,6 +111,8 @@ pub struct Rules {
     pooled: bool,
     /// Own observations that tell the same are one (`alike.rs`), above level 1. Only with `pooled`.
     alike: bool,
+    /// An expected reward is worked out from those masses alone whose reward is not zero (`alike.rs`), above level 1. Only with `pooled`.
+    paying: bool,
     /// A belief above level 1 holds one state for all physical states that lead on in the same way (`Side::first`), where it is given and where it moves
     /// on. Only with `merge`.
     places: bool,
@@ -125,7 +128,7 @@ impl Rules {
     /// same where what several products have in common is worked out again for each of them.
     pub fn named(method: &str) -> Option<Rules> {
         if let Some(name) = method.strip_suffix("-plain") {
-            return Rules::named(name).filter(|rules| rules.merge && !rules.enumerate).map(|rules| Rules { together: false, pooled: false, alike: false, places: false, ..rules });
+            return Rules::named(name).filter(|rules| rules.merge && !rules.enumerate).map(|rules| Rules { together: false, pooled: false, alike: false, paying: false, places: false, ..rules });
         }
         if let Some((name, last)) = method.rsplit_once("-last") {
             let (last, rules) = ((0..4).find(|k| last == k.to_string())?, Rules::named(name)?);
@@ -152,6 +155,7 @@ impl Rules {
             together: true,
             pooled: true,
             alike: true,
+            paying: true,
             places: true,
             last: None,
             all_outlooks: false,
@@ -207,7 +211,7 @@ struct Work {
     /// Products (state and model, other agent's action, next state, observation) by kind, as `COUNTS.md` of the prototype counts them: one for
     /// the reward of (atom, other's action) under an own action, one for each (next state, own observation, other's observation) after it. With
     /// `Rules::pooled` rewards and probabilities of observations take one for each (physical state, other's action) in place of (atom, other's action),
-    /// and every mass that is added to another one before counts one.
+    /// and every mass that is added to another one before counts one; with `Rules::paying` a reward takes none where it is zero.
     rows: [u64; 5],
     /// Look-ups: products of a history's mass at one physical state with one entry of a table over physical states (of returns, or of the next
     /// state and observation). They do not grow with the nested belief.
@@ -782,6 +786,8 @@ impl Engine {
         }
         let from = level.pairs.len();
         let added = self.sums.each(|key, mass| level.pairs.push(((key >> 32) as u32, key as u32, mass)));
+        // In one order for all beliefs that hold the same possible, as `Alike` asks for.
+        level.pairs[from..].sort_unstable_by_key(|x| (x.0, x.1));
         let list = Run::new(from, level.pairs.len());
         level.minds[m.k as usize].pairs = list;
         self.count(m.level, PAIR, added as u64)?;
@@ -797,6 +803,9 @@ impl Engine {
     fn paid(&mut self, m: Id, a: usize) -> Result<(f64, u64), Error> {
         let (me, mut pairs) = (self.agent(m), std::mem::take(&mut self.parts));
         self.each_pair(m, &mut pairs)?;
+        if self.rules.paying && self.pooled(m.level) {
+            self.only_paying(m, a, &mut pairs);
+        }
         self.terms.clear();
         for &(state, b, mass) in &pairs {
             self.terms.extend(self.steps[me].pays(state, a, b as usize).iter().map(|x| mass * x.0 * x.1));
@@ -804,6 +813,23 @@ impl Engine {
         let (x, rows) = (sum(&self.terms), pairs.len() as u64);
         self.parts = pairs;
         Ok((x, rows))
+    }
+
+    /// Leaves those of the pairs of `m` whose reward after `a` is not zero. As long as everything has paid, nothing is looked for.
+    fn only_paying(&mut self, m: Id, a: usize, pairs: &mut Vec<(u32, u32, f64)>) {
+        let me = self.agent(m);
+        let (mind, steps, alike) = (&mut self.levels[m.level].minds[m.k as usize], &mut self.steps[me], &mut self.alike[me]);
+        if !steps.unpaid {
+            pairs.iter().for_each(|x| {
+                steps.pays(x.0, a, x.1 as usize);
+            });
+        }
+        if steps.unpaid {
+            let list = alike.list(&mut mind.possible, pairs);
+            let paying = alike.paying(list, a, pairs, steps);
+            paying.iter().enumerate().for_each(|(to, &from)| pairs[to] = pairs[from as usize]);
+            pairs.truncate(paying.len());
+        }
     }
 
     /// Every (physical state, action of the other agent, mass) behind `m`: those of `pairs`, or one for every atom and action of its model.
@@ -842,10 +868,8 @@ impl Engine {
         }
         mind.told[a] = 0;
         if steps.several {
-            if mind.possible == NONE {
-                mind.possible = alike.list(pairs.iter().map(|x| (x.0, x.1)).collect());
-            }
-            mind.told[a] = alike.after(mind.possible, a, pairs, steps, *observations);
+            let list = alike.list(&mut mind.possible, pairs);
+            mind.told[a] = alike.after(list, a, pairs, steps, *observations);
         }
         Ok(mind.told[a])
     }
