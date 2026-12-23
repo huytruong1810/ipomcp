@@ -1344,8 +1344,8 @@ impl Engine {
     fn first_steps(&mut self, agent: usize, state: u32, a: usize, b: usize, mut each: impl FnMut(u32, u32, f64)) {
         if self.rules.habits {
             let physics = self.physics.clone();
-            let kernel = self.base.frontier[agent].kernel(&*physics, state, a, b);
-            kernel.groups().for_each(|(o, rows)| rows.iter().for_each(|&(s, p)| each(o, s, p)));
+            let kernel = self.base.frontier[agent].kernel_with_successors(&*physics, state, a, b);
+            kernel.successors().groups().for_each(|(o, rows)| rows.iter().for_each(|&(s, p)| each(o, s, p)));
         } else if b == LEVEL0 {
             let average = self.side[agent].average(state, a);
             if self.averaged[agent].insert((state, a)) {
@@ -2204,19 +2204,24 @@ impl Engine {
         let mut made = 0;
         for (agent, f) in self.base.frontier.iter().enumerate() {
             let n = self.plans[agent].n;
-            let each = |state: u32, known: bool, size: &dyn Fn(&super::Kernel) -> usize| -> u64 {
+            let each = |r: usize, state: u32, known: bool, size: &dyn Fn(&super::Successors) -> usize| -> u64 {
+                // The last step reads the expected rewards alone.
+                if r == 1 {
+                    return 0;
+                }
                 let laws = f.laws(&*self.physics, known);
-                (0..n).flat_map(|a| laws.iter().map(move |&b| (state, a, b))).map(|k| size(&f.kernels[&k]) as u64).sum()
+                (0..n).flat_map(|a| laws.iter().map(move |&b| (state, a, b))).map(|k| size(f.kernels[&k].successors()) as u64).sum()
             };
             // Added up with the products of an entry: its reward and, above, the best behind every observation. Nothing if every move ends the game.
             let entry = |products: usize, more: usize| if products > 0 { products + more } else { 0 };
-            made += f.qbar.keys().map(|&(_, s, known)| each(s, known, &|k| entry(n * k.rows.len(), 1 + k.observations.len()))).sum::<u64>();
-            made += f.alpha.keys().map(|&(_, s, known)| each(s, known, &|k| entry(k.alive.len(), 1))).sum::<u64>();
+            made += f.qbar.keys().map(|&(r, s, known)| each(r, s, known, &|k| entry(n * k.rows.len(), 1 + k.observations.len()))).sum::<u64>();
+            made += f.alpha.keys().map(|&(r, s, known)| each(r, s, known, &|k| entry(k.alive.len(), 1))).sum::<u64>();
             // A kernel: the expected reward, and a product for every observation at every next state; under the law of level 0 that of each action once more
-            // times its share.
+            // times its share. Next states and observations only where a step follows: before the last one the reward is all that is read.
             made += f.kernels.iter().map(|(&(state, a, b), kernel)| match b {
-                LEVEL0 => f.level0.iter().flat_map(|law| law.iter()).map(|x| &f.kernels[&(state, a, x.0)]).map(|k| 1 + k.alive.len() + k.rows.len()).sum::<usize>(),
-                _ => 1 + kernel.rows.len(),
+                LEVEL0 if kernel.successors.get().is_none() => f.level0.as_ref().map_or(0, |law| law.len()),
+                LEVEL0 => f.level0.iter().flat_map(|law| law.iter()).map(|x| f.kernels[&(state, a, x.0)].successors()).map(|k| 1 + k.alive.len() + k.rows.len()).sum::<usize>(),
+                _ => 1 + kernel.successors.get().map_or(0, |k| k.rows.len()),
             } as u64).sum::<u64>();
         }
         made

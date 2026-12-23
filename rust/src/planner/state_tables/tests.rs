@@ -151,15 +151,21 @@ fn compare(physics: &Rc<dyn Physics>, horizon: usize) -> usize {
                 let pair = side.pair(r, s);
                 assert_eq!((pair.up.len(), pair.lo.len()), (n * others, n * others));
                 for (a, b) in (0..n).flat_map(|a| (0..others).map(move |b| (a, b))) {
-                    let kernel = f.kernel(&**physics, s, a, b);
+                    let kernel = f.kernel_with_successors(&**physics, s, a, b);
+                    // No step follows the last one.
+                    let mut row = |upper: bool, to: u32| match r {
+                        1 => vec![0.0; n].into(),
+                        _ if upper => f.qbar(&**physics, GAMMA, r - 1, to, false),
+                        _ => f.alpha_lo(&**physics, GAMMA, r - 1, to, false),
+                    };
                     let mut groups = Vec::new();
-                    for (_, rows) in kernel.groups() {
-                        let next: Vec<(f64, Rc<[f64]>)> = rows.iter().map(|&(to, w)| (w, f.qbar(&**physics, GAMMA, r - 1, to, false))).collect();
+                    for (_, rows) in kernel.successors().groups() {
+                        let next: Vec<(f64, Rc<[f64]>)> = rows.iter().map(|&(to, w)| (w, row(true, to))).collect();
                         let by_action: Vec<f64> = (0..n).map(|k| fsum(next.iter().map(|(w, q)| w * q[k]))).collect();
                         groups.push(by_action[argmax(by_action.iter().copied()).unwrap()]);
                     }
                     check(pair.up[a * others + b], kernel.reward + GAMMA * fsum(groups), true);
-                    let worst: Vec<f64> = kernel.alive.iter().map(|&(to, p)| p * f.alpha_lo(&**physics, GAMMA, r - 1, to, false)[a]).collect();
+                    let worst: Vec<f64> = kernel.successors().alive.iter().map(|&(to, p)| p * row(false, to)[a]).collect();
                     check(pair.lo[a * others + b], kernel.reward + GAMMA * fsum(worst), false);
                 }
             }
@@ -185,16 +191,16 @@ fn check_physics(physics: &Rc<dyn Physics>, side: &mut Side, f: &mut Frontier, l
         for a in 0..side.n {
             let mut laws: Vec<(f64, FxHashMap<u32, f64>)> = Vec::new();
             for b in 0..side.others {
-                let (event, kernel) = (side.event(s, a, b), f.kernel(&**physics, s, a, b));
+                let (event, kernel) = (side.event(s, a, b), f.kernel_with_successors(&**physics, s, a, b));
                 let mut rows: Vec<(u32, u32, f64)> = event.next.iter().flat_map(|x| x.own.iter().map(|&(o, l)| (o, x.to, x.p * l))).filter(|x| x.2 > 0.0).collect();
-                let mut theirs: Vec<(u32, u32, f64)> = kernel.groups().flat_map(|(o, g)| g.iter().map(move |&(to, p)| (o, to, p))).filter(|x| x.2 > 0.0).collect();
+                let mut theirs: Vec<(u32, u32, f64)> = kernel.successors().groups().flat_map(|(o, g)| g.iter().map(move |&(to, p)| (o, to, p))).filter(|x| x.2 > 0.0).collect();
                 rows.sort_by(|x, y| x.partial_cmp(y).unwrap());
                 theirs.sort_by(|x, y| x.partial_cmp(y).unwrap());
                 assert_eq!((event.reward, &rows), (kernel.reward, &theirs));
                 assert_eq!(event.own, 1 + event.next.iter().map(|x| x.own.len() as u64).sum::<u64>());
                 assert_eq!(event.both, 1 + event.next.iter().map(|x| (x.own.len() * x.other.len()) as u64).sum::<u64>());
                 let mut law: FxHashMap<u32, f64> = FxHashMap::default();
-                kernel.alive.iter().for_each(|&(to, p)| *law.entry(side.first(to)).or_default() += p);
+                kernel.successors().alive.iter().for_each(|&(to, p)| *law.entry(side.first(to)).or_default() += p);
                 match laws.iter_mut().find(|x| x.1 == law) {
                     Some(x) => x.0 = min(x.0, kernel.reward),
                     None => laws.push((kernel.reward, law)),
@@ -206,8 +212,8 @@ fn check_physics(physics: &Rc<dyn Physics>, side: &mut Side, f: &mut Frontier, l
                 let k = moves.iter().position(|y| y.1 == law).unwrap();
                 assert_eq!(moves.swap_remove(k).0, x);
             }
-            let (average, kernel) = (side.average(s, a), f.kernel(&**physics, s, a, LEVEL0));
-            let mut theirs: Vec<(u32, u32, f64)> = kernel.groups().flat_map(|(o, g)| g.iter().map(move |&(to, p)| (o, to, p))).filter(|x| x.2 > 0.0).collect();
+            let (average, kernel) = (side.average(s, a), f.kernel_with_successors(&**physics, s, a, LEVEL0));
+            let mut theirs: Vec<(u32, u32, f64)> = kernel.successors().groups().flat_map(|(o, g)| g.iter().map(move |&(to, p)| (o, to, p))).filter(|x| x.2 > 0.0).collect();
             theirs.sort_unstable_by_key(|x| (x.0, x.1));
             assert!(near(average.reward, kernel.reward) && average.rows.len() == theirs.len());
             assert!(average.rows.iter().zip(&theirs).all(|(x, y)| (x.0, x.1) == (y.0, y.1) && near(x.2, y.2)));
@@ -545,6 +551,12 @@ impl Physics for Apart {
     }
     fn states_known(&self) -> usize {
         self.0.states_known()
+    }
+    fn forget_laws(&self) {
+        self.0.forget_laws()
+    }
+    fn laws_stored(&self) -> [usize; 3] {
+        self.0.laws_stored()
     }
 }
 

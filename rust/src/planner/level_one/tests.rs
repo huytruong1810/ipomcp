@@ -499,7 +499,10 @@ impl Physics for Pairs {
     }
     fn transition(&self, state: u32, joint: [usize; 2]) -> Rc<[Trans]> {
         let more = |agent: usize| 1e-4 * ((state as usize + joint[agent] * (2 + joint[1 - agent])) % 5) as f64;
-        self.0.transition(state, joint.map(|a| a / 2 * 2)).iter().map(|t| Trans { r: [t.r[0] + more(0), t.r[1] + more(1)], ..*t }).collect()
+        self.0.transition(state, joint.map(|a| a / 2 * 2)).iter().cloned().map(|mut t| {
+            t.r = [t.r[0] + more(0), t.r[1] + more(1)];
+            t
+        }).collect()
     }
     fn observe(&self, following: u32, joint: [usize; 2], agent: usize) -> crate::physics::Law {
         self.0.observe(following, joint.map(|a| a / 2 * 2), agent)
@@ -534,6 +537,12 @@ impl Physics for Pairs {
     }
     fn states_known(&self) -> usize {
         self.0.states_known()
+    }
+    fn forget_laws(&self) {
+        self.0.forget_laws()
+    }
+    fn laws_stored(&self) -> [usize; 3] {
+        self.0.laws_stored()
     }
 }
 

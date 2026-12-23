@@ -12,6 +12,8 @@
 //!   step of a search inside.
 //! - `level_one` and `level_one_making`, for methods that end with `-last0` to `-last9`: what `level_one.rs` has counted. Its making is part of
 //!   `table_making`, its reading of the other numbers of level 1; `models_by_module` are the models that it has solved.
+//! - `--replay own|shared`: the sets of best actions behind i's own updates come from the method itself (the default) or, the same for every method,
+//!   from the search of `one_search::replayed`. The belief is the same to the last bit; the work of the replay is in no count of a decision.
 //! - `--again`: after a proven decision everything is forgotten but what follows from the physics alone, that is its laws, their layouts for lists of
 //!   states (`lists.rs`) and the tables over physical states, and it is made once more, as a later decision would be. It has to come out the same,
 //!   with no product for tables, and the layouts can only save it work at the lowest level. Its row stands under `again`. It has no limits of its own:
@@ -36,16 +38,17 @@ use std::rc::Rc;
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde_json::{json, Map, Value as J};
 
+use super::super::one_search::{self, Cap};
 use super::super::{made, plausible_sets, variants};
 use super::minds::Id;
 use super::{leader, work_json, Engine, Forget, Found, Rules};
 use crate::belief::{self, Error, Model};
 use crate::exact::{build, TIE_TOLERANCE};
 use crate::num::max;
-use crate::run::{cpu_seconds, Args, Problem};
+use crate::run::{cpu_seconds, Args, Problem, GAMMA};
 
 /// The options of the command. Any other one is refused: passed over in silence it would leave the row of another run than the one that was asked for.
-const OPTIONS: [&str; 10] = ["again", "clock", "from-start", "game", "known", "limit", "memory", "method", "out", "trace"];
+const OPTIONS: [&str; 11] = ["replay", "again", "clock", "from-start", "game", "known", "limit", "memory", "method", "out", "trace"];
 
 pub fn main(argv: &[String]) -> Result<(), String> {
     let args = Args::parse(argv);
@@ -64,6 +67,11 @@ pub fn main(argv: &[String]) -> Result<(), String> {
         from_start: args.has("from-start"),
         game: args.has("game"),
         clock: args.has("clock"),
+        shared: match args.str_or("replay", "own") {
+            "own" => false,
+            "shared" => true,
+            other => return Err(format!("--replay is own or shared, not {other:?}")),
+        },
     };
     if [how.again, how.from_start, how.game].iter().filter(|&&x| x).count() > 1 {
         return Err("only one of --again, --from-start and --game: a later decision has no start, and a game has all of them".into());
@@ -101,6 +109,7 @@ pub(super) struct How {
     pub from_start: bool,
     pub game: bool,
     pub clock: bool,
+    pub shared: bool,
 }
 
 /// i's decision in one problem by one method: the check of the belief, the replay of i's history, the check again, then the decision, for which
@@ -124,10 +133,24 @@ pub(super) fn decision(problem: &Problem, method: &str, rules: Rules, how: How, 
     let mut engine = Engine::new(physics.clone(), problem.level, problem.horizon, rules, how.limit);
     engine.memory = how.memory;
     let start = build(&physics, problem.level);
-    let path = match engine.replay(&start, &problem.history) {
-        Ok(path) => path,
+    // The beliefs that are asked for: the last one, or all of a game.
+    let (first, steps) = (if how.game { 0 } else { problem.history.len() }, problem.history.len());
+    let mut shared = json!({"by": "one-search"});
+    let replayed = if how.shared {
+        let cap = Cap { products: how.limit, memory_kib: how.memory };
+        let each: Result<Vec<_>, Error> = (first..=steps).map(|k| one_search::replayed(&physics, problem.level, problem.horizon, GAMMA, &problem.history[..k], cap, true)).collect();
+        each.map(|each| {
+            shared["work"] = J::from(each.iter().map(|x| x.1.work()).sum::<u64>());
+            each.into_iter().map(|x| x.0).collect::<Vec<Rc<Model>>>()
+        })
+    } else {
+        let mut made = FxHashMap::default();
+        engine.replay(&start, &problem.history).map(|path| path[first..].iter().map(|&m| engine.model(m, &mut made)).collect())
+    };
+    let models = match replayed {
+        Ok(models) => models,
         Err(Error::Budget(what)) => {
-            row.insert("replay".into(), replay(&mut engine));
+            row.insert("replay".into(), if how.shared { shared } else { replay(&mut engine) });
             row.insert("end".into(), J::from("unfinished in the replay"));
             row.insert("proven".into(), J::Bool(false));
             row.insert("stopped_by".into(), J::from(what));
@@ -135,8 +158,6 @@ pub(super) fn decision(problem: &Problem, method: &str, rules: Rules, how: How, 
         }
         Err(e) => return Err(e.to_string()),
     };
-    let (wanted, mut made) = (if how.game { &path[..] } else { &path[problem.history.len()..] }, FxHashMap::default());
-    let models: Vec<Rc<Model>> = wanted.iter().map(|&m| engine.model(m, &mut made)).collect();
     let digests: Vec<String> = models.iter().map(|m| belief::digest_of(m.belief.as_ref().unwrap()).to_string()).collect();
     digests.iter().try_for_each(|digest| known.refuse(digest))?;
     let (model, digest) = (models.last().unwrap(), digests.last().unwrap());
@@ -144,7 +165,8 @@ pub(super) fn decision(problem: &Problem, method: &str, rules: Rules, how: How, 
         return Err(format!("the replay ends in the belief {digest}, not in the one of the file"));
     }
     row.extend(size(model));
-    row.insert("replay".into(), replay(&mut engine));
+    let own = replay(&mut engine);
+    row.insert("replay".into(), if how.shared { shared } else { own });
     if how.game {
         row.extend(game(&mut engine, problem, &models, &digests, how)?);
         return Ok(row);

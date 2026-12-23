@@ -242,6 +242,14 @@ impl Minds {
     }
 }
 
+/// The options of the command. Any other one is refused: passed over in silence it would leave the row of another run than the one that was asked for.
+const OPTIONS: [&str; 45] = [
+    "again", "batch", "branch", "budget", "clock", "eager", "every-level", "from-start", "game", "half", "inside", "joint", "known", "last", "likeliest",
+    "limit", "look-again", "marks", "memory", "memory-kib", "no-merge", "no-share", "on-the-way", "one-by-one", "open-past", "out", "own-first", "paid",
+    "proof", "proven", "registered", "replay", "reuse", "set", "settings", "settle", "settle-late", "share", "shared", "single", "sizes", "threshold", "top",
+    "trace", "widths",
+];
+
 /// `ipomcp one-search PROBLEM.json ... [--out FILE.jsonl]` with the flags of `decide`: one row for each file, whose domain may also be a
 /// variant of `variants.rs`. A problem that fails gives a row with its error, and the next one runs. With `--settings "FLAGS;FLAGS;..."`
 /// each problem is decided once for each group of flags, every time from nothing, and the row names the group.
@@ -252,6 +260,11 @@ pub fn main(argv: &[String]) -> Result<(), String> {
             Some(path) => Box::new(OpenOptions::new().create(true).append(true).open(path).map_err(|e| format!("{path}: {e}"))?),
             None => Box::new(std::io::stdout()),
         };
+        let within = args.get("settings").unwrap_or_default().replace(';', " ");
+        let all = Args::parse(&argv.iter().cloned().chain(within.split_whitespace().map(String::from)).collect::<Vec<_>>());
+        if let Some(name) = all.names().find(|name| !OPTIONS.contains(name)) {
+            return Err(format!("unknown option --{name}"));
+        }
         let settings: Vec<Option<&str>> = args.get("settings").map_or(vec![None], |text| text.split(';').map(Some).collect());
         if args.has("proof") && (args.words.len() > 1 || args.has("settings")) {
             return Err("--proof FILE is for one decision".into());

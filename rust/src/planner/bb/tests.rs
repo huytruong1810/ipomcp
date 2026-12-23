@@ -50,7 +50,7 @@ pub(super) fn doubted(x: level_one::Solved) -> level_one::Solved {
 
 /// Whether the planner of this program makes the observation probabilities of an action when it first follows it, as the timed program does. Before,
 /// it made those of all actions. The lines `planner-timed` and `planner` are the two; the one that is this program's planner must agree with it in all.
-const TIMED: bool = false;
+const TIMED: bool = true;
 
 struct Case {
     name: String,
@@ -1456,9 +1456,12 @@ fn tables_of_our_planner_counted_a_second_time() {
                 // Under a law that is known one entry stands for all actions of the other agent, else each has its own.
                 let laws = |known: bool| -> Vec<std::ops::Range<usize>> { if known { vec![0..others] } else { (0..others).map(|b| b..b + 1).collect() } };
                 let each = |s: u32, known: bool| (0..n).flat_map(|a| laws(known).into_iter().map(move |by| (a, by))).map(|(a, by)| behind(s, a, by)).filter(|x| x[0] > 0).collect::<Vec<_>>();
-                again += f.qbar.keys().flat_map(|x| each(x.1, x.2)).map(|[_, seen, both]| n * both + seen + 1).sum::<usize>();
-                again += f.alpha.keys().flat_map(|x| each(x.1, x.2)).map(|[next, ..]| next + 1).sum::<usize>();
-                again += f.kernels.keys().map(|&(s, a, b)| match b {
+                again += f.qbar.keys().filter(|x| x.0 > 1).flat_map(|x| each(x.1, x.2)).map(|[_, seen, both]| n * both + seen + 1).sum::<usize>();
+                again += f.alpha.keys().filter(|x| x.0 > 1).flat_map(|x| each(x.1, x.2)).map(|[next, ..]| next + 1).sum::<usize>();
+                again += f.kernels.iter().map(|(&(s, a, b), kernel)| match b {
+                    // The last step reads the expected reward alone.
+                    LEVEL0 if kernel.successors.get().is_none() => others,
+                    _ if kernel.successors.get().is_none() => 1,
                     LEVEL0 => (0..others).map(|b| behind(s, a, b..b + 1)).map(|[next, _, both]| 1 + next + both).sum::<usize>(),
                     _ => 1 + behind(s, a, b..b + 1)[2],
                 }).sum::<usize>();
@@ -2740,6 +2743,24 @@ fn listed_beliefs_are_refused() {
         assert!(seconds.as_f64().unwrap() > 0.0);
     }
     assert_eq!(timed, row);
+    // The one replay for every method leads to the same belief and the same decision; its work stands apart.
+    main(&words(format!("{file} --method bb,exact --replay shared --known {free} --out {}", folder.join("shared").display()))).unwrap();
+    let mine = std::fs::read_to_string(folder.join("rows")).unwrap();
+    for (line, own) in std::fs::read_to_string(folder.join("shared")).unwrap().lines().zip(mine.lines()) {
+        let [mut x, mut y] = [line, own].map(|line| serde_json::from_str::<Map<String, J>>(line).unwrap());
+        assert!(x["replay"]["by"] == "one-search" && x["replay"]["work"].as_u64().unwrap() > 0);
+        (x.remove("replay"), y.remove("replay"));
+        assert_eq!(x, y);
+    }
+    for (name, more) in [("whole", ""), ("whole-shared", " --replay shared")] {
+        main(&words(format!("{file} --method bb-early-last1 --game --known {free} --out {}{more}", folder.join(name).display()))).unwrap();
+    }
+    let [mut own, mut shared] = ["whole", "whole-shared"].map(|name| serde_json::from_str::<Map<String, J>>(std::fs::read_to_string(folder.join(name)).unwrap().trim()).unwrap());
+    let (replay, one) = (own.remove("replay").unwrap(), shared.remove("replay").unwrap());
+    assert!(own == shared && own["game"].as_array().unwrap().len() > 1 && replay["rows"].as_u64().unwrap() > 0 && one["by"] == "one-search" && one["work"].as_u64().unwrap() > 0);
+    let early = main(&words(format!("{file} --method bb --replay shared --limit 0 --known {free} --out {}", folder.join("early").display())));
+    assert!(early.is_ok() && std::fs::read_to_string(folder.join("early")).unwrap().contains("unfinished in the replay"));
+    assert!(run(&file, &format!("{free} --replay other")).unwrap_err().contains("--replay"));
     // One product less than it needs, then less than the replay needs: both leave a row with the counts reached.
     let sum = |row: &J| ["rows", "lookups", "table_making"].iter().map(|key| row[key].as_u64().unwrap()).sum::<u64>();
     let whole: J = serde_json::from_str(std::fs::read_to_string(folder.join("rows")).unwrap().lines().nth(1).unwrap()).unwrap();
@@ -2756,6 +2777,7 @@ fn listed_beliefs_are_refused() {
     // A file that states another digest is refused after its replay, before the decision.
     let renamed = write("renamed.json", &text.replace(&digest, &"1".repeat(64)));
     assert!(run(&renamed, &listed).unwrap_err().contains("KNOWN"));
+    assert!(run(&renamed, &format!("{listed} --replay shared")).unwrap_err().contains("KNOWN"));
     assert!(run(&renamed, &free).unwrap_err().contains("not in the one of the file"));
     // An option of another command, or of a later program.
     assert!(run(&file, &format!("{free} --last 1")).unwrap_err().contains("unknown option --last"));
@@ -2974,7 +2996,7 @@ fn a_game_keeps_what_has_been_solved() {
         };
         let row = |problem: &Problem, method: &str, more: &str, known: &made::Known| {
             let args = words(format!("x{more}"));
-            let how = command::How { limit: args.int("limit", i64::MAX) as u64, memory: u64::MAX, trace: false, again: false, from_start: false, game: args.has("game"), clock: false };
+            let how = command::How { limit: args.int("limit", i64::MAX) as u64, memory: u64::MAX, trace: false, again: false, from_start: false, game: args.has("game"), clock: false, shared: false };
             belief::reset();
             command::decision(problem, method, Rules::named(method).unwrap(), how, known).map(J::Object)
         };
