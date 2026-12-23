@@ -65,6 +65,26 @@ impl Widest {
     }
 }
 
+/// The other rule: every open part that the two plans meet with at least the probability `least` is worked on. When nothing so likely is open any
+/// more, `least` falls to the largest probability of an open part, divided by `by`. A part that makes no difference to the two plans is passed over.
+#[derive(Clone, Copy)]
+pub struct Fall {
+    pub by: f64,
+    pub least: f64,
+}
+
+impl Fall {
+    pub fn new(by: f64) -> Fall {
+        assert!(by > 1.0, "the threshold has to fall");
+        Fall { by, least: f64::INFINITY }
+    }
+}
+
+/// What a part of this width and this probability counts for the choice.
+pub(super) fn weight_of(t: &Tree, width: f64, probability: impl FnOnce() -> f64) -> f64 {
+    if t.fall.is_none() || width <= 0.0 { width } else { probability() }
+}
+
 /// What the plans have to hear of.
 #[derive(Clone, Default)]
 pub struct News {
@@ -254,25 +274,31 @@ impl Minds {
             }
         };
         for late in place.late.iter().filter_map(|&k| t.past.late(k)) {
-            found(late.ends[3] - late.ends[2], &|| self.worst_late(t, late, a));
+            // In the past the largest probability that the part may still have.
+            found(weight_of(t, late.ends[3] - late.ends[2], || late.ends[1]), &|| self.worst_late(t, late, a));
         }
         for (n, e) in here {
             let (at, node) = (&plans.at[&n], &t.nodes[n as usize]);
             let entry = &node.entries[e];
             let row = |bounds: &[f64], a: usize, k: usize| bounds[a * others + k];
-            read += 4;
+            let mass = || entry.mass.iter().map(|x| x.1).sum::<f64>();
+            read += 4 + if t.fall.is_some() { entry.mass.len() } else { 0 };
             if n == 0 {
                 let ends = &node.ends[2 * own * e..2 * own * (e + 1)];
                 match b {
                     // The two plans meet here, so their difference is one part.
-                    Some(b) => found(-node.gaps[own * (own * e + b) + a] - node.gaps[own * (own * e + a) + b], &|| worst_action(|k| row(&entry.lo, a, k) - row(&entry.up, b, k), item)),
-                    None => found(ends[own + a] - ends[a], &|| worst_action(|k| row(&entry.lo, a, k), item)),
+                    Some(b) => {
+                        let width = -node.gaps[own * (own * e + b) + a] - node.gaps[own * (own * e + a) + b];
+                        found(weight_of(t, width, mass), &|| worst_action(|k| row(&entry.lo, a, k) - row(&entry.up, b, k), item));
+                    }
+                    None => found(weight_of(t, ends[own + a] - ends[a], mass), &|| worst_action(|k| row(&entry.lo, a, k), item)),
                 }
                 continue;
             }
             for (rival, &(a, weight)) in at.iter().enumerate().filter_map(|(k, place)| Some((k, place.as_ref()?))) {
                 let ends = &node.ends[2 * own * e..2 * own * (e + 1)];
-                found(weight * (ends[own + a] - ends[a]), &|| worst_action(|k| if rival == 0 { row(&entry.lo, a, k) } else { -row(&entry.up, a, k) }, item));
+                let worst = || worst_action(|k| if rival == 0 { row(&entry.lo, a, k) } else { -row(&entry.up, a, k) }, item);
+                found(weight_of(t, weight * (ends[own + a] - ends[a]), || weight * mass()), &worst);
             }
         }
         (sum, widest.1, read)
@@ -285,7 +311,7 @@ impl Minds {
             if Self::waits(t) {
                 let b = b.expect("only differences while mass waits in the past");
                 self.weigh(t, x, b);
-                if let Some(work) = self.past_first(t, x, b, narrow) {
+                if let Some(work) = self.past_first(t, x, b, narrow).filter(|_| t.fall.is_none()) {
                     return vec![work];
                 }
             } else if self.config.branch {
@@ -306,6 +332,17 @@ impl Minds {
             self.renew_plans(t, &mut plans, x, b);
             let settled = plans.settled.first().filter(|w| w.1 > narrow).map(|(k, width)| (Work::Own(plans.waits[k].0, plans.waits[k].1), width));
             let open = plans.open.first().filter(|w| w.1 > narrow);
+            if let Some(fall) = t.fall {
+                let work = match settled {
+                    Some((work, _)) => vec![work],
+                    None => self.likely(t, &plans, (x, b), narrow, fall),
+                };
+                t.plans.insert((x, b), plans);
+                if !work.is_empty() {
+                    return work;
+                }
+                continue;
+            }
             let last = self.widest_last(t, &plans, narrow).filter(|last| last.1 > settled.map_or(0.0, |x| x.1) && last.1 > open.map_or(0.0, |x| x.1));
             if let Some((items, _)) = last {
                 t.plans.insert((x, b), plans);
@@ -325,6 +362,22 @@ impl Minds {
             }
         }
         Vec::new()
+    }
+
+    /// With `Tree::fall`: all open parts of these plans that are likely enough.
+    fn likely(&mut self, t: &mut Tree, plans: &Plans, (x, b): (usize, Option<usize>), narrow: f64, mut fall: Fall) -> Vec<Work> {
+        let likeliest = f64::max(plans.open.first().map_or(0.0, |x| x.1), plans.open_last.first().map_or(0.0, |x| x.1));
+        if likeliest <= narrow {
+            return Vec::new();
+        }
+        if likeliest < fall.least {
+            fall.least = likeliest / fall.by;
+            t.fall = Some(fall);
+        }
+        let on = |k: usize| Work::Item(plans.items[k], self.width_in(t, plans, plans.items[k], x, b).1);
+        let mut work: Vec<Work> = plans.open.at_least(fall.least).map(on).collect();
+        work.extend(self.likely_last(t, plans, fall.least).into_iter().map(|x| Work::Item(x, 0)));
+        work
     }
 
     /// The kept plans hold what new ones find, up to rounding. A width that is not above 0 is as good as none: with `Config::joint` the upper end of

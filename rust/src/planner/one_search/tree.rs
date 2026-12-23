@@ -30,6 +30,7 @@ pub use alone::{reached, Claim};
 use joint::Flow;
 use last::{Arriving, Last};
 use past::Past;
+pub use plans::Fall;
 use plans::{News, Plans};
 
 /// The mass of one item at one history.
@@ -238,6 +239,8 @@ pub struct Tree {
     /// The work of the last round, if it was on items alone, and how many changes of items there were before it: as long as no item has
     /// changed, nothing has for this search, and it goes on with the same work.
     again: Option<(usize, Vec<Work>)>,
+    /// Another rule for the choice of the next work; none: the widest part.
+    pub fall: Option<Fall>,
     places: FxHashMap<u32, Place>,
     /// With `Config::last`: the open items behind the entries with one step to go.
     last: Last,
@@ -343,6 +346,7 @@ impl Minds {
             index: FxHashMap::default(),
             policies: 0,
             again: None,
+            fall: None,
             places: FxHashMap::default(),
             last: Last::default(),
             divided: Vec::new(),

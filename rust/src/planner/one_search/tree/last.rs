@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use rustc_hash::FxHashMap;
 
 use super::super::{Atom, Item, Kind, Minds};
-use super::plans::Plans;
+use super::plans::{weight_of, Plans};
 use super::{merged, scaled, Entry, Sum, Tree};
 use crate::belief::Error;
 
@@ -248,10 +248,45 @@ impl Minds {
         Ok(true)
     }
 
-    /// The width of what is open at history `n` with one step to go, in these plans.
+    /// The width of what is open at history `n` with one step to go, in these plans; with `Tree::fall` the largest probability of an open item there.
     pub(super) fn open_last(&self, t: &Tree, plans: &Plans, n: u32) -> f64 {
         let (own, node) = (self.side[t.agent].n, &t.nodes[n as usize]);
+        if t.fall.is_some() {
+            return self.units(t, plans, n).into_iter().map(|(unit, group)| unit * group.items().next().unwrap().1).fold(0.0, f64::max);
+        }
         plans.of(n).iter().flatten().map(|&(a, weight)| weight * (node.sum(3 * own + a) - node.sum(2 * own + a))).sum()
+    }
+
+    /// The groups of open items at history `n` with one step to go, and what a weight of 1 is worth in each.
+    fn units<'a>(&self, t: &'a Tree, plans: &Plans, n: u32) -> Vec<(f64, &'a Group)> {
+        let own = self.side[t.agent].n;
+        let node = &t.nodes[n as usize];
+        let groups = t.last.at[&n].open.iter().filter(|x| !x.1.by_weight.is_empty());
+        let unit = |state: u32, possible: u32| {
+            let e = node.at[&self.cells[1 - t.agent].sets[&(Some(state), possible)]] as usize;
+            let (ends, whole) = (&node.ends[2 * own * e..2 * own * (e + 1)], node.entries[e].mass[0].1);
+            plans.of(n).iter().flatten().map(|&(a, weight)| weight_of(t, weight * (ends[own + a] - ends[a]), || weight * whole)).sum::<f64>() / whole
+        };
+        groups.map(|(&(state, possible), group)| (unit(state, possible), group)).collect()
+    }
+
+    /// With `Tree::fall`: the open items at histories with one step to go that these plans meet at one of them with at least this probability.
+    pub(super) fn likely_last(&mut self, t: &Tree, plans: &Plans, least: f64) -> Vec<u32> {
+        let (mut items, mut read) = (Vec::new(), 0);
+        for (n, likeliest) in plans.widest_last(0.0) {
+            if likeliest < least {
+                break;
+            }
+            let groups = self.units(t, plans, n);
+            read += 8 * groups.len();
+            let old = items.len();
+            items.extend(groups.into_iter().flat_map(|(unit, group)| group.items().take_while(move |x| unit * x.1 >= least).map(|x| x.0)));
+            read += 2 * (items.len() - old);
+        }
+        self.counts.reads[t.level] += read as u64;
+        items.sort_unstable();
+        items.dedup();
+        items
     }
 
     /// The widest items at that history with one step to go whose open part in these plans is the widest: those with at least half of the largest

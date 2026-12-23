@@ -10,11 +10,12 @@
 //!   each of them.
 //! - Single models in the place of the density go to the exact solver as they are.
 //!
-//! `DENSITY_CHECK="DOMAIN CORNERS HORIZON STEPS SEEDS [UNKNOWN [POINTS]];..."` (SEEDS as FIRST-LAST, POINTS as drawn:5, even:5, grid:4 or mean:1) runs
-//! other problems with `cargo test ... more_densities`.
+//! `DENSITY_CHECK="DOMAIN CORNERS HORIZON STEPS SEEDS [UNKNOWN [POINTS [THRESHOLD]]];..."` (SEEDS as FIRST-LAST, POINTS as drawn:5, even:5, grid:4 or
+//! mean:1, all for the density itself, THRESHOLD as the factor by which it falls) runs other problems with `cargo test ... more_densities`.
 
 use super::super::aims::Aims;
 use super::super::cells::{vertex, Given, Simplex};
+use super::super::tree::Fall;
 use super::super::density::{anywhere, begin, config, decide, families, mixture, play, Family, Points, Problem, LOSS};
 use super::*;
 
@@ -392,9 +393,16 @@ fn exact_values(problem: &Problem, pieces: &[Pieces], which: usize) -> Result<(V
 }
 
 /// The action that is proven; none if an unknown agent has too much of the belief for a proof.
-fn run(problem: &Problem, points: Option<Points>, settle: bool, look: impl FnMut(&mut Minds, &Tree)) -> Result<(Minds, Option<usize>), String> {
+fn run(
+    problem: &Problem,
+    points: Option<Points>,
+    settle: bool,
+    fall: Option<Fall>,
+    look: impl FnMut(&mut Minds, &Tree),
+) -> Result<(Minds, Option<usize>), String> {
     let mut minds = Minds::new(&problem.physics, problem.horizon, GAMMA, config(settle));
     let mut tree = begin(&mut minds, problem, points).map_err(|e| e.to_string())?;
+    tree.fall = fall;
     let end = decide(&mut minds, &mut tree, look);
     minds.check_corners(1).map_err(|e| format!("settled {settle}: {e}"))?;
     match end {
@@ -406,7 +414,7 @@ fn run(problem: &Problem, points: Option<Points>, settle: bool, look: impl FnMut
 }
 
 /// The checks of one problem: models followed through cells, and rounds held against the exact values.
-fn examine_density(problem: &Problem, points: Option<Points>, seed: u64) -> Result<(u64, u64, u64), String> {
+fn examine_density(problem: &Problem, points: Option<Points>, fall: Option<Fall>, seed: u64) -> Result<(u64, u64, u64), String> {
     let (mut seen, mut rounds, mut proven) = (0, 0, 0);
     let (pieces, left_open) = if let Some(points) = points {
         let pieces = |(f, family): (usize, &Family)| -> Pieces {
@@ -419,7 +427,7 @@ fn examine_density(problem: &Problem, points: Option<Points>, seed: u64) -> Resu
         let mut others = Others::new(&problem.physics, problem.horizon);
         let mut rng = PyRandom::from_text(&format!("follow/{seed}"));
         for settle in [true, false] {
-            let (mut minds, _) = run(problem, None, settle, |_, _| {})?;
+            let (mut minds, _) = run(problem, None, settle, fall, |_, _| {})?;
             check_volumes(&minds)?;
             for _ in 0..40 {
                 seen += follow(&mut minds, &mut others, problem, &mut rng)?;
@@ -435,7 +443,7 @@ fn examine_density(problem: &Problem, points: Option<Points>, seed: u64) -> Resu
     for settle in [true, false] {
         let mut wrong = None;
         let largest = Minds::new(&problem.physics, problem.horizon, GAMMA, config(settle)).largest[0];
-        let (_, chosen) = run(problem, points, settle, |minds, tree| {
+        let (_, chosen) = run(problem, points, settle, fall, |minds, tree| {
             // What the search keeps from round to round is what a new start finds.
             if wrong.is_none() {
                 wrong = minds.check_kept(tree).err().map(|e| format!("settled {settle}: {e}"));
@@ -483,7 +491,7 @@ fn examine_density(problem: &Problem, points: Option<Points>, seed: u64) -> Resu
     Ok((seen, rounds, proven))
 }
 
-/// Runs lines "DOMAIN CORNERS HORIZON STEPS FIRST-LAST [UNKNOWN [POINTS]]" and panics at the end if anything was wrong.
+/// Runs lines "DOMAIN CORNERS HORIZON STEPS FIRST-LAST [UNKNOWN [POINTS [THRESHOLD]]]" and panics at the end if anything was wrong.
 fn run_densities(lines: &[&str]) {
     let lines: Vec<String> = lines.iter().map(|x| x.to_string()).collect();
     let all = move || {
@@ -492,7 +500,8 @@ fn run_densities(lines: &[&str]) {
             let words: Vec<&str> = line.split_whitespace().collect();
             let number = |k: usize| words[k].parse::<usize>().unwrap();
             let (first, last) = words[4].split_once('-').unwrap();
-            let points = words.get(6).map(|x| {
+            let fall = words.get(7).map(|x| Fall::new(x.parse().unwrap()));
+            let points = words.get(6).filter(|&&x| x != "all").map(|x| {
                 let (kind, count) = x.split_once(':').unwrap();
                 let count = count.parse().unwrap();
                 match kind {
@@ -508,7 +517,7 @@ fn run_densities(lines: &[&str]) {
                 let Some(mut problem) = problem_of(words[0], number(1), number(2), number(3), seed) else { continue };
                 problem.unknown = words.get(5).map_or(0.0, |x| x.parse().unwrap());
                 here += 1;
-                match examine_density(&problem, points, seed) {
+                match examine_density(&problem, points, fall, seed) {
                     Ok((s, r, p)) => (seen, rounds, proven) = (seen + s, rounds + r, proven + p),
                     Err(text) if points.is_some() && text.starts_with(NO_VALUES) => none += 1,
                     Err(text) => wrong.push(format!("{line}, seed {seed}: {text}")),
@@ -566,6 +575,23 @@ fn single_models_in_the_place_of_a_density() {
         "tiger-joint-v1 2 3 1 0-3 0.05 drawn:4",
         "uav-v4+own,post00x10+own,post22x10 2 2 1 0-1 0 grid:5",
         "tiger-joint-v1+gain+fear 2 2 1 0-1 0 mean:1",
+    ]);
+}
+
+#[test]
+fn a_threshold_in_the_place_of_the_widest_part() {
+    run_densities(&[
+        "small 2 2 1 0-59 0 all 4",
+        "small 2 2 1 60-89 0 all 2",
+        "small 3 2 1 0-9 0 all 4",
+        "blind 2 2 1 0-9 0.05 all 4",
+        "blind 2 3 1 0-9 0 all 8",
+        "tiger-joint-v1 2 3 0 0-1 0 all 4",
+        "tiger-joint-v3 2 2 2 0-3 0 all 4",
+        "tiger-joint-v1+own+friend 2 2 1 0-1 0 all 4",
+        "uav-v4+own,post00x10+own,post22x10 2 2 1 0-1 0 all 4",
+        "uav-v4+own,post00x10+own,post22x10 2 2 1 0-1 0 grid:5 4",
+        "tiger-joint-v3 2 3 2 0-3 0 even:7 4",
     ]);
 }
 
