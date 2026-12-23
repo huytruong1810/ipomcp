@@ -325,8 +325,8 @@ impl Minds {
             (story.lo[a], story.up[a]) = (story.table[a].0 + story.open[a].0, story.table[a].1 + story.open[a].1);
         }
         story.choose(self.even[agent]);
-        // Both bounds of every action, and before that the two parts of each if there is open mass.
-        self.counts.reads[level] += if story.unsolved() || !story.cells.is_empty() { 4 } else { 2 } * own as u64;
+        // Both bounds of every action, and before that the two numbers of which each is the sum if there is open mass.
+        self.counts.reads[level] += if story.unsolved() || !story.cells.is_empty() { 6 } else { 2 } * own as u64;
     }
 
     /// What the tables say about a unit of mass at these states with r steps to go.
@@ -351,8 +351,10 @@ impl Minds {
         }
         let many = possible.count_ones() as usize;
         self.counts.lookups[level] += (states.len() * own * many * ends(r)) as u64;
-        // The means and the extremes, and the leads: each of these sums is read once for them.
-        self.counts.reads[level] += (if many > 1 { 2 * own * many * ends(r) } else { 0 } + if r == self.horizon { own * own * many } else { 0 }) as u64;
+        // The means, each with a division, and the extremes; with one step to go it is seen in the same reading which numbers are zero. Every lead is the
+        // smallest of so many differences of two numbers.
+        let read = if many > 1 { own * ends(r) * (2 * many + 1) } else if r == 1 { own } else { 0 };
+        self.counts.reads[level] += (read + if r == self.horizon { 2 * own * own * many } else { 0 }) as u64;
         let mean = |row: &[f64], a: usize| bits(possible).map(|k| row[a * others + k]).sum::<f64>() / many as f64;
         let lead = |x: usize, b: usize| least(possible, |k| lo[x * others + k] - up[b * others + k]);
         let unit = Rc::new(Unit {
@@ -604,6 +606,8 @@ impl Minds {
                     self.counts.vectors[level] += unit.states.len() as u64 * unit.possible.count_ones() as u64;
                     open += least(unit.possible, |k| row[k]);
                     read += unit.possible.count_ones() as usize;
+                    // What the masses of several cells return is added up.
+                    read += (g.stories[n as usize].cells.len() > 1) as usize;
                     let returns = &mut g.stories[n as usize].cells[c].returns;
                     returns.retain(|x| x.0 != a);
                     returns.push((a, row));
@@ -619,8 +623,8 @@ impl Minds {
         let story = &mut g.stories[root as usize];
         if story.opened != 0 && !story.cells.is_empty() {
             story.gaps = (0..own * own).map(|k| story.cells.iter().map(|cell| cell.lead(k / own, k % own)).sum()).collect();
-            // By action whether it has gone on: one product for each action of the models, or one for all.
-            let looked = |cell: &Cell, x: usize| if cell.returned(x).is_some() { cell.unit.possible.count_ones() as usize } else { 1 };
+            // By action whether it has gone on: a product for each action of the models with the return from which it is taken away, or one for all.
+            let looked = |cell: &Cell, x: usize| if cell.returned(x).is_some() { 2 * cell.unit.possible.count_ones() as usize + 1 } else { 1 };
             read += story.cells.iter().map(|cell| (0..own).map(|x| own * looked(cell, x)).sum::<usize>()).sum::<usize>();
         }
         g.blind = known.blind;
@@ -701,8 +705,8 @@ impl Cell {
     pub fn width(&self, a: usize) -> (f64, usize) {
         let Unit { possible, least: low, most, .. } = &*self.unit;
         match self.returned(a) {
-            Some(row) => (self.mass * most[a] - least(*possible, |k| row[k]), 1 + possible.count_ones() as usize),
-            None => (self.mass * (most[a] - low[a]), 2),
+            Some(row) => (self.mass * most[a] - least(*possible, |k| row[k]), 2 + possible.count_ones() as usize),
+            None => (self.mass * (most[a] - low[a]), 3),
         }
     }
 
@@ -715,7 +719,7 @@ impl Cell {
 
     /// The numbers behind the leads of x over b and of b over x.
     pub fn leads_read(&self, x: usize, b: usize) -> usize {
-        [x, b].map(|a| self.returned(a).map_or(1, |_| 2 * self.unit.possible.count_ones() as usize)).iter().sum()
+        [x, b].map(|a| self.returned(a).map_or(1, |_| 2 * self.unit.possible.count_ones() as usize + 1)).iter().sum()
     }
 }
 
@@ -766,6 +770,12 @@ impl Story {
     fn settled(&self) -> Cow<'_, [Atom]> {
         let open: FxHashSet<u32> = self.not_settled().collect();
         if open.is_empty() { Cow::Borrowed(&self.atoms) } else { self.atoms.iter().copied().filter(|x| !open.contains(&x.1)).collect() }
+    }
+
+    /// The numbers behind `margins`: two values and the open part for every pair of two different actions.
+    pub fn margins_read(&self) -> u64 {
+        let own = self.lo.len() as u64;
+        own * (own - 1) * if self.cells.is_empty() { 2 } else { 3 }
     }
 
     pub fn value(&self) -> (f64, f64) {

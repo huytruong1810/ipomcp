@@ -421,8 +421,8 @@ impl Minds {
             self.solve(x)?;
             run.many += 1;
         }
-        // Each probability is compared once, and the first that is too small in every round.
-        self.counts.reads[level] += (run.many - before + 1) as u64;
+        // Each probability is compared once, the first that is too small in every round, and the least one is a division.
+        self.counts.reads[level] += (run.many - before + 2) as u64;
         self.batch.likely = Some(least);
         if let Some(Round { batch: Some(batch), .. }) = self.batch.rounds.last_mut() {
             (batch.few, batch.solved) = (run.many, solved);
@@ -471,7 +471,7 @@ impl Minds {
     fn first_look(&mut self, g: &Graph, (agent, level): (usize, usize), root: u32, one: bool) -> Pass {
         let story = &g.stories[root as usize];
         let (v, margins) = self.judged(story, agent);
-        self.counts.reads[level] += margins.len() as u64;
+        self.counts.reads[level] += story.margins_read();
         self.stand_by(v, &margins, story.lo.len(), self.even[agent]);
         if !known(v, one) {
             return Pass::Solve(Vec::new(), None);
@@ -498,7 +498,7 @@ impl Minds {
             self.bring(g, who);
             let story = &g.stories[root as usize];
             let (v, margins) = self.judged(story, agent);
-            self.counts.reads[level] += (own * own) as u64;
+            self.counts.reads[level] += story.margins_read();
             let holds = charged || story.opened == 0;
             if holds && top {
                 self.stand_by(v, &margins, own, even);
@@ -578,6 +578,8 @@ impl Minds {
                 continue;
             }
             let choice = batch_of(&open, gap, run.solved, self.config.part, even);
+            // A division for every width down to the level.
+            self.counts.reads[level] += choice.wide as u64;
             if self.config.record && top {
                 let all = open.iter().map(|w| w.1).sum();
                 let batch = Batch { gap, room, own: mine, open: all, level: choice.level, narrowest: 0.0, few: choice.few, solved: 0, models: open.len() };
@@ -660,14 +662,15 @@ impl Minds {
                 // In the control what is not solved yet waits like the rest.
                 read += 2;
                 if story.up[a] > story.lo[a] + even {
+                    read += 1;
                     found.waits.push((n, a, weight * (story.up[a] - story.lo[a])));
                 }
             } else if story.table[a].1 > story.table[a].0 + even {
-                read += 2;
+                read += 3;
                 found.waits.push((n, a, weight * (story.table[a].1 - story.table[a].0)));
             }
             if n != root && !story.cells.is_empty() {
-                read += 2;
+                read += 3;
                 found.open += weight * (story.open[a].1 - story.open[a].0);
                 found.at.push((n, a, weight));
             }
@@ -716,10 +719,10 @@ impl Minds {
         }
         let who = (self.items[x as usize].agent, self.items[x as usize].level);
         let n = self.root_story(x)?;
-        let own = self.side[who.0].n;
         self.counts.looked[who.1] += 1;
-        let (v, _) = self.judged(&self.batch.graphs[who.1].stories[n as usize], who.0);
-        self.counts.reads[who.1] += (own * own) as u64;
+        let story = &self.batch.graphs[who.1].stories[n as usize];
+        let (v, _) = self.judged(story, who.0);
+        self.counts.reads[who.1] += story.margins_read();
         self.hold(x, v);
         self.counts.by_tables[who.1] += self.items[x as usize].done as u64;
         Ok(())

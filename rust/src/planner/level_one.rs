@@ -55,14 +55,19 @@ pub fn onward(physics: &dyn Physics, state: u32) -> Option<u64> {
     Some([runner, chaser, goal, (direction == NO_DIR) as i64].iter().fold(0, |x, &y| x << 8 | y as u64))
 }
 
-/// What was counted. A product is one term of a sum, whatever the number of its factors.
+/// What was counted. A product is one term of a sum, whatever the number of its factors, and a division is one. Of numbers that are added up to one all
+/// count, of one that stands alone none. What is only moved, sorted or found by a key does not count.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Counts {
-    /// Making. States looked at to find those that lead on in the same way, and probabilities compared to find observations that tell the same.
+    /// Making. States looked at to find those that lead on in the same way, probabilities compared to find observations that tell the same, and places
+    /// compared to find an equal list.
     pub same: u64,
     /// Products behind the averaged law: one for (own move, partner's move) and the reward, one for (own move, partner's move, next state, observation).
     pub law: u64,
-    /// Products behind the two tables.
+    /// Probabilities added up: those of the same place behind the same observation, those of an observation, and those of observations that tell the same.
+    /// Which part of some news a group of observations is: one for the division.
+    pub joined: u64,
+    /// Products behind the two tables and the reward in each of their sums; in the upper one also what the best next move returns behind some news.
     pub upper: u64,
     pub lower: u64,
     /// Products behind the vectors; numbers added up or compared to leave out those that are nowhere better, and to see where one plan does for all.
@@ -72,8 +77,12 @@ pub struct Counts {
     pub products: u64,
     /// Products of a belief with rewards, entries of the tables and vectors.
     pub lookups: u64,
-    /// Stored numbers read to choose and to keep values up to date.
+    /// Stored numbers read to choose, to add up and to keep values up to date; probabilities of a belief from outside that are added up to one place.
     pub reads: u64,
+    /// For every probability of a belief that is formed two, since all are added up and divided by their sum, and one, since it is compared with those of an
+    /// equal belief or kept.
+    pub scaled: u64,
+    pub equal: u64,
     /// No work: minds looked at and solved, beliefs, beliefs with steps to go, moves followed there, vectors kept.
     pub looked: u64,
     pub solved: u64,
@@ -86,25 +95,26 @@ pub struct Counts {
 
 impl Counts {
     pub fn making(&self) -> u64 {
-        self.same + self.law + self.upper + self.lower + self.vectors + self.compared
+        self.same + self.law + self.joined + self.upper + self.lower + self.vectors + self.compared
     }
 
     pub fn reading(&self) -> u64 {
-        self.products + self.lookups + self.reads
+        self.products + self.lookups + self.reads + self.scaled + self.equal
     }
 
     /// What was counted since `before`: the making and the reading.
     pub fn json(&self, before: &Counts) -> [J; 2] {
         let (x, y) = (self, before);
-        let making = json!({"finding_places": x.same - y.same, "averaged_law": x.law - y.law, "upper_table": x.upper - y.upper, "lower_table": x.lower - y.lower,
-                            "vectors": x.vectors - y.vectors, "comparisons": x.compared - y.compared, "vectors_kept": x.kept - y.kept});
-        let reading = json!({"products": x.products - y.products, "lookups": x.lookups - y.lookups, "bookkeeping": x.reads - y.reads, "looked_at": x.looked - y.looked,
-                             "solved": x.solved - y.solved, "beliefs": x.beliefs - y.beliefs, "histories": x.nodes - y.nodes, "followed": x.followed - y.followed});
+        let making = json!({"finding_places": x.same - y.same, "averaged_law": x.law - y.law, "joined": x.joined - y.joined, "upper_table": x.upper - y.upper,
+                            "lower_table": x.lower - y.lower, "vectors": x.vectors - y.vectors, "comparisons": x.compared - y.compared, "vectors_kept": x.kept - y.kept});
+        let reading = json!({"products": x.products - y.products, "lookups": x.lookups - y.lookups, "bookkeeping": x.reads - y.reads, "scaled": x.scaled - y.scaled,
+                             "equal": x.equal - y.equal, "looked_at": x.looked - y.looked, "solved": x.solved - y.solved, "beliefs": x.beliefs - y.beliefs,
+                             "histories": x.nodes - y.nodes, "followed": x.followed - y.followed});
         [making, reading]
     }
 }
 
-/// Where the work is given up: the most that this object may count, stored numbers that are read left out, and the most memory of the program.
+/// Where the work is given up: the most that this object may count (`LevelOne::spent`), and the most memory of the program.
 #[derive(Clone, Copy, Debug)]
 pub struct Room {
     pub products: u64,
@@ -385,7 +395,7 @@ impl LevelOne {
         self.looks.clear();
     }
 
-    /// All that was counted but the stored numbers that were read.
+    /// What was made, the products of beliefs and the look-ups: what a limit is about.
     pub fn spent(&self) -> u64 {
         self.counts.making() + self.counts.products + self.counts.lookups
     }
@@ -469,13 +479,16 @@ impl LevelOne {
         }
         self.counts.law += rows.len() as u64;
         let mut all: Vec<News> = Vec::new();
-        for behind in added(rows).chunk_by(|x, y| x.0 == y.0) {
+        for behind in added(rows, &mut self.counts.joined).chunk_by(|x, y| x.0 == y.0) {
             let (seen, next) = ((behind[0].0, behind.iter().map(|x| x.2).sum::<f64>()), behind.iter().map(|x| (x.1, x.2)).collect::<Box<[_]>>());
-            let compared = &mut self.counts.same;
-            match all.iter_mut().find(|news| in_proportion(news, &next, seen.1, compared)) {
+            let Counts { same, joined, .. } = &mut self.counts;
+            *joined += all_of(behind.len());
+            match all.iter_mut().find(|news| in_proportion(news, &next, seen.1, same, joined)) {
                 Some(news) => {
                     news.seen = news.seen.iter().copied().chain([seen]).collect();
                     news.next.iter_mut().zip(&next).for_each(|(x, y)| x.1 += y.1);
+                    // The first of these observations counts with the second.
+                    *joined += if news.seen.len() == 2 { 2 * next.len() } else { next.len() } as u64;
                 }
                 None => all.push(News { seen: [seen].into(), next }),
             }
@@ -490,8 +503,8 @@ impl LevelOne {
         if let Some(flow) = &self.places[place as usize].flows[a] {
             return flow.clone();
         }
-        let rows = added(self.news(place, a).iter().flat_map(|x| x.next.iter().map(|&(to, p)| (0, to, p))).collect());
-        let flow: Rc<[(u32, f64)]> = rows.into_iter().map(|x| (x.1, x.2)).collect();
+        let rows = self.news(place, a).iter().flat_map(|x| x.next.iter().map(|&(to, p)| (0, to, p))).collect();
+        let flow: Rc<[(u32, f64)]> = added(rows, &mut self.counts.joined).into_iter().map(|x| (x.1, x.2)).collect();
         self.places[place as usize].flows[a] = Some(flow.clone());
         flow
     }
@@ -523,6 +536,7 @@ impl LevelOne {
                 row[a] += x.most;
                 behind.push(x);
             }
+            self.counts.upper += all_of(1 + behind.len());
             all[a] = behind.into();
         }
         let top = largest(&row[..n]);
@@ -600,10 +614,11 @@ impl LevelOne {
         }
         row[a] = self.rewards(place)[a];
         if r > 1 {
-            for &(to, p) in self.flow(place, a).iter() {
+            let flow = self.flow(place, a);
+            for &(to, p) in flow.iter() {
                 row[a] += self.gamma * p * self.lower(r - 1, to, a);
-                self.counts.lower += 1;
             }
+            self.counts.lower += all_of(1 + flow.len());
         }
         self.lowers[r].put(place, row, set | 1 << a);
         row[a]
@@ -650,14 +665,19 @@ impl LevelOne {
                 let k = told[seen[0] as usize * m + i].0;
                 if k != NONE {
                     let all = &all[i][k as usize];
-                    let sum = |x: &mut dyn Iterator<Item = f64>| x.sum::<f64>();
-                    let part = sum(&mut seen.iter().map(|&o| told[o as usize * m + i].1)) / sum(&mut all.seen.iter().map(|x| x.1));
-                    *news = (k, if seen.len() == all.seen.len() { 1.0 } else { part });
+                    let part = if seen.len() == all.seen.len() {
+                        1.0
+                    } else {
+                        self.counts.joined += all_of(seen.len()) + all_of(all.seen.len()) + 1;
+                        seen.iter().map(|&o| told[o as usize * m + i].1).sum::<f64>() / all.seen.iter().map(|x| x.1).sum::<f64>()
+                    };
+                    *news = (k, part);
                     next.extend(all.next.iter().map(|x| x.0));
                 }
             }
             next.sort_unstable();
             next.dedup();
+            self.counts.same += next.len() as u64;
             let mut terms = Vec::new();
             for (i, &(k, part)) in news.iter().enumerate().filter(|x| x.1.0 != NONE) {
                 let behind = &all[i][k as usize].next;
@@ -724,7 +744,8 @@ impl LevelOne {
             return Ok(returns.clone());
         }
         let places = self.lists[list as usize].places.clone();
-        let (m, mut open) = (places.len(), Vec::new());
+        // At which places anything is added to the reward, which then counts too.
+        let (m, mut open, mut more) = (places.len(), Vec::new(), vec![false; places.len()]);
         let mut fixed: Vec<f64> = places.iter().map(|&place| self.rewards(place)[a]).collect();
         let groups = if k > 1 { self.groups(list, a) } else { Rc::from([]) };
         let told = if k > 1 { self.told(list, a, k) } else { Rc::from([]) };
@@ -733,8 +754,8 @@ impl LevelOne {
                 // One plan does for all.
                 for (i, &(news, part)) in group.news.iter().enumerate().filter(|x| x.1.0 != NONE) {
                     fixed[i] += part * self.uppers[k][places[i] as usize].as_ref().unwrap().behind[a][news as usize].most;
-                    self.counts.vectors += (part != 1.0) as u64;
-                    self.counts.compared += 1;
+                    *if part != 1.0 { &mut self.counts.vectors } else { &mut self.counts.compared } += 1;
+                    more[i] = true;
                 }
                 continue;
             }
@@ -759,10 +780,12 @@ impl LevelOne {
             if part.len() == 1 {
                 fixed.iter_mut().zip(&part.numbers).for_each(|(x, y)| *x += y);
                 self.counts.compared += m as u64;
+                more.fill(true);
             } else {
                 open.push(part);
             }
         }
+        self.counts.compared += more.iter().filter(|&&x| x).count() as u64;
         self.check()?;
         let returns = Rc::new(Returns { fixed, open });
         self.returns.insert((list, a as u8, k as u8), returns.clone());
@@ -783,6 +806,7 @@ impl LevelOne {
             self.counts.compared += (part.width + part.numbers.len()) as u64;
             open.push(ways);
         }
+        self.counts.compared += if open.is_empty() { 0 } else { fixed.len() as u64 };
         let short = Rc::new(Short { fixed, open });
         self.shorts.insert((list, a as u8, k as u8), short.clone());
         Ok(short)
@@ -801,7 +825,8 @@ impl LevelOne {
             if size > 1 << 27 {
                 return Err(Error::Budget("memory".into()));
             }
-            self.counts.compared += size as u64;
+            // Each sum is one of two numbers.
+            self.counts.compared += 2 * size as u64;
             self.check()?;
             let crossed = sums.each().flat_map(|x| part.each().flat_map(move |y| x.iter().zip(y).map(|(x, y)| x + y))).collect();
             sums = self.useful(crossed, m);
@@ -870,8 +895,11 @@ impl LevelOne {
         let mut k = head;
         while k != NONE {
             let known = &self.beliefs[k as usize];
-            if known.list == list && self.weights[known.from as usize..][..m].iter().zip(weights).map(|(x, y)| (x - y).abs()).sum::<f64>() <= SAME {
-                return k;
+            if known.list == list {
+                self.counts.equal += m as u64;
+                if self.weights[known.from as usize..][..m].iter().zip(weights).map(|(x, y)| (x - y).abs()).sum::<f64>() <= SAME {
+                    return k;
+                }
             }
             k = known.alike;
         }
@@ -879,6 +907,7 @@ impl LevelOne {
         self.beliefs.push(Belief { list, from: self.weights.len() as u32, opened: [NONE; MOST], alike: head });
         self.weights.extend_from_slice(weights);
         self.heads.insert(hash, k);
+        self.counts.equal += m as u64;
         self.counts.beliefs += 1;
         k
     }
@@ -908,6 +937,7 @@ impl LevelOne {
             self.counts.products += group.terms.len() as u64;
             let total: f64 = after.iter().sum();
             after.iter_mut().for_each(|x| *x /= total);
+            self.counts.scaled += 2 * after.len() as u64;
             self.branches[k] = (total, self.number(group.next, &after));
             self.scratch = after;
         }
@@ -918,17 +948,20 @@ impl LevelOne {
 
     /// By move a number that no policy exceeds: what the best move returns at most at every place, less what this one lacks there.
     fn bounds(&mut self, b: u32, r: usize) -> Row {
-        let ((places, weights), mut top, mut less) = (self.places_of(b), 0.0, [0.0; MOST]);
+        let ((places, weights), mut top, mut less, mut best) = (self.places_of(b), 0.0, [0.0; MOST], every(self.n));
         for (&place, k) in places.iter().zip(weights) {
             self.upper(r, place);
             let (upper, w) = (self.uppers[r][place as usize].as_mut().unwrap(), self.weights[k]);
             top += w * upper.top;
+            best &= upper.set;
             (0..self.n).filter(|a| upper.set >> a & 1 == 0).for_each(|a| less[a] += w * (upper.row[a] - upper.top));
             let others = (self.n - upper.set.count_ones() as usize) as u64;
             self.counts.lookups += 1 + others;
             self.counts.upper += if upper.read { 0 } else { others };
             upper.read = true;
         }
+        // What the best moves return is added to what each of the others lacks somewhere.
+        self.counts.reads += (self.n - best.count_ones() as usize) as u64;
         less[..self.n].iter_mut().for_each(|x| *x += top + self.pads[r]);
         less
     }
@@ -1023,34 +1056,38 @@ impl LevelOne {
         let short = self.short(list, a, r)?;
         let mut x = times(&short.fixed, &self.weights[from as usize..]);
         self.counts.lookups += short.fixed.len() as u64;
+        self.counts.reads += short.open.len() as u64;
         for ways in &short.open {
             x += self.lacking(ways, from);
         }
         Ok(x)
     }
 
+    /// What the upper table says of a move at a node less what its parts lack. Two numbers may stand for a part: what the next move lacks, and by how much the
+    /// belief there has come down as far as it has been worked on.
+    fn left(&mut self, look: usize) -> f64 {
+        let (told, parts) = &self.looks[look];
+        let part = |x: &Part| x.less + if x.node == NONE { 0.0 } else { x.p * (self.nodes[x.node as usize].top - self.nodes[x.node as usize].first) };
+        self.counts.reads += all_of(1 + parts.iter().map(|x| (x.less != 0.0) as usize + (x.node != NONE) as usize).sum::<usize>());
+        told + parts.iter().map(part).sum::<f64>()
+    }
+
     /// The value of a move, or an upper value below `floor`; whether it is the value. The upper table's comes first. Behind every group of observations it is
     /// brought down in steps: by the next move, which has to be one for all places, and by the belief there.
     fn look_ahead(&mut self, k: usize, a: usize, floor: f64) -> Result<(f64, bool), Error> {
         let Node { belief: b, r, q, ahead, .. } = self.nodes[k];
-        let (r, look, Belief { list, from, .. }) = (r as usize, ahead[a] as usize, self.beliefs[b as usize]);
-        let look = if ahead[a] == NONE {
+        let (r, mut look, Belief { list, from, .. }) = (r as usize, ahead[a] as usize, self.beliefs[b as usize]);
+        if ahead[a] == NONE {
             let ahead = self.ahead(list, a, r);
             let mut parts: Vec<Part> = ahead.rest.iter().map(|&group| Part { group, less: 0.0, node: NONE, p: 0.0 }).collect();
             for (i, ways) in &ahead.ways {
                 parts[*i].less = self.lacking(ways, from);
             }
-            self.nodes[k].ahead[a] = self.looks.len() as u32;
+            look = self.looks.len();
+            self.nodes[k].ahead[a] = look as u32;
             self.looks.push((q[a], parts));
-            self.looks.len() - 1
-        } else {
-            self.counts.reads += self.looks[look].1.len() as u64;
-            look
-        };
-        // What the table says less what the parts lack, the belief behind a part as far as it has been worked on.
-        let part = |one: &Self, x: &Part| x.less + if x.node == NONE { 0.0 } else { x.p * (one.nodes[x.node as usize].top - one.nodes[x.node as usize].first) };
-        let sum = |one: &Self| one.looks[look].0 + one.looks[look].1.iter().map(|x| part(one, x)).sum::<f64>();
-        let mut x = sum(self);
+        }
+        let mut x = self.left(look);
         if r == 2 {
             // Behind the next move there is nothing.
             return Ok((x - self.pads[r], true));
@@ -1067,18 +1104,18 @@ impl LevelOne {
                 let (p, next) = self.branch(b, a, y.group)?;
                 (y.p, y.node) = (self.gamma * p, self.node(next, r - 1)? as u32);
                 self.looks[look].1[i] = y;
-                x = sum(self);
+                x = self.left(look);
             }
             let next = y.node as usize;
-            // What this belief has to be worth for the move to reach the floor.
+            // What this belief has to be worth for the move to reach the floor: a division, added to what it may be worth.
+            self.counts.reads += 2;
             self.value(next, self.nodes[next].top + (floor - x) / y.p)?;
-            x = sum(self);
+            x = self.left(look);
             if x >= floor && !self.nodes[next].solved {
                 // Rounding: it lies below what it has to be worth, and the sum does not show it.
                 self.value(next, f64::NEG_INFINITY)?;
-                x = sum(self);
+                x = self.left(look);
             }
-            self.counts.reads += 1;
             if x < floor {
                 return Ok((x, false));
             }
@@ -1090,8 +1127,10 @@ impl LevelOne {
 
     /// The number of a mind: its belief over states, of total 1. It holds until `forget`.
     pub fn mind(&mut self, belief: &[(u32, f64)]) -> u32 {
-        let rows = added(belief.iter().filter(|x| x.1 > 0.0).map(|&(state, w)| (0, self.place(state), w)).collect());
+        let rows = belief.iter().filter(|x| x.1 > 0.0).map(|&(state, w)| (0, self.place(state), w)).collect();
+        let rows = added(rows, &mut self.counts.reads);
         let total: f64 = rows.iter().map(|x| x.2).sum();
+        self.counts.scaled += 2 * rows.len() as u64;
         let (places, weights): (Vec<u32>, Vec<f64>) = rows.into_iter().map(|x| (x.1, x.2 / total)).unzip();
         let list = self.list(places);
         self.number(list, &weights)
@@ -1181,9 +1220,15 @@ impl LevelOne {
     }
 }
 
+/// What it counts to add up `n` numbers.
+pub(super) fn all_of(n: usize) -> u64 {
+    if n > 1 { n as u64 } else { 0 }
+}
+
 /// (first key, second key, weight), sorted, the weights of equal keys added up.
-fn added(mut rows: Vec<(u32, u32, f64)>) -> Vec<(u32, u32, f64)> {
+fn added(mut rows: Vec<(u32, u32, f64)>, joined: &mut u64) -> Vec<(u32, u32, f64)> {
     rows.sort_by_key(|x| (x.0, x.1));
+    *joined += rows.chunk_by(|x, y| (x.0, x.1) == (y.0, y.1)).map(|x| all_of(x.len())).sum::<u64>();
     rows.dedup_by(|x, known| {
         let same = (x.0, x.1) == (known.0, known.1);
         known.2 += if same { x.2 } else { 0.0 };
@@ -1198,8 +1243,9 @@ fn near(x: f64, y: f64) -> bool {
 }
 
 /// Whether an observation with the places `next` behind it and the probability `p` tells the same as those of `news`.
-fn in_proportion(news: &News, next: &[(u32, f64)], p: f64, compared: &mut u64) -> bool {
+fn in_proportion(news: &News, next: &[(u32, f64)], p: f64, compared: &mut u64, joined: &mut u64) -> bool {
     let all: f64 = news.seen.iter().map(|x| x.1).sum();
+    *joined += all_of(news.seen.len());
     news.next.len() == next.len() && news.next.iter().zip(next).all(|(x, y)| {
         *compared += 1;
         x.0 == y.0 && near(x.1 * p, y.1 * all)

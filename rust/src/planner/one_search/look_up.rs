@@ -50,6 +50,8 @@ impl Minds {
         self.counts.updates[1] += table.counts.products - before.products;
         self.counts.lookups[1] += table.counts.lookups - before.lookups;
         self.counts.reads[1] += table.counts.reads - before.reads;
+        self.counts.scaled[1] += table.counts.scaled - before.scaled;
+        self.counts.equal[1] += table.counts.equal - before.equal;
         answer
     }
 

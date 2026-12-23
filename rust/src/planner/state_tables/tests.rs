@@ -101,7 +101,7 @@ pub(in crate::planner) fn random(seed: i64) -> Rc<dyn Physics> {
 // ---------------------------------------------------------------- the numbers
 
 /// By steps to go: the states that any actions of both agents can reach from the start of the game.
-fn layers(physics: &Rc<dyn Physics>, horizon: usize) -> Vec<BTreeSet<u32>> {
+pub(in crate::planner) fn layers(physics: &Rc<dyn Physics>, horizon: usize) -> Vec<BTreeSet<u32>> {
     let mut out = vec![BTreeSet::new(); horizon + 1];
     out[horizon] = physics.initial().iter().filter(|x| x.1 > 0.0).map(|x| x.0).collect();
     for r in (1..horizon).rev() {
@@ -211,7 +211,13 @@ fn check_physics(physics: &Rc<dyn Physics>, side: &mut Side, f: &mut Frontier, l
             theirs.sort_unstable_by_key(|x| (x.0, x.1));
             assert!(near(average.reward, kernel.reward) && average.rows.len() == theirs.len());
             assert!(average.rows.iter().zip(&theirs).all(|(x, y)| (x.0, x.1) == (y.0, y.1) && near(x.2, y.2)));
-            assert_eq!(average.own, (0..side.others).map(|b| side.event(s, a, b).own).sum::<u64>());
+            // The same next state behind the same observation under several actions of the other agent: these probabilities are added up.
+            let mut ways: FxHashMap<(u32, u32), usize> = FxHashMap::default();
+            for b in 0..side.others {
+                let event = side.event(s, a, b);
+                event.next.iter().flat_map(|x| x.own.iter().filter(|o| x.p * o.1 > 0.0).map(|o| (o.0, x.to))).for_each(|key| *ways.entry(key).or_default() += 1);
+            }
+            assert_eq!(average.own, (0..side.others).map(|b| side.event(s, a, b).own).sum::<u64>() + ways.values().map(|&n| all_of(n)).sum::<u64>());
         }
     }
 }
@@ -302,9 +308,21 @@ impl Count<'_> {
         kept.len()
     }
 
-    /// For each entry of an own action: the states given away and the different beliefs over several states, with their weights.
-    fn later(&self, s: u32, a: usize, entry: usize, known: bool) -> (Vec<(u32, u64)>, BTreeSet<Vec<(u32, u64)>>, u64) {
+    /// In how many ways each next state comes about: those with several are added up.
+    fn ways(&self, s: u32, a: usize, entry: usize, known: bool) -> u64 {
+        let mut ways: FxHashMap<u32, usize> = FxHashMap::default();
+        for b in if known { 0..self.side.others } else { entry..entry + 1 } {
+            let law = self.side.physics.transition(s, self.side.joint(a, b));
+            law.iter().filter(|t| t.p > 0.0 && !self.side.physics.terminal(t.to)).for_each(|t| *ways.entry(self.one(t.to)).or_default() += 1);
+        }
+        ways.into_values().map(all_of).sum()
+    }
+
+    /// For each entry of an own action: the states given away and the different beliefs over several states, with their weights; the products, and the
+    /// probabilities that are added up: ways to one state behind one observation, observations that leave the same belief or the same one state.
+    fn later(&self, s: u32, a: usize, entry: usize, known: bool) -> (Vec<(u32, u64)>, BTreeSet<Vec<(u32, u64)>>, [u64; 2]) {
         let mut seen: FxHashMap<u32, FxHashMap<u32, f64>> = FxHashMap::default();
+        let mut ways: FxHashMap<(u32, u32), usize> = FxHashMap::default();
         let mut products = 0;
         for b in if known { 0..self.side.others } else { entry..entry + 1 } {
             let joint = self.side.joint(a, b);
@@ -313,28 +331,32 @@ impl Count<'_> {
                     products += 1;
                     if l > 0.0 {
                         *seen.entry(o).or_default().entry(self.one(t.to)).or_default() += t.p * l;
+                        *ways.entry((o, self.one(t.to))).or_default() += 1;
                     }
                 }
             }
         }
-        let (mut alone, mut shared): (FxHashMap<u32, f64>, FxHashMap<Vec<(u32, u64)>, f64>) = Default::default();
+        let (mut alone, mut shared): (FxHashMap<u32, (f64, usize)>, FxHashMap<Vec<(u32, u64)>, (f64, usize)>) = Default::default();
+        let also = |known: &mut (f64, usize), weight: f64| *known = (known.0 + weight, known.1 + 1);
         for belief in seen.values() {
             let weight: f64 = belief.values().sum();
             if belief.len() == 1 {
-                *alone.entry(*belief.keys().next().unwrap()).or_default() += weight;
+                also(alone.entry(*belief.keys().next().unwrap()).or_default(), weight);
             } else {
                 let mut key: Vec<(u32, u64)> = belief.iter().map(|(&to, p)| (to, (p / weight * 1e12).round() as u64)).collect();
                 key.sort_unstable();
-                *shared.entry(key).or_default() += weight;
+                also(shared.entry(key).or_default(), weight);
             }
         }
-        let mut alone: Vec<(u32, u64)> = alone.into_iter().map(|(to, p)| (to, (p * 1e12).round() as u64)).collect();
+        let twice = ways.into_values().map(all_of).sum::<u64>() + alone.values().map(|x| all_of(x.1)).sum::<u64>();
+        let twice = twice + shared.iter().map(|(key, x)| key.len() as u64 * all_of(x.1)).sum::<u64>();
+        let mut alone: Vec<(u32, u64)> = alone.into_iter().map(|(to, x)| (to, (x.0 * 1e12).round() as u64)).collect();
         alone.sort_unstable();
-        let shared = shared.into_iter().map(|(mut key, w)| {
+        let shared = shared.into_iter().map(|(mut key, (w, _))| {
             key.push((u32::MAX, (w * 1e12).round() as u64));
             key
         });
-        (alone, shared.collect(), products)
+        (alone, shared.collect(), [products, twice])
     }
 
     fn need(&mut self, r: usize, s: u32, a: usize, known: bool) {
@@ -351,18 +373,23 @@ impl Count<'_> {
         }
     }
 
-    fn products(&mut self) -> u64 {
+    /// The products, and the numbers that are added up besides.
+    fn products(&mut self) -> [u64; 2] {
         let (n, others) = (self.side.n, self.side.others);
         let states = |known: bool, least: usize| self.needed.iter().filter(|x| x.0 >= least && (!known || x.3)).map(|x| x.1).collect::<BTreeSet<u32>>();
         // Rewards by both actions at every state, and once more where they are averaged; then the likelihoods at states with a later step, and
         // the probabilities of the next states where they are averaged.
         let mut products = ((states(false, 1).len() + states(true, 1).len()) * n * others) as u64;
+        let mut added = 0;
         for known in [false, true] {
             let entries = if known { 1 } else { others };
             for s in self.needed.iter().filter(|x| x.0 > 1 && x.3 == known).map(|x| x.1).collect::<BTreeSet<u32>>() {
                 for (a, entry) in (0..n).flat_map(|a| (0..entries).map(move |e| (a, e))) {
+                    added += self.ways(s, a, entry, known);
                     if self.law(s, a, entry, known).len() > 1 {
-                        products += self.later(s, a, entry, known).2;
+                        let [new, twice] = self.later(s, a, entry, known).2;
+                        products += new;
+                        added += twice;
                     }
                     if known {
                         products += (0..others).map(|b| self.law(s, a, b, false).len() as u64).sum::<u64>();
@@ -372,6 +399,9 @@ impl Count<'_> {
         }
         for (r, s, a, known) in self.needed.clone().into_iter().filter(|x| x.0 > 1) {
             let entries = if known { 1 } else { others };
+            // The reward and what comes later, where the game may go on.
+            let own = if a == usize::MAX { 0..n } else { a..a + 1 };
+            added += 2 * own.flat_map(|a| (0..entries).map(move |e| (a, e))).filter(|&(a, e)| !self.law(s, a, e, known).is_empty()).count() as u64;
             if a == usize::MAX {
                 let mut different = BTreeSet::new();
                 for (own, entry) in (0..n).flat_map(|a| (0..entries).map(move |e| (a, e))) {
@@ -380,6 +410,8 @@ impl Count<'_> {
                 }
                 for (alone, shared) in different {
                     products += alone.len() as u64;
+                    // What is best behind each of several beliefs is one of the numbers added up.
+                    added += if alone.len() + shared.len() > 1 { shared.len() as u64 } else { 0 };
                     for belief in shared {
                         let states: Vec<u32> = belief[..belief.len() - 1].iter().map(|x| x.0).collect();
                         products += (self.kept(r - 1, &states, known) * states.len()) as u64;
@@ -395,7 +427,7 @@ impl Count<'_> {
                 }
             }
         }
-        products + self.looked.borrow().len() as u64
+        [products + self.looked.borrow().len() as u64, added]
     }
 }
 
@@ -419,13 +451,47 @@ fn products_counted_a_second_time() {
                     side.repeated(horizon, state, question == 3);
                     asked.extend((0..side.n).map(|a| (a, question == 3)));
                 }
-                let made = side.table_products();
+                let made = side.made;
                 let mut count = Count { side: &side, frontier: frontier(&physics, agent), looked: Default::default(), one: Default::default(), needed: BTreeSet::new() };
                 asked.iter().for_each(|&(a, known)| count.need(horizon, state, a, known));
-                assert_eq!(made, count.products(), "{} agent {agent}, question {question}", physics.name());
+                assert_eq!([made.products, made.added], count.products(), "{} agent {agent}, question {question}", physics.name());
+                assert_eq!(side.table_products(), made.products + made.added + made.compared);
             }
         }
     }
+}
+
+/// The work for both kinds of tables, fixed: products, numbers added up, numbers compared. Whoever changes it has to look at it.
+#[test]
+fn work_is_as_it_was() {
+    let mut found = Vec::new();
+    for (name, horizon) in [("tiger-joint-v1", 4), ("uav-v1", 3), ("pe-r5-v1", 4), ("random-3", 4), ("random-7", 4)] {
+        let physics = name.strip_prefix("random-").map_or_else(|| variants::physics(name).unwrap(), |seed| random(seed.parse().unwrap()));
+        for agent in 0..2 {
+            let made = [false, true].map(|known| {
+                let mut side = Side::new(&physics, agent, GAMMA, horizon);
+                for &(s, _) in physics.initial().iter() {
+                    side.best(horizon, s, known);
+                    side.repeated(horizon, s, known);
+                }
+                [side.made.products, side.made.added, side.made.compared]
+            });
+            found.push((name, agent, made));
+        }
+    }
+    let right = [
+        ("tiger-joint-v1", 0, [[366, 420, 396], [490, 398, 362]]),
+        ("tiger-joint-v1", 1, [[366, 420, 396], [490, 398, 362]]),
+        ("uav-v1", 0, [[1850, 2216, 6792], [6006, 2538, 5378]]),
+        ("uav-v1", 1, [[1958, 2600, 6322], [5746, 2674, 4934]]),
+        ("pe-r5-v1", 0, [[2610, 1818, 5844], [5484, 906, 1785]]),
+        ("pe-r5-v1", 1, [[2658, 1914, 5412], [5532, 906, 1725]]),
+        ("random-3", 0, [[429, 275, 428], [410, 218, 465]]),
+        ("random-3", 1, [[305, 279, 257], [328, 195, 224]]),
+        ("random-7", 0, [[936, 593, 1251], [942, 339, 636]]),
+        ("random-7", 1, [[1003, 579, 1251], [958, 346, 706]]),
+    ];
+    assert_eq!(found, right, "the work has changed");
 }
 
 /// The same domain with every state an entry of its own.
@@ -485,7 +551,8 @@ impl Physics for Apart {
 /// Every start of the study and every variant: with one entry for the states that lead on in the same way both tables tell of every state, with any number
 /// of steps to go, for every action of one agent and of both, the same returns to the last bit as with an entry for each state. Against level 0 alone,
 /// where three moves of four can lead to one entry, 0.75 v is rounded once more than three times 0.25 v: there up to two units in the last place for each
-/// step, of the 64 that a bound is moved outward. Where there are no such states, nothing is made otherwise either.
+/// step, of the 64 that a bound is moved outward. Where there are no such states, nothing is made otherwise either. Nothing is made for a state that has
+/// been made for the first of its kind, and what is seen on arrival is what the state itself shows, not the first of its kind.
 #[test]
 fn one_entry_for_all_that_lead_on_alike() {
     let mut names: Vec<(String, usize)> = PE_RUNNER_STARTS.iter().flat_map(|r| PE_CHASER_STARTS.map(|c| (format!("pe-r{r}-c{c}"), 6))).collect();
@@ -500,6 +567,7 @@ fn one_entry_for_all_that_lead_on_alike() {
         let (apart, layers): (Rc<dyn Physics>, _) = (Rc::new(Apart(physics.clone())), layers(&physics, horizon));
         for agent in 0..2 {
             let (mut one, mut each) = (Side::new(&physics, agent, GAMMA, horizon), Side::new(&apart, agent, GAMMA, horizon));
+            let mut few = Side::new(&physics, agent, GAMMA, horizon);
             let mut same = |x: &[f64], y: &[f64], what: &str, r: usize, s: u32, known: bool| {
                 assert_eq!(x.len(), y.len());
                 for (x, y) in x.iter().zip(y).map(|(&x, &y)| (x, y)) {
@@ -523,12 +591,33 @@ fn one_entry_for_all_that_lead_on_alike() {
                     let (x, y) = (one.pair(r, s), each.pair(r, s));
                     same(x.up, y.up, "the most by both actions", r, s, false);
                     same(x.lo, y.lo, "the least by both actions", r, s, false);
+                    let first = one.first(s);
+                    for known in [false, true] {
+                        few.best(r, first, known);
+                        few.repeated(r, first, known);
+                        few.rewards(first, known);
+                    }
+                    few.pair(r, first);
                 }
             }
+            let looked = |side: &Side| side.firsts.iter().filter(|&&x| x > 0).count() as u64 * name.starts_with("pe") as u64;
+            assert_eq!(one.table_products() - looked(&one), few.table_products() - looked(&few), "{name}: products for a state whose kind was known");
             let made = [one.table_products(), each.table_products()];
             assert!(if name.starts_with("pe") { 2 * made[0] < made[1] } else { made[0] == made[1] }, "{name}: {made:?} products");
             fewer[0] += made[0];
             fewer[1] += made[1];
+            let (n, others) = (one.n, one.others);
+            for (&s, x) in layers.iter().flatten().flat_map(|s| (0..n * others).map(move |x| (s, x))) {
+                let (a, b) = (x / others, x % others);
+                one.laws(s, a, b, false);
+                let mut right = Vec::new();
+                for t in physics.transition(s, one.joint(a, b)).iter().filter(|t| t.p > 0.0 && !physics.terminal(t.to)) {
+                    let to = one.first(t.to);
+                    right.extend(physics.observe(t.to, one.joint(a, b), agent).iter().map(|&(o, l)| (o, to, t.p * l)));
+                }
+                one.sights(a, false, true);
+                assert_eq!(one.paper.rows, right, "{name}: what is seen on arrival");
+            }
         }
     }
     println!("{compared} numbers compared, {rounded} rounded otherwise, by at most {furthest} units; products {fewer:?}");

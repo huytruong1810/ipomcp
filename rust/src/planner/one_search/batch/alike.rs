@@ -97,6 +97,7 @@ impl Told {
         for (&o, seen) in &told {
             if let Some((first, its)) = kinds.iter().find(|kind| in_proportion(seen, kind.1, &mut self.made)) {
                 found.others.push((o, *first, seen[0].1 / its[0].1));
+                self.made += 1;
                 continue;
             }
             kinds.push((o, seen));
