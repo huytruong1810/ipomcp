@@ -21,9 +21,11 @@ const OTHERS: [&str; 14] = [
 ];
 /// Those that ask `level_one.rs` about models of level 1.
 const ASKING: [&str; 7] = ["bb-early-last0", "bb-early-last1", "bb-early-last2", "hsvi-early-last1", "hsvi-early-last3", "s3-early-last0", "s3-early-last2"];
+/// Those that work out again what several products have in common.
+const PLAIN: [&str; 5] = ["bb-plain", "bb-early-last1-plain", "hsvi-plain", "hsvi-early-last1-plain", "s3-early-plain"];
 
 fn every_method() -> impl Iterator<Item = &'static str> {
-    LADDER.into_iter().chain(ASKING).chain(OTHERS)
+    LADDER.into_iter().chain(ASKING).chain(OTHERS).chain(PLAIN)
 }
 
 /// Problems on which an early end needed more products than the late one.
@@ -225,6 +227,11 @@ impl Engine {
 
     fn rewards(&self) -> FxHashMap<(u32, usize), f64> {
         self.known(|m, cid, out| out.extend((0..MOST).map(|a| ((cid, a), self.mind(m).rewards[a])).filter(|x| !x.1.is_nan())))
+    }
+
+    /// The beliefs whose masses of physical state and other agent's action were added up.
+    fn paired(&self) -> FxHashSet<u32> {
+        self.all().into_iter().filter(|&m| self.mind(m).pairs.known()).map(|m| self.object(m).cid).collect()
     }
 
     fn outlooks(&self) -> FxHashMap<(u32, usize), Vec<(u32, f64)>> {
@@ -1186,7 +1193,7 @@ fn products_counted_twice() {
     for (name, level, horizon, steps) in [("tiger-joint-v3", 2, 3, 1), ("tiger-joint-v1", 3, 2, 0), ("uav-v4", 2, 2, 1), ("rc-cap4-v2", 2, 6, 1), ("pe-r5-v1", 2, 4, 2)] {
         let physics = variants::physics(name).unwrap();
         for case in cases(name, &physics, level, horizon, steps, 2) {
-            for method in LADDER.iter().chain(&OTHERS) {
+            for method in LADDER.iter().chain(&OTHERS).chain(PLAIN.iter().filter(|x| !x.contains("-last"))) {
                 let (mut e, m) = engine(&case, method);
                 e.decide(&m, None).0.unwrap();
                 let m = e.number(&m);
@@ -1264,6 +1271,40 @@ fn observations_that_lead_to_the_same_model_are_one() {
     assert!(saved["tiger"] > 1000 && saved["uav"] > 1000 && steps[0] > 4 * steps[1] && exact[0] > 4 * exact[1]);
 }
 
+/// The masses added up first change neither the search nor what it finds, up to rounding, and never cost more than they save.
+#[test]
+fn rewards_come_from_masses_added_up_once() {
+    let (mut saved, mut steps) = (FxHashMap::<&str, [u64; 2]>::default(), [0; 2]);
+    for (name, level, horizon, steps_before) in [("tiger-joint-v1", 2, 3, 2), ("tiger-joint-v3", 3, 2, 1), ("uav-v2", 2, 3, 1), ("uav-v1", 3, 2, 0), ("pe-r5-v1", 2, 4, 2)] {
+        let physics = variants::physics(name).unwrap();
+        for case in cases(name, &physics, level, horizon, steps_before, 2) {
+            for method in ["bb", "bb-early", "s2", "s5", "hsvi", "hsvi-early", "s3-early", "s3-early-last1"] {
+                let what = format!("{} {method}", case.name);
+                let (rules, (mut e, m)) = (Rules::named(method).unwrap(), engine(&case, method));
+                let mut apart = Engine::new(physics.clone(), level, horizon, Rules { pooled: false, ..rules }, u64::MAX);
+                let ((end, x, rounds), (other, y, its_rounds)) = (e.decide(&m, None), apart.decide(&m, None));
+                assert!(end.is_ok() && other.is_ok());
+                assert!(leader(&x) == leader(&y) && x.iter().zip(&y).all(|(x, y)| (x.0 - y.0).abs() < 1e-9 && (x.1 - y.1).abs() < 1e-9 || rounds != its_rounds), "{what}: {x:?} is not {y:?}");
+                let same = rounds == its_rounds && e.work.iter().zip(&apart.work).all(|(x, y)| x.rounds == y.rounds && x.histories == y.histories);
+                steps[!same as usize] += 1;
+                let rows = |e: &Engine, kinds: &[usize]| e.work[2..].iter().flat_map(|w| kinds.iter().map(|&k| w.rows[k])).sum::<u64>();
+                let (with, without) = (rows(&e, &[REWARD, PAIR]), rows(&apart, &[REWARD]));
+                assert_eq!(rows(&apart, &[PAIR]), 0);
+                if same {
+                    // Every belief asks for the reward of one action at least: the masses of one action are at most twice its products.
+                    assert!(with <= 2 * without, "{what}: {with} products behind the rewards, {without} before");
+                    assert_eq!(rows(&e, &[OUTLOOK, HISTORY, MODEL]), rows(&apart, &[OUTLOOK, HISTORY, MODEL]), "{what}: other products");
+                }
+                let x = saved.entry(name.split('-').next().unwrap()).or_default();
+                (x[0], x[1]) = (x[0] + with, x[1] + without);
+            }
+        }
+        belief::reset();
+    }
+    println!("products behind the rewards with the masses and without {saved:?}; decisions with the same search, with another {steps:?}");
+    assert!(saved["tiger"][0] < saved["tiger"][1] && saved["uav"][0] < saved["uav"][1] && saved["pe"][0] <= saved["pe"][1] && steps[0] > 4 * steps[1]);
+}
+
 /// With `level_one.rs` the search above level 1 is the same and does no more than without it. Its reading is all the work of level 1 and its making a
 /// part of the tables, but for the models that are left to the search here.
 #[test]
@@ -1335,7 +1376,7 @@ fn count_again(e: &Engine, start: &Rc<Model>) -> u64 {
     // Observations of the other agent that lead it to the same model are one.
     let ways = |other: u32, to: u32, joint: Joint, agent: usize| -> usize {
         let law = e.physics.observe(to, joint, agent);
-        if e.rules.merge { law.iter().map(|x| successors[&(other, joint[agent], x.0)].cid).collect::<FxHashSet<_>>().len() } else { law.len() }
+        if e.rules.merge && e.rules.together { law.iter().map(|x| successors[&(other, joint[agent], x.0)].cid).collect::<FxHashSet<_>>().len() } else { law.len() }
     };
     // Every (action of j, next state) of an atom of `m` under `a`: what follows it, the last argument the atom's model if it is above level 0.
     let sum = |cid: &u32, a: usize, ended: bool, each: &dyn Fn(u32, Joint, usize, Option<u32>) -> usize| -> u64 {
@@ -1353,12 +1394,25 @@ fn count_again(e: &Engine, start: &Rc<Model>) -> u64 {
         n as u64
     };
     let seen = |to, joint, agent| e.physics.observe(to, joint, agent);
-    let rewards = e.rewards().keys().map(|(cid, a)| sum(cid, *a, true, &|_, _, _, _| 0)).sum::<u64>();
+    // From how many atoms the mass of a physical state with an action of the other agent comes.
+    let pairs = |cid: &u32| -> FxHashMap<(u32, usize), u64> {
+        let mut out = FxHashMap::default();
+        for (state, other, _) in &models[cid].belief.as_ref().unwrap().mass {
+            laws[&other.cid].iter().for_each(|&(b, _)| *out.entry((*state, b)).or_default() += 1);
+        }
+        out
+    };
+    let pooled = |cid: &u32| e.pooled(models[cid].frame.level);
+    let masses = e.paired().iter().map(|cid| pairs(cid).values().filter(|&&n| n > 1).sum::<u64>()).sum::<u64>();
+    let rewards = e.rewards().keys().map(|(cid, a)| if pooled(cid) { pairs(cid).len() as u64 } else { sum(cid, *a, true, &|_, _, _, _| 0) }).sum::<u64>();
     let outlooks = e.outlooks().keys().map(|(cid, a)| sum(cid, *a, false, &|to, j, me, _| seen(to, j, me).len())).sum::<u64>();
     let whole = opened.keys().map(|(cid, a)| sum(cid, *a, false, &|to, j, me, other| seen(to, j, me).len() * other.map_or(1, |x| ways(x, to, j, 1 - me)))).sum::<u64>();
     let single = successors.keys().filter(|(cid, a, _)| !opened.contains_key(&(*cid, *a)) || e.rules.enumerate);
     let single = single.map(|(cid, a, o)| sum(cid, *a, false, &|to, j, me, other| 1 + other.filter(|_| seen(to, j, me).iter().any(|x| x.0 == *o)).map_or(0, |x| ways(x, to, j, 1 - me))));
-    rewards + outlooks + whole + single.sum::<u64>()
+    // The masses are made for the beliefs of which a reward was asked for, and for no other.
+    let paid: FxHashSet<u32> = e.rewards().keys().map(|x| x.0).filter(|cid| pooled(cid)).collect();
+    assert_eq!(paid, e.paired(), "beliefs whose masses were added up");
+    masses + rewards + outlooks + whole + single.sum::<u64>()
 }
 
 /// The numbers that an enumeration reads beside its products: the values of all actions of every child, and those of every model at its best actions.

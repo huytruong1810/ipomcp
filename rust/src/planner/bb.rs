@@ -100,6 +100,9 @@ pub struct Rules {
     /// Where a belief moves on, observations of the other agent that lead it to the same model are one, their probabilities added up first. Only with
     /// `merge`: else every belief is the one of the exact filter to the last bit.
     together: bool,
+    /// The masses of physical state and other agent's action are added up once for a belief, and the rewards of all own actions are worked out from
+    /// them. Above level 1, and only with `merge`.
+    pooled: bool,
     /// Models of level 1 are solved by `level_one.rs`, this many of their last steps from vectors, else by the search here.
     last: Option<usize>,
     /// A habit that it had until commit 90bdba5: a new history gets the observation probabilities of all its actions. The timed program makes them for
@@ -108,8 +111,12 @@ pub struct Rules {
 }
 
 impl Rules {
-    /// `NAME-apart`: the same with equal histories kept apart. `NAME-last1`: the same with models of level 1 solved by `level_one.rs`.
+    /// `NAME-apart`: the same with equal histories kept apart. `NAME-last1`: the same with models of level 1 solved by `level_one.rs`. `NAME-plain`: the
+    /// same where what several products have in common is worked out again for each of them.
     pub fn named(method: &str) -> Option<Rules> {
+        if let Some(name) = method.strip_suffix("-plain") {
+            return Rules::named(name).filter(|rules| rules.merge && !rules.enumerate).map(|rules| Rules { together: false, pooled: false, ..rules });
+        }
         if let Some((name, last)) = method.rsplit_once("-last") {
             let (last, rules) = ((0..4).find(|k| last == k.to_string())?, Rules::named(name)?);
             return (rules.merge && !rules.enumerate && !rules.habits).then_some(Rules { last: Some(last), ..rules });
@@ -133,6 +140,7 @@ impl Rules {
             merge: true,
             habits: false,
             together: true,
+            pooled: true,
             last: None,
             all_outlooks: false,
         };
@@ -173,19 +181,21 @@ impl Rules {
 // ---------------------------------------------------------------- the work
 
 /// What a product belongs to: the expected reward of an action, the probabilities of its observations, the nested belief of a history, the
-/// update of a model inside such a belief.
+/// update of a model inside such a belief, the masses of physical state and other agent's action that are added up over the models.
 const REWARD: usize = 0;
 const OUTLOOK: usize = 1;
 const HISTORY: usize = 2;
 const MODEL: usize = 3;
-const KINDS: [&str; 4] = ["rewards", "observation_probabilities", "beliefs_of_histories", "updates_of_models"];
+const PAIR: usize = 4;
+const KINDS: [&str; 5] = ["rewards", "observation_probabilities", "beliefs_of_histories", "updates_of_models", "masses_of_state_and_action"];
 
 /// The work of the searches of one level.
 #[derive(Clone, Default)]
 struct Work {
     /// Products (state and model, other agent's action, next state, observation) by kind, as `COUNTS.md` of the prototype counts them: one for
-    /// the reward of (atom, other's action) under an own action, one for each (next state, own observation, other's observation) after it.
-    rows: [u64; 4],
+    /// the reward of (atom, other's action) under an own action, one for each (next state, own observation, other's observation) after it. With
+    /// `Rules::pooled` a reward takes one for each (physical state, other's action), and every mass that is added to another one before counts one.
+    rows: [u64; 5],
     /// Look-ups: products of a history's mass at one physical state with one entry of a table over physical states (of returns, or of the next
     /// state and observation). They do not grow with the nested belief.
     lookups: u64,
@@ -728,9 +738,49 @@ impl Engine {
         Ok(x)
     }
 
-    /// The same from the atoms one by one, with the number of products.
+    /// The mass of every physical state with every action of the other agent, made once for a belief: a list of `Level::pairs`. A mass that is added to
+    /// another one counts one; what stands alone goes into the products that it belongs to.
+    fn pairs(&mut self, m: Id) -> Result<Run, Error> {
+        let known = self.mind(m).pairs;
+        if known.known() {
+            return Ok(known);
+        }
+        let atoms = self.mind(m).atoms.clone();
+        for atom in atoms.iter() {
+            self.law(Id { level: m.level - 1, k: atom.other })?;
+        }
+        let (below, levels) = self.levels.split_at_mut(m.level);
+        let (below, level) = (&below[m.level - 1], &mut levels[0]);
+        self.sums.clear(atoms.len());
+        for atom in atoms.iter() {
+            let law = below.minds[atom.other as usize].law;
+            bits(law).for_each(|b| self.sums.add((atom.state as u64) << 32 | b as u64, atom.mass * share(law)));
+        }
+        let from = level.pairs.len();
+        let added = self.sums.each(|key, mass| level.pairs.push(((key >> 32) as u32, key as u32, mass)));
+        let list = Run::new(from, level.pairs.len());
+        level.minds[m.k as usize].pairs = list;
+        self.count(m.level, PAIR, added as u64)?;
+        Ok(list)
+    }
+
+    /// Whether `pairs` is made for a belief of this level. In a replay every belief is the exact filter's; at level 1 a physical state has one atom.
+    fn pooled(&self, level: usize) -> bool {
+        level > 1 && self.rules.merge && self.rules.pooled
+    }
+
+    /// The same from the masses of `pairs`, or from the atoms one by one, with the number of products.
     fn paid(&mut self, m: Id, a: usize) -> Result<(f64, u64), Error> {
-        let (me, atoms) = (self.agent(m), self.mind(m).atoms.clone());
+        let me = self.agent(m);
+        if self.pooled(m.level) {
+            let pairs = self.pairs(m)?;
+            self.terms.clear();
+            for &(state, b, mass) in &self.levels[m.level].pairs[pairs.range()] {
+                self.terms.extend(self.steps[me].pays(state, a, b as usize).iter().map(|x| mass * x.0 * x.1));
+            }
+            return Ok((sum(&self.terms), pairs.len() as u64));
+        }
+        let atoms = self.mind(m).atoms.clone();
         // First what the other agent does: finding it out may need the same room.
         for atom in atoms.iter() {
             self.law(Id { level: m.level - 1, k: atom.other })?;
@@ -1175,10 +1225,13 @@ impl Engine {
             Start { q, branches: vec![] }
         } else {
             // `Bank::node_bounds`: j's modeled actions now, the tables afterwards, the best line of the tables for each observation.
+            let pairs = if self.pooled(level) { self.pairs(m)? } else { Run::NONE };
             let mut sums = std::mem::take(&mut self.sums);
             let mut parts: Vec<((u32, usize), f64)> = Vec::new();
             if known {
                 parts.extend(atoms.iter().map(|x| ((x.state, LEVEL0), x.mass)));
+            } else if pairs.known() {
+                parts.extend(self.levels[level].pairs[pairs.range()].iter().map(|x| ((x.0, x.1 as usize), x.2)));
             } else {
                 for atom in atoms.iter() {
                     self.law(Id { level: level - 1, k: atom.other })?;

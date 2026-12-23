@@ -90,6 +90,8 @@ pub struct Mind {
     pub list: u32,
     /// At the lowest level its number in `level_one.rs`, if it is asked there.
     pub one: u32,
+    /// Its list in `Level::pairs`, once somebody has asked.
+    pub pairs: Run,
     /// By own action, as far as asked for: the expected reward (else not a number), the lists in `Level::outlooks` and in `Level::afters`, and the
     /// block in `Level::nexts`.
     pub rewards: [f64; MOST],
@@ -108,6 +110,8 @@ pub struct Level {
     /// The number of the agent's observations.
     pub observations: usize,
     pub minds: Vec<Mind>,
+    /// (physical state, action of the other agent, mass of both) for each model.
+    pub pairs: Vec<(u32, u32, f64)>,
     /// (observation, probability) and what follows it, for each model and action one after the other.
     pub outlooks: Vec<(u32, f64)>,
     pub afters: Vec<After>,
@@ -130,6 +134,7 @@ impl Level {
             n,
             observations: physics.all_observations(agent).len(),
             minds: Vec::new(),
+            pairs: Vec::new(),
             outlooks: Vec::new(),
             afters: Vec::new(),
             nexts: Vec::new(),
@@ -154,6 +159,7 @@ impl Level {
             alike: NONE,
             list: NONE,
             one: NONE,
+            pairs: Run::NONE,
             rewards: [f64::NAN; MOST],
             outlook: [Run::NONE; MOST],
             opened: [Run::NONE; MOST],
@@ -497,19 +503,22 @@ impl Sums {
         self.terms.push((k, x));
     }
 
-    pub fn each(&mut self, mut each: impl FnMut(u64, f64)) {
+    /// Tells every sum. How many numbers were added to another one: none where a key has one number alone.
+    pub fn each(&mut self, mut each: impl FnMut(u64, f64)) -> usize {
         if self.index.keys.len() == self.terms.len() {
             self.terms.iter().for_each(|&(k, x)| each(self.index.keys[k as usize], sum(&[x])));
-            return;
+            return 0;
         }
         self.layout.lay(self.index.keys.len(), self.terms.iter().map(|x| x.0));
         self.sorted.resize(self.terms.len(), 0.0);
         self.terms.iter().zip(&self.layout.slots).for_each(|(x, &slot)| self.sorted[slot as usize] = x.1);
-        let mut from = 0;
+        let (mut from, mut alone) = (0, 0);
         for (&k, &end) in self.layout.order.iter().zip(&self.layout.ends) {
             each(self.index.keys[k as usize], sum(&self.sorted[from..end as usize]));
+            alone += (end as usize - from == 1) as usize;
             from = end as usize;
         }
+        self.terms.len() - alone
     }
 }
 
