@@ -100,8 +100,8 @@ pub struct Rules {
     /// Where a belief moves on, observations of the other agent that lead it to the same model are one, their probabilities added up first. Only with
     /// `merge`: else every belief is the one of the exact filter to the last bit.
     together: bool,
-    /// The masses of physical state and other agent's action are added up once for a belief, and the rewards of all own actions are worked out from
-    /// them. Above level 1, and only with `merge`.
+    /// The masses of physical state and other agent's action are added up once for a belief, and the rewards of all own actions and the probabilities of
+    /// their observations are worked out from them. Above level 1, and only with `merge`.
     pooled: bool,
     /// Models of level 1 are solved by `level_one.rs`, this many of their last steps from vectors, else by the search here.
     last: Option<usize>,
@@ -194,7 +194,8 @@ const KINDS: [&str; 5] = ["rewards", "observation_probabilities", "beliefs_of_hi
 struct Work {
     /// Products (state and model, other agent's action, next state, observation) by kind, as `COUNTS.md` of the prototype counts them: one for
     /// the reward of (atom, other's action) under an own action, one for each (next state, own observation, other's observation) after it. With
-    /// `Rules::pooled` a reward takes one for each (physical state, other's action), and every mass that is added to another one before counts one.
+    /// `Rules::pooled` rewards and probabilities of observations take one for each (physical state, other's action) in place of (atom, other's action),
+    /// and every mass that is added to another one before counts one.
     rows: [u64; 5],
     /// Look-ups: products of a history's mass at one physical state with one entry of a table over physical states (of returns, or of the next
     /// state and observation). They do not grow with the nested belief.
@@ -415,6 +416,7 @@ pub struct Engine {
     terms: Vec<f64>,
     plain: Vec<f64>,
     lines: Vec<Lines>,
+    parts: Vec<(u32, u32, f64)>,
 }
 
 /// What a new count forgets first: all but what follows from the physics alone (its laws, the layouts of `lists.rs`, the tables over physical states);
@@ -469,6 +471,7 @@ impl Engine {
             terms: Vec::new(),
             plain: Vec::new(),
             lines: Vec::new(),
+            parts: Vec::new(),
             physics,
         }
     }
@@ -769,33 +772,34 @@ impl Engine {
         level > 1 && self.rules.merge && self.rules.pooled
     }
 
-    /// The same from the masses of `pairs`, or from the atoms one by one, with the number of products.
+    /// The same without a list of states, with the number of products.
     fn paid(&mut self, m: Id, a: usize) -> Result<(f64, u64), Error> {
-        let me = self.agent(m);
+        let (me, mut pairs) = (self.agent(m), std::mem::take(&mut self.parts));
+        self.each_pair(m, &mut pairs)?;
+        self.terms.clear();
+        for &(state, b, mass) in &pairs {
+            self.terms.extend(self.steps[me].pays(state, a, b as usize).iter().map(|x| mass * x.0 * x.1));
+        }
+        let (x, rows) = (sum(&self.terms), pairs.len() as u64);
+        self.parts = pairs;
+        Ok((x, rows))
+    }
+
+    /// Every (physical state, action of the other agent, mass) behind `m`: those of `pairs`, or one for every atom and action of its model.
+    fn each_pair(&mut self, m: Id, out: &mut Vec<(u32, u32, f64)>) -> Result<(), Error> {
+        out.clear();
         if self.pooled(m.level) {
             let pairs = self.pairs(m)?;
-            self.terms.clear();
-            for &(state, b, mass) in &self.levels[m.level].pairs[pairs.range()] {
-                self.terms.extend(self.steps[me].pays(state, a, b as usize).iter().map(|x| mass * x.0 * x.1));
-            }
-            return Ok((sum(&self.terms), pairs.len() as u64));
+            out.extend_from_slice(&self.levels[m.level].pairs[pairs.range()]);
+            return Ok(());
         }
         let atoms = self.mind(m).atoms.clone();
-        // First what the other agent does: finding it out may need the same room.
         for atom in atoms.iter() {
-            self.law(Id { level: m.level - 1, k: atom.other })?;
+            let law = self.law(Id { level: m.level - 1, k: atom.other })?;
+            let mass = atom.mass * share(law);
+            out.extend(bits(law).map(|b| (atom.state, b as u32, mass)));
         }
-        self.terms.clear();
-        let mut rows = 0;
-        for atom in atoms.iter() {
-            let law = self.levels[m.level - 1].minds[atom.other as usize].law;
-            rows += law.count_ones() as u64;
-            let weight = atom.mass * share(law);
-            for b in bits(law) {
-                self.terms.extend(self.steps[me].pays(atom.state, a, b).iter().map(|x| weight * x.0 * x.1));
-            }
-        }
-        Ok((sum(&self.terms), rows))
+        Ok(())
     }
 
     /// The observations after `a` at `m` while the episode goes on, with their probabilities (`Bank::continuation_law`).
@@ -804,21 +808,20 @@ impl Engine {
         if known.known() {
             return Ok(known);
         }
-        let (level, me, atoms) = (m.level, self.agent(m), self.mind(m).atoms.clone());
+        let (level, me) = (m.level, self.agent(m));
+        let mut pairs = std::mem::take(&mut self.parts);
+        self.each_pair(m, &mut pairs)?;
         let mut x = std::mem::take(&mut self.scratch[level]);
         x.clear(0);
         let mut rows = 0;
-        for atom in atoms.iter() {
-            let law = self.law(Id { level: level - 1, k: atom.other })?;
-            for b in bits(law) {
-                let weight = atom.mass * share(law);
-                for step in self.steps[me].after(atom.state, a, b).range() {
-                    let step = self.steps[me].steps[step];
-                    rows += step.own.len() as u64;
-                    x.unit(weight * step.p, 1.0, 0, step.own);
-                }
+        for &(state, b, mass) in &pairs {
+            for step in self.steps[me].after(state, a, b as usize).range() {
+                let step = self.steps[me].steps[step];
+                rows += step.own.len() as u64;
+                x.unit(mass * step.p, 1.0, 0, step.own);
             }
         }
+        self.parts = pairs;
         x.split(&self.steps[me].seen, self.levels[level].observations);
         self.count(level, OUTLOOK, rows)?;
         let from = self.levels[level].outlooks.len();

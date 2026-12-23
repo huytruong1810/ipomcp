@@ -1271,9 +1271,10 @@ fn observations_that_lead_to_the_same_model_are_one() {
     assert!(saved["tiger"] > 1000 && saved["uav"] > 1000 && steps[0] > 4 * steps[1] && exact[0] > 4 * exact[1]);
 }
 
-/// The masses added up first change neither the search nor what it finds, up to rounding, and never cost more than they save.
+/// The masses added up first change neither the search nor what it finds, up to rounding. The rewards and the probabilities of observations take fewer
+/// products from them, all together.
 #[test]
-fn rewards_come_from_masses_added_up_once() {
+fn masses_are_added_up_once() {
     let (mut saved, mut steps) = (FxHashMap::<&str, [u64; 2]>::default(), [0; 2]);
     for (name, level, horizon, steps_before) in [("tiger-joint-v1", 2, 3, 2), ("tiger-joint-v3", 3, 2, 1), ("uav-v2", 2, 3, 1), ("uav-v1", 3, 2, 0), ("pe-r5-v1", 2, 4, 2)] {
         let physics = variants::physics(name).unwrap();
@@ -1288,12 +1289,15 @@ fn rewards_come_from_masses_added_up_once() {
                 let same = rounds == its_rounds && e.work.iter().zip(&apart.work).all(|(x, y)| x.rounds == y.rounds && x.histories == y.histories);
                 steps[!same as usize] += 1;
                 let rows = |e: &Engine, kinds: &[usize]| e.work[2..].iter().flat_map(|w| kinds.iter().map(|&k| w.rows[k])).sum::<u64>();
-                let (with, without) = (rows(&e, &[REWARD, PAIR]), rows(&apart, &[REWARD]));
+                let (with, without) = (rows(&e, &[REWARD, OUTLOOK, PAIR]), rows(&apart, &[REWARD, OUTLOOK]));
                 assert_eq!(rows(&apart, &[PAIR]), 0);
                 if same {
-                    // Every belief asks for the reward of one action at least: the masses of one action are at most twice its products.
-                    assert!(with <= 2 * without, "{what}: {with} products behind the rewards, {without} before");
-                    assert_eq!(rows(&e, &[OUTLOOK, HISTORY, MODEL]), rows(&apart, &[OUTLOOK, HISTORY, MODEL]), "{what}: other products");
+                    // At worst a belief asks for the reward of one action alone: then the masses cost at most as many products as they save.
+                    assert!(with <= 2 * without, "{what}: {with} products behind the rewards and observations, {without} before");
+                    assert_eq!(rows(&e, &[HISTORY, MODEL]), rows(&apart, &[HISTORY, MODEL]), "{what}: other products");
+                    if rules.late_beliefs {
+                        assert!(with <= without, "{what}: {with} products behind the rewards and observations, {without} before");
+                    }
                 }
                 let x = saved.entry(name.split('-').next().unwrap()).or_default();
                 (x[0], x[1]) = (x[0] + with, x[1] + without);
@@ -1301,7 +1305,7 @@ fn rewards_come_from_masses_added_up_once() {
         }
         belief::reset();
     }
-    println!("products behind the rewards with the masses and without {saved:?}; decisions with the same search, with another {steps:?}");
+    println!("products behind rewards and observations with the masses and without {saved:?}; decisions with the same search, with another {steps:?}");
     assert!(saved["tiger"][0] < saved["tiger"][1] && saved["uav"][0] < saved["uav"][1] && saved["pe"][0] <= saved["pe"][1] && steps[0] > 4 * steps[1]);
 }
 
@@ -1405,13 +1409,22 @@ fn count_again(e: &Engine, start: &Rc<Model>) -> u64 {
     let pooled = |cid: &u32| e.pooled(models[cid].frame.level);
     let masses = e.paired().iter().map(|cid| pairs(cid).values().filter(|&&n| n > 1).sum::<u64>()).sum::<u64>();
     let rewards = e.rewards().keys().map(|(cid, a)| if pooled(cid) { pairs(cid).len() as u64 } else { sum(cid, *a, true, &|_, _, _, _| 0) }).sum::<u64>();
-    let outlooks = e.outlooks().keys().map(|(cid, a)| sum(cid, *a, false, &|to, j, me, _| seen(to, j, me).len())).sum::<u64>();
+    let known = e.outlooks();
+    let outlooks = known.keys().map(|(cid, a)| {
+        if !pooled(cid) {
+            return sum(cid, *a, false, &|to, j, me, _| seen(to, j, me).len());
+        }
+        let me = models[cid].frame.agent;
+        let after = |s: u32, b: usize| e.physics.transition(s, joint(me, *a, b)).iter().filter(|t| !e.physics.terminal(t.to)).map(|t| seen(t.to, joint(me, *a, b), me).len() as u64).sum::<u64>();
+        pairs(cid).keys().map(|&(s, b)| after(s, b)).sum()
+    });
+    let outlooks = outlooks.sum::<u64>();
     let whole = opened.keys().map(|(cid, a)| sum(cid, *a, false, &|to, j, me, other| seen(to, j, me).len() * other.map_or(1, |x| ways(x, to, j, 1 - me)))).sum::<u64>();
     let single = successors.keys().filter(|(cid, a, _)| !opened.contains_key(&(*cid, *a)) || e.rules.enumerate);
     let single = single.map(|(cid, a, o)| sum(cid, *a, false, &|to, j, me, other| 1 + other.filter(|_| seen(to, j, me).iter().any(|x| x.0 == *o)).map_or(0, |x| ways(x, to, j, 1 - me))));
-    // The masses are made for the beliefs of which a reward was asked for, and for no other.
-    let paid: FxHashSet<u32> = e.rewards().keys().map(|x| x.0).filter(|cid| pooled(cid)).collect();
-    assert_eq!(paid, e.paired(), "beliefs whose masses were added up");
+    // The masses are made for the beliefs of which a reward or the probabilities of observations were asked for, and for no other.
+    let asked: FxHashSet<u32> = e.rewards().keys().chain(e.outlooks().keys()).map(|x| x.0).filter(|cid| pooled(cid)).collect();
+    assert_eq!(asked, e.paired(), "beliefs whose masses were added up");
     masses + rewards + outlooks + whole + single.sum::<u64>()
 }
 
