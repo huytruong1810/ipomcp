@@ -15,11 +15,28 @@ use crate::exact::{build, Exact};
 use crate::rng::PyRandom;
 
 const LADDER: [&str; 9] = ["bb", "s1", "s1r", "s2", "s3", "s4", "s5", "planner-timed", "planner"];
-const OTHERS: [&str; 13] =
-    ["bb-repeat", "bb-shifted", "bb-early", "bb-early-sequences", "bb-early-free", "bb-apart", "bb-repeat-apart", "bb-early-apart", "hsvi", "hsvi-sequences", "hsvi-early", "hsvi-apart", "exact"];
+const OTHERS: [&str; 14] = [
+    "bb-repeat", "bb-shifted", "bb-early", "bb-early-sequences", "bb-early-free", "bb-apart", "bb-repeat-apart", "bb-early-apart", "hsvi", "hsvi-sequences", "hsvi-early", "s3-early",
+    "hsvi-apart", "exact",
+];
+/// Those that ask `level_one.rs` about models of level 1.
+const ASKING: [&str; 7] = ["bb-early-last0", "bb-early-last1", "bb-early-last2", "hsvi-early-last1", "hsvi-early-last3", "s3-early-last0", "s3-early-last2"];
+
+fn every_method() -> impl Iterator<Item = &'static str> {
+    LADDER.into_iter().chain(ASKING).chain(OTHERS)
+}
 
 /// Problems on which an early end needed more products than the late one.
 static LONGER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+thread_local! {
+    static DOUBT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// While `DOUBT` is set every model of level 1 counts as one with close actions.
+pub(super) fn doubted(x: level_one::Solved) -> level_one::Solved {
+    level_one::Solved { close: x.close || DOUBT.get(), ..x }
+}
 
 // ---------------------------------------------------------------- problems
 
@@ -158,6 +175,15 @@ impl Engine {
         assert_eq!((again.values(), again.dropped, again.end), (h.values(), h.dropped, h.end), "bounds have moved and the history has not");
         let over = if h.r == self.horizon { h.end } else { h.solved };
         assert!(over || again.choice == h.choice, "bounds have moved and the choice is an old one");
+    }
+
+    /// The object of a model of level 1 that was put together by its own module.
+    pub(super) fn copy(&mut self, k: u32) {
+        let (agent, nobody) = (self.levels[1].agent, self.object(Id { level: 0, k: 0 }));
+        let mut groups = Groups::new();
+        self.levels[1].minds[k as usize].atoms.iter().for_each(|x| groups.add(x.state, &nobody, x.mass));
+        let m = belief::model(&belief::frame(agent, 1, &self.physics), Some(belief::from_groups(groups).unwrap()));
+        self.levels[1].minds[k as usize].model.get_or_insert(m);
     }
 
     fn object(&self, m: Id) -> Rc<Model> {
@@ -460,9 +486,13 @@ fn check_counts(case: &Case, e: &Engine, t: &Tree, what: &str) {
         for (level, graph) in e.graphs.iter().enumerate().take(case.level).skip(1) {
             assert_eq!(e.work[level].histories, if e.rules.exact_models { e.values[level].len() } else { graph.nodes.len() } as u64, "{what}: histories at level {level}");
         }
-        let mut kinds = Kinds::default();
-        let models: Vec<Rc<Model>> = e.all().into_iter().map(|m| e.object(m)).collect();
-        assert_eq!(models.iter().map(|x| kinds.of(x)).collect::<FxHashSet<_>>().len(), models.len(), "{what}: two beliefs that are one");
+        // Where a model of level 1 is asked for in `level_one.rs` and two of its actions are close, a search here goes on from records of its own.
+        let (of_module, own): (Vec<Id>, Vec<Id>) = e.all().into_iter().partition(|&m| e.mind(m).one != NONE);
+        assert!(e.one.is_some() || of_module.is_empty());
+        for all in [of_module, own] {
+            let mut kinds = Kinds::default();
+            assert_eq!(all.iter().map(|&m| kinds.of(&e.object(m))).collect::<FxHashSet<_>>().len(), all.len(), "{what}: two beliefs that are one");
+        }
         // The models met are those in the beliefs of the histories one level up, whatever these beliefs were formed for.
         for level in (2..=case.level).filter(|_| !e.rules.exact_models && !e.rules.two_steps) {
             let nodes = if level == case.level { &t.nodes } else { &e.graphs[level].nodes };
@@ -484,7 +514,9 @@ fn check_counts(case: &Case, e: &Engine, t: &Tree, what: &str) {
         assert_eq!((met.len() as u64, &met), (e.work[1].met, &e.met(1)), "{what}: models met");
         assert!(laws.keys().all(|cid| met.contains(cid)), "{what}: a model was solved that no belief holds");
     }
-    assert_eq!(e.work[1..case.level].iter().map(|w| w.by_tables + w.searched).sum::<u64>(), laws.len() as u64, "{what}: models solved");
+    let close = if e.one.is_some() { e.work[1].by_tables + e.work[1].searched } else { 0 };
+    assert_eq!(e.work[1..case.level].iter().map(|w| w.by_module + w.by_tables + w.searched).sum::<u64>(), laws.len() as u64, "{what}: models solved");
+    assert!(e.one.as_ref().map_or(e.work[1].by_module == 0, |one| e.work[1].by_module + close == one.counts.solved), "{what}: models solved by their module");
 }
 
 /// The actions of every model of j that a search asked for, against the exact solver; with `deep` also every history of their searches, and a search of
@@ -506,7 +538,8 @@ fn check_laws(case: &Case, e: &Engine, t: &Tree, exact: &mut Exact, what: &str, 
         let Some(law) = laws.get(cid).cloned() else { continue };
         let right = belief::action_distribution(exact, other).unwrap();
         assert_eq!(law[..], right[..], "{what}: the actions of a model of j at level {}", other.frame.level);
-        if deep && !e.rules.exact_models {
+        let asked = other.frame.level == 1 && e.one.is_some();
+        if deep && !e.rules.exact_models && !asked {
             let new = || Engine::new(case.physics.clone(), case.level, case.horizon, e.rules, u64::MAX);
             let mut alone = new();
             let start = planted(&mut alone, other, true);
@@ -526,7 +559,7 @@ fn check_laws(case: &Case, e: &Engine, t: &Tree, exact: &mut Exact, what: &str, 
     }
     // The beliefs of the last two steps are no histories of the tree when both are solved at once: their models are not seen here.
     let all = laws.keys().all(|cid| models.contains_key(cid));
-    for level in 1..first.len() - 1 {
+    for level in 1 + e.one.is_some() as usize..first.len() - 1 {
         if deep && !e.rules.exact_models {
             assert!(again[level].0 <= first[level].0 && again[level].1 <= first[level].1, "{what}: settled by tables or searched at level {level}");
             assert!(!all || again[level] == first[level], "{what}: settled by tables or searched at level {level}: {again:?} is not {first:?}");
@@ -647,7 +680,7 @@ fn random_domains(part: i64) {
         for (level, horizon) in [(1, 1), (1, 3), (2, 1), (2, 2), (2, 3), (3, 1), (3, 2)] {
             for steps in 0..2 {
                 for case in cases(physics.name(), &physics, level, horizon, steps, 2) {
-                    checked[level] += check(&case, &[&LADDER[..], &OTHERS[..]].concat(), true) as usize;
+                    checked[level] += check(&case, &every_method().collect::<Vec<_>>(), true) as usize;
                 }
             }
         }
@@ -677,12 +710,34 @@ fn small_random_domains_4() {
     random_domains(3);
 }
 
+/// A model of level 1 whose actions are close is solved by the search here. No made one is met by chance, so here all are.
+#[test]
+fn close_actions_are_left_to_the_search_here() {
+    DOUBT.set(true);
+    let mut left = 0;
+    for (name, level, horizon, steps) in [("tiger-joint-v2", 2, 3, 1), ("tiger-joint-v1", 3, 2, 1), ("uav-v3", 2, 2, 1), ("pe-r2-v1", 2, 4, 2)] {
+        for case in cases(name, &variants::physics(name).unwrap(), level, horizon, steps, 2) {
+            assert!(check(&case, &["bb-early", "bb-early-last1", "hsvi-early-last1", "s3-early-last2"], true));
+            for method in ["bb-early", "hsvi-early", "s3-early"] {
+                let (mut e, m) = engine(&case, &format!("{method}-last1"));
+                e.decide(&m, None).0.unwrap();
+                let (x, solved) = (&e.work[1], e.one.as_ref().unwrap().counts.solved);
+                assert_eq!((x.by_module, x.by_tables + x.searched), (0, solved), "{} {method}", case.name);
+                left += solved;
+            }
+        }
+        belief::reset();
+    }
+    DOUBT.set(false);
+    assert!(left > 300, "{left}");
+}
+
 /// Domain, level, horizon, steps of history, beliefs.
 fn a_few(groups: &[(&str, usize, usize, usize, usize)]) {
     for &(name, level, horizon, steps, want) in groups {
         let mut checked = 0;
         for case in cases(name, &variants::physics(name).unwrap(), level, horizon, steps, want) {
-            checked += check(&case, &[&LADDER[..], &OTHERS[..]].concat(), true) as usize;
+            checked += check(&case, &every_method().collect::<Vec<_>>(), true) as usize;
         }
         assert!(checked > 0, "no problem of {name} at level {level} was checked");
         belief::reset();
@@ -719,7 +774,8 @@ fn a_few_of_runner_chaser_and_pursuit_evasion() {
 fn lists_of_states_are_used() {
     for (name, level, horizon) in [("tiger-joint-v1", 2, 3), ("uav-v1", 2, 2), ("pe-r2-v1", 2, 4)] {
         for case in cases(name, &variants::physics(name).unwrap(), level, horizon, 2, 1) {
-            for (method, used) in [("bb-early", [true; 3]), ("bb", [true, true, false]), ("hsvi-early", [true, true, false]), ("planner-timed", [false; 3]), ("exact", [false; 3])] {
+            let lists = [("bb-early", [true; 3]), ("bb", [true, true, false]), ("hsvi-early", [true, true, false]), ("s3-early", [true, false, false]), ("s3-early-last1", [false; 3])];
+            for (method, used) in lists.into_iter().chain([("planner-timed", [false; 3]), ("exact", [false; 3])]) {
                 let (mut e, m) = engine(&case, method);
                 e.decide(&m, None).0.unwrap();
                 assert_eq!(e.lists.used.map(|n| n > 0), used, "{} {method}: {:?}", case.name, e.lists.used);
@@ -861,7 +917,7 @@ fn two_thousand_problems() {
                         let small = e.decide(&m, None).0.is_ok();
                         // On the larger ones without the variants that only repeat the work of another method.
                         let repeats = |name: &str| name.ends_with("-apart") || name == "hsvi-sequences" || name == "bb-early-free";
-                        let methods: Vec<&str> = LADDER.iter().chain(&OTHERS).copied().filter(|name| small || !repeats(name)).collect();
+                        let methods: Vec<&str> = every_method().filter(|name| small || !repeats(name)).collect();
                         let done = check(&case, &methods, small);
                         *(if done { &mut checked } else { &mut left_out }).entry((domain, level)).or_insert(0) += 1;
                     }
@@ -1150,6 +1206,63 @@ fn products_counted_twice() {
     }
 }
 
+/// With `level_one.rs` the search above level 1 is the same and does no more than without it. Its reading is all the work of level 1 and its making a
+/// part of the tables, but for the models that are left to the search here.
+#[test]
+fn models_of_level_1_by_their_module() {
+    let (mut same, mut fewer, mut close) = ([0; 2], 0, 0);
+    for (name, level, horizon, steps) in [("tiger-joint-v1", 2, 3, 2), ("tiger-joint-v3", 3, 2, 1), ("uav-v2", 2, 3, 1), ("uav-v1", 3, 2, 0), ("pe-r5-v1", 2, 4, 2), ("pe-r56-v2", 2, 5, 1)] {
+        let physics = variants::physics(name).unwrap();
+        for case in cases(name, &physics, level, horizon, steps, 2) {
+            for method in ["bb-early", "hsvi-early", "s3-early"] {
+                let (mut plain, m) = engine(&case, method);
+                let (end, bounds, rounds) = plain.decide(&m, None);
+                end.unwrap();
+                for last in 0..4 {
+                    let what = format!("{} {method}-last{last}", case.name);
+                    let (mut e, m) = engine(&case, &format!("{method}-last{last}"));
+                    let (end, again, its_rounds) = e.decide(&m, None);
+                    end.unwrap();
+                    let sets = |q: &[(f64, f64)]| (leader(q), ends(q));
+                    let ((a, x), (b, y)) = (sets(&bounds), sets(&again));
+                    assert!(a == b && (x.0 - y.0).abs() < 1e-9 && (x.1 - y.1).abs() < 1e-9 && rounds == its_rounds, "{what}: another search: {bounds:?} is not {again:?}");
+                    let work = |w: &Work| [w.met, w.rounds, w.histories, w.openings, w.beliefs, w.rows.iter().sum(), w.lookups, w.bookkeeping.get()];
+                    for above in 2..=level {
+                        let (with, without) = (work(&e.work[above]), work(&plain.work[above]));
+                        assert!(with.iter().zip(&without).all(|(x, y)| x <= y), "{what}: more work at level {above}: {with:?}, without the module {without:?}");
+                        same[(with != without) as usize] += 1;
+                    }
+                    assert!(e.work[1].met <= plain.work[1].met);
+                    fewer += (e.work[1].met < plain.work[1].met) as usize;
+                    // A belief that nobody asks for is not formed here either.
+                    let products = |e: &Engine| e.work[1].rows.iter().sum::<u64>();
+                    assert!(products(&e) <= products(&plain), "{what}: more products behind the beliefs of level 1");
+                    let (one, w) = (e.one.as_ref().unwrap(), &e.work[1]);
+                    let (counted, booked) = ([one.counts.products, one.counts.lookups, one.counts.reads], [w.rows.iter().sum::<u64>(), w.lookups, w.bookkeeping.get()]);
+                    let here = w.by_tables + w.searched;
+                    if here == 0 {
+                        assert_eq!(counted, booked, "{what}: the work of level 1");
+                    } else {
+                        assert!(counted.iter().zip(&booked).all(|(x, y)| x <= y) && counted != booked, "{what}: the work of level 1");
+                        close += here;
+                    }
+                    let others = e.averaging + e.side.iter().map(|x| x.table_products()).sum::<u64>();
+                    assert_eq!(e.table_making(), others + one.counts.making(), "{what}: tables");
+                    let [making, reading] = one.counts.json(&e.one_before);
+                    let sum = |x: &J, keys: &[&str]| keys.iter().map(|&key| x[key].as_u64().unwrap()).sum::<u64>();
+                    assert_eq!(sum(&reading, &["products", "lookups", "bookkeeping"]), one.counts.reading());
+                    assert_eq!(sum(&making, &["finding_places", "averaged_law", "upper_table", "lower_table", "vectors", "comparisons"]), one.counts.making());
+                }
+            }
+        }
+        belief::reset();
+    }
+    println!("searches above level 1 with the same work and with less {same:?}; decisions that met fewer models {fewer}; models with close actions {close}");
+    assert!(same[0] > 100 && fewer > 0);
+    // Not for the methods that solve models by a program of their own.
+    assert!(["exact-last1", "planner-last1", "bb-apart-last1", "bb-last4", "bb-last"].iter().all(|name| Rules::named(name).is_none()));
+}
+
 fn count_again(e: &Engine, start: &Rc<Model>) -> u64 {
     let mut models: FxHashMap<u32, Rc<Model>> = FxHashMap::default();
     let mut open = vec![start.clone()];
@@ -1375,7 +1488,7 @@ fn traces_follow_the_search() {
     for (name, level, horizon, steps) in [("tiger-joint-v2", 2, 3, 1), ("tiger-joint-v4", 3, 2, 0), ("uav-v1", 2, 2, 1), ("rc-cap7-v3", 2, 7, 1)] {
         let physics = variants::physics(name).unwrap();
         for case in cases(name, &physics, level, horizon, steps, 2) {
-            for method in LADDER.iter().chain(&OTHERS[..OTHERS.len() - 1]) {
+            for method in every_method().filter(|&name| name != "exact") {
                 let mut exact = Exact::new(physics.clone(), horizon, GAMMA, REFERENCE_BRANCHES, 1_000_000);
                 let (mut plain, m) = engine(&case, method);
                 let q = exact.q_values(&m, horizon).unwrap();
@@ -1383,7 +1496,7 @@ fn traces_follow_the_search() {
                 let (mut e, m) = engine(&case, method);
                 let mut lines = Vec::new();
                 assert_eq!(e.decide(&m, Some(&mut lines)).1, bounds);
-                assert_eq!((lines.len() as u64, plain.spent, work_json(&plain.work)), (rounds + 1, e.spent, work_json(&e.work)), "{} {method}", case.name);
+                assert_eq!((lines.len() as u64, plain.spent, work_json(&plain.work, true)), (rounds + 1, e.spent, work_json(&e.work, true)), "{} {method}", case.name);
                 let sum = |line: &J, key: &str| line[key].as_array().map_or_else(|| line[key].as_u64().unwrap(), |x| x.iter().map(|y| y.as_u64().unwrap()).sum());
                 for (k, line) in lines.iter().enumerate() {
                     let leader = (0..q.len()).find(|&a| physics.action_name(0, a) == line["leader"].as_str().unwrap()).unwrap();
@@ -1394,7 +1507,7 @@ fn traces_follow_the_search() {
                 }
                 let (last, own) = (lines.last().unwrap(), &e.work[level]);
                 assert_eq!(sum(last, "lookups"), e.work.iter().map(|w| w.lookups).sum::<u64>());
-                assert!(sum(last, "rows") == e.spent || *method == "planner-timed" && sum(last, "rows") < e.spent, "{} {method}: products", case.name);
+                assert!(sum(last, "rows") == e.spent || method == "planner-timed" && sum(last, "rows") < e.spent, "{} {method}: products", case.name);
                 assert_eq!((last["histories"][level - 1].as_u64(), last["openings"][level - 1].as_u64()), (Some(own.histories), Some(own.openings)));
             }
         }
@@ -1407,11 +1520,11 @@ fn traces_follow_the_search() {
 fn a_limit_ends_every_method() {
     let physics = variants::physics("tiger-joint-v2").unwrap();
     let case = &cases("tiger-joint-v2", &physics, 2, 3, 1, 1)[0];
-    for method in LADDER.iter().chain(&OTHERS) {
+    for method in every_method() {
         let (mut e, m) = engine(case, method);
         e.decide(&m, None).0.unwrap();
         let tables = if e.rules.habits { 0 } else { e.table_making() };
-        assert_eq!((e.looks == 0, e.table_making() == 0), (*method == "exact", *method == "exact"), "{method}");
+        assert_eq!((e.looks == 0, e.table_making() == 0), (method == "exact", method == "exact"), "{method}");
         let all = e.spent + e.looks + tables;
         for limit in [all, all - 1, all / 2, 100] {
             let mut e = Engine::new(physics.clone(), 2, 3, Rules::named(method).unwrap(), limit);
@@ -1436,7 +1549,7 @@ fn an_undefined_update_is_named() {
     let physics = variants::physics("rc-cap4-v1").unwrap();
     let model = build(&physics, 3);
     let case = Case { name: "rc-cap4-v1 level 3 horizon 5".into(), physics, level: 3, horizon: 5, history: Vec::new(), model };
-    for method in ["exact", "bb", "bb-early"] {
+    for method in ["exact", "bb", "bb-early", "bb-early-last1"] {
         let (mut e, m) = engine(&case, method);
         let Err(Error::Unsupported(text)) = e.decide(&m, None).0 else { panic!("{method}: an update of j has an answer") };
         assert_eq!(text, "a model of agent j at level 2 gives probability 0 to observation 50 after its own action N", "{method}");
@@ -1449,20 +1562,20 @@ fn a_later_decision_makes_no_tables() {
     for (name, level, horizon, steps) in [("tiger-joint-v1", 2, 3, 2), ("tiger-joint-v2", 3, 2, 1), ("uav-v2", 2, 3, 1), ("rc-cap4-v1", 2, 7, 1), ("pe-r23-v1", 2, 4, 1)] {
         let physics = variants::physics(name).unwrap();
         for case in cases(name, &physics, level, horizon, steps, 1) {
-            for method in LADDER.iter().chain(&OTHERS) {
+            for method in every_method() {
                 let (mut e, m) = engine(&case, method);
                 let decide = |e: &mut Engine| {
                     let mut lines = Vec::new();
                     let (end, bounds, rounds) = e.decide(&m, Some(&mut lines));
                     end.unwrap();
-                    (bounds, rounds, e.spent, e.looks, work_json(&e.work), lines)
+                    (bounds, rounds, e.spent, e.looks, work_json(&e.work, true), lines)
                 };
                 let first = decide(&mut e);
                 let made = e.table_making();
                 e.restart(Forget::Beliefs);
                 let again = decide(&mut e);
                 assert_eq!(first, again, "{} {method}: a later decision", case.name);
-                assert_eq!((made == 0, e.table_making()), (*method == "exact", 0), "{} {method}: tables made", case.name);
+                assert_eq!((made == 0, e.table_making()), (method == "exact", 0), "{} {method}: tables made", case.name);
                 e.restart(Forget::Everything);
                 assert_eq!(decide(&mut e), first);
                 assert_eq!(e.table_making(), made, "{} {method}: a cold decision makes all of them", case.name);
@@ -1511,6 +1624,12 @@ fn listed_beliefs_are_refused() {
     let row: J = serde_json::from_str(&std::fs::read_to_string(folder.join("again")).unwrap()).unwrap();
     assert!(row["proven"] == true && row["again"]["proven"] == true && row["again"]["rows"] == row["rows"] && row["again"]["lookups"] == row["lookups"]);
     assert!(row["again"]["table_making"] == 0 && row["table_making"].as_u64().unwrap() > 0);
+    // With the module for level 1: its tables and vectors are not made again, its reading is the same.
+    main(&words(format!("{file} --method s3-early-last2 --again --known {free} --out {}", folder.join("module").display()))).unwrap();
+    let asked: J = serde_json::from_str(&std::fs::read_to_string(folder.join("module")).unwrap()).unwrap();
+    let making = |row: &J| row["level_one_making"].as_object().unwrap().values().map(|x| x.as_u64().unwrap()).sum::<u64>();
+    assert!(asked["proven"] == true && making(&asked) > 0 && making(&asked["again"]) == 0 && asked["again"]["table_making"] == 0);
+    assert!(asked["level_one"] == asked["again"]["level_one"] && asked["level_one"]["solved"] == asked["levels"][1]["models_by_module"] && row.get("level_one").is_none());
     // With the clock the same row and two times more.
     main(&words(format!("{file} --method bb-early --again --clock --known {free} --out {}", folder.join("clock").display()))).unwrap();
     let mut timed: J = serde_json::from_str(&std::fs::read_to_string(folder.join("clock")).unwrap()).unwrap();

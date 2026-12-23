@@ -8,6 +8,8 @@
 //!   nor a look-up counts. It is not part of the work and has no limit.
 //! - `models_met`; `models_by_tables`: their best actions are known from the tables at their own belief; `models_searched`: solved, with at least one
 //!   step of a search inside.
+//! - `level_one` and `level_one_making`, for methods that end with `-last0` to `-last3`: what `level_one.rs` has counted. Its making is part of
+//!   `table_making`, its reading of the products, look-ups and bookkeeping of level 1; `models_by_module` are the models that it has solved.
 //! - `--again`: after the decision everything is forgotten but what follows from the physics alone, that is its laws, their layouts for lists of
 //!   states (`lists.rs`) and the tables over physical states, and it is made once more, as a later decision would be. It has to come out the same,
 //!   with no product for tables. Its row stands under `again`.
@@ -114,7 +116,8 @@ pub(super) fn decision(problem: &Problem, method: &str, rules: Rules, how: How, 
     if how.again && first["proven"] == true {
         engine.restart(Forget::Beliefs);
         let again = outcome(&mut engine, problem, &model, how)?;
-        let own = |row: &Map<String, J>| row.iter().filter(|x| x.0 != "table_making" && x.0 != "cpu_seconds").map(|x| x.1.clone()).collect::<Vec<J>>();
+        let of_its_own = |key: &str| ["table_making", "level_one_making", "cpu_seconds"].contains(&key);
+        let own = |row: &Map<String, J>| row.iter().filter(|x| !of_its_own(x.0)).map(|x| x.1.clone()).collect::<Vec<J>>();
         if own(&again) != own(&first) || again["table_making"] != 0 {
             return Err("the same decision came out in another way with the tables of the first".into());
         }
@@ -127,7 +130,7 @@ pub(super) fn decision(problem: &Problem, method: &str, rules: Rules, how: How, 
 /// The counts of the replay; what it has computed is forgotten.
 fn replay(engine: &mut Engine) -> J {
     let tables = engine.table_making();
-    let ([rows, looks, bookkeeping], levels) = work_json(&engine.restart(Forget::Everything));
+    let ([rows, looks, bookkeeping], levels) = work_json(&engine.restart(Forget::Everything), engine.one.is_some());
     json!({"rows": rows, "lookups": looks, "table_making": tables, "bookkeeping": bookkeeping, "levels": levels})
 }
 
@@ -167,13 +170,18 @@ fn outcome(engine: &mut Engine, problem: &Problem, model: &Rc<Model>, how: How) 
     row.insert("proven".into(), J::Bool(stopped.is_none()));
     row.insert("stopped_by".into(), stopped.map_or(J::Null, J::from));
     row.insert("rounds".into(), J::from(rounds));
-    let ([rows, looks, bookkeeping], levels) = work_json(&engine.work);
+    let ([rows, looks, bookkeeping], levels) = work_json(&engine.work, engine.one.is_some());
     row.insert("rows".into(), J::from(rows));
     row.insert("vector_rows".into(), J::from(0));
     row.insert("lookups".into(), J::from(looks));
     row.insert("table_making".into(), J::from(engine.table_making()));
     row.insert("bookkeeping".into(), J::from(bookkeeping));
     row.insert("levels".into(), levels);
+    if let Some(one) = &engine.one {
+        let [making, reading] = one.counts.json(&engine.one_before);
+        row.insert("level_one".into(), reading);
+        row.insert("level_one_making".into(), making);
+    }
     if let Some(seconds) = seconds {
         row.insert("cpu_seconds".into(), J::from(seconds));
     }

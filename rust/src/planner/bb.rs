@@ -14,6 +14,10 @@
 //! - `bb-early`, `hsvi-early`: the same with the best end that they can have. A search ends as soon as what is asked is known: at i's root when the
 //!   largest lower value is at least the upper value of every other action, at a model of j when its set of best actions is known.
 //!   `bb-early-free` is a floor and no method: the published table is counted as if it cost nothing (`Rules::free`).
+//! - `s3-early`: the standard search whose models of j are solved by the same search one level down, not by enumeration. At level 2 it is `hsvi-early`
+//!   but for the models of level 1.
+//! - `NAME-last1`, for `bb-early`, `hsvi-early`, `s3-early` and others: the same with every model of level 1 solved by `level_one.rs`, whose tables and
+//!   vectors serve all of them, the last step from vectors; `-last0`, `-last2`, `-last3` in the same way.
 //! - `s1` to `s5`, `planner`: the ladder, each step on top of the one before (`Rules::named`). The last is our planner with exact beliefs, as it was at
 //!   commit 90bdba5; `planner-timed` is the one of the timed program, which leaves out products that nothing asks for.
 //! - `exact`: the exact solver of `exact.rs` with its products counted.
@@ -27,6 +31,7 @@ use std::rc::Rc;
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde_json::{json, Map, Value as J};
 
+use super::level_one::{self, LevelOne};
 use super::state_tables::{largest, Side};
 use super::{plausible_sets, tighten, Bank, Config, Plan, LEVEL0};
 use crate::belief::{self, Belief, Error, FilterState, Model};
@@ -92,14 +97,20 @@ pub struct Rules {
     /// Habits of our planner that change no bound: its own tables over physical states; a search makes a first round even where the first bounds
     /// already tell the set of best actions.
     habits: bool,
+    /// Models of level 1 are solved by `level_one.rs`, this many of their last steps from vectors, else by the search here.
+    last: Option<usize>,
     /// A habit that it had until commit 90bdba5: a new history gets the observation probabilities of all its actions. The timed program makes them for
     /// an action when the search first follows it, and at a root also for every action that the bounds alone have closed (`Engine::score`).
     all_outlooks: bool,
 }
 
 impl Rules {
-    /// `NAME-apart`: the same with equal histories kept apart.
+    /// `NAME-apart`: the same with equal histories kept apart. `NAME-last1`: the same with models of level 1 solved by `level_one.rs`.
     pub fn named(method: &str) -> Option<Rules> {
+        if let Some((name, last)) = method.rsplit_once("-last") {
+            let (last, rules) = ((0..4).find(|k| last == k.to_string())?, Rules::named(name)?);
+            return (rules.merge && !rules.enumerate && !rules.habits).then_some(Rules { last: Some(last), ..rules });
+        }
         if let Some(name) = method.strip_suffix("-apart") {
             return Rules::named(name).map(|rules| Rules { merge: false, ..rules });
         }
@@ -118,6 +129,7 @@ impl Rules {
             drop: true,
             merge: true,
             habits: false,
+            last: None,
             all_outlooks: false,
         };
         let s1 = Rules { modeled_step: true, ..bb };
@@ -140,6 +152,7 @@ impl Rules {
             "s1r" => s1r,
             "s2" => s2,
             "s3" => s3,
+            "s3-early" => Rules { early: true, ..s3 },
             "s4" => s4,
             "s5" => s5,
             "planner" => Rules { merge: false, habits: true, all_outlooks: true, ..s5 },
@@ -183,7 +196,9 @@ struct Work {
     /// took at least one step.
     by_tables: u64,
     searched: u64,
-    /// Of both, those that ended before a first round.
+    /// Those that `level_one.rs` has solved.
+    by_module: u64,
+    /// Of the first two, those that ended before a first round.
     at_start: u64,
     rounds: u64,
     longest: u64,
@@ -195,11 +210,15 @@ struct Work {
 }
 
 impl Work {
-    fn json(&self, level: usize) -> J {
+    fn json(&self, level: usize, module: bool) -> J {
         let rows: Map<String, J> = KINDS.iter().zip(self.rows).map(|(k, n)| (k.to_string(), J::from(n))).collect();
-        json!({"level": level, "models_met": self.met, "models_by_tables": self.by_tables, "models_searched": self.searched, "rounds": self.rounds,
+        let mut out = json!({"level": level, "models_met": self.met, "models_by_tables": self.by_tables, "models_searched": self.searched, "rounds": self.rounds,
                "longest_search": self.longest, "histories": self.histories, "openings": self.openings, "beliefs": self.beliefs, "updates": self.updates,
-               "rows": self.rows.iter().sum::<u64>(), "rows_by_kind": rows, "lookups": self.lookups, "bookkeeping": self.bookkeeping.get()})
+               "rows": self.rows.iter().sum::<u64>(), "rows_by_kind": rows, "lookups": self.lookups, "bookkeeping": self.bookkeeping.get()});
+        if module && level == 1 {
+            out["models_by_module"] = J::from(self.by_module);
+        }
+        out
     }
 }
 
@@ -364,6 +383,10 @@ pub struct Engine {
     plans: [Plan; 2],
     side: [Side; 2],
     published: [Published; 2],
+    /// With `Rules::last`, below a level 2: what solves the models of level 1, and by its number of a belief the one here.
+    one: Option<Box<LevelOne>>,
+    one_before: level_one::Counts,
+    numbers: FxHashMap<u32, u32>,
     /// By agent, the (state, own action) whose law of the next state and observation against level 0 was made for a first step; the products behind.
     averaged: [FxHashSet<(u32, usize)>; 2],
     averaging: u64,
@@ -419,6 +442,9 @@ impl Engine {
             base,
             side: [0, 1].map(|agent| Side::new(&physics, agent, GAMMA, horizon)),
             published: Self::published(&physics, rules),
+            one: Self::one(&physics, level, horizon, rules),
+            one_before: Default::default(),
+            numbers: FxHashMap::default(),
             averaged: Default::default(),
             averaging: 0,
             graphs: (0..=level).map(|_| Tree::default()).collect(),
@@ -444,6 +470,10 @@ impl Engine {
 
     fn published(physics: &Rc<dyn Physics>, rules: Rules) -> [Published; 2] {
         [0, 1].map(|agent| Published::new(if rules.tables == Tables::Shifted { min(0.0, physics.reward_bounds(agent).0) } else { 0.0 }))
+    }
+
+    fn one(physics: &Rc<dyn Physics>, top: usize, horizon: usize, rules: Rules) -> Option<Box<LevelOne>> {
+        rules.last.filter(|_| top > 1).map(|last| Box::new(LevelOne::new(physics, (top - 1) % 2, GAMMA, horizon, last)))
     }
 
     fn count(&mut self, level: usize, kind: usize, rows: u64) -> Result<(), Error> {
@@ -505,6 +535,14 @@ impl Engine {
         if let Some(&(k, changed)) = done.get(&m.cid) {
             return Ok((Id { level, k }, changed));
         }
+        if level == 1 && self.rules.merge && self.one.is_some() {
+            let belief: Vec<(u32, f64)> = m.belief.as_ref().unwrap().mass.iter().map(|x| (x.0, x.2)).collect();
+            let mind = self.ask(MODEL, |one| Ok(one.mind(&belief)))?;
+            let k = self.numbered(mind);
+            // It may stand for others too: the belief above is put together again.
+            done.insert(m.cid, (k, true));
+            return Ok((Id { level, k }, true));
+        }
         let (mut atoms, mut changed) = (Vec::new(), false);
         for (state, other, mass) in m.belief.as_ref().unwrap().mass.iter() {
             assert_eq!(other.frame.level, level - 1, "a belief about models of another level");
@@ -551,19 +589,96 @@ impl Engine {
         if law != 0 {
             return Ok(law);
         }
+        let law = if m.level == 1 && self.one.is_some() { self.solved(m)? } else { self.found(m)? };
+        self.mind_mut(m).law = law;
+        Ok(law)
+    }
+
+    /// The best actions of a model by enumeration or by the search here.
+    fn found(&mut self, m: Id) -> Result<u8, Error> {
         let (agent, n) = (self.agent(m), self.levels[m.level].n);
-        let law = if self.rules.exact_models {
+        if self.rules.exact_models {
             let q = self.values(m, self.horizon)?;
             self.read(m.level, n);
             self.work[m.level].searched += 1;
-            greedy_policy(&q[..n].iter().copied().enumerate().collect::<Vec<_>>(), TIE_TOLERANCE).iter().fold(0, |set, x| set | 1 << x.0)
-        } else {
-            let q = self.search(m)?;
-            self.read(m.level, 2 * n);
-            plausible(&q[..n], ends(&q[..n]), self.plans[agent].rounding)?
-        };
-        self.mind_mut(m).law = law;
-        Ok(law)
+            return Ok(greedy_policy(&q[..n].iter().copied().enumerate().collect::<Vec<_>>(), TIE_TOLERANCE).iter().fold(0, |set, x| set | 1 << x.0));
+        }
+        let q = self.search(m)?;
+        self.read(m.level, 2 * n);
+        plausible(&q[..n], ends(&q[..n]), self.plans[agent].rounding)
+    }
+
+    // ------------------------------------------------------------ models of level 1 by their own module
+
+    /// Asks `level_one.rs` within the limits of this run and books its reading at level 1. What it has made stands in `table_making`.
+    fn ask<T>(&mut self, kind: usize, question: impl FnOnce(&mut LevelOne) -> Result<T, Error>) -> Result<T, Error> {
+        let left = self.limit.saturating_sub(self.spent + self.looks + self.table_making());
+        let one = self.one.as_mut().expect("a module for level 1");
+        one.room = level_one::Room { products: one.spent().saturating_add(left), memory_kib: self.memory };
+        let before = one.counts;
+        let answer = question(one);
+        let now = one.counts;
+        self.work[1].lookups += now.lookups - before.lookups;
+        self.looks += now.lookups - before.lookups;
+        self.read(1, (now.reads - before.reads) as usize);
+        self.count(1, kind, now.products - before.products)?;
+        answer
+    }
+
+    /// The model with a belief that the module has numbered.
+    fn numbered(&mut self, mind: u32) -> u32 {
+        if let Some(&k) = self.numbers.get(&mind) {
+            return k;
+        }
+        let belief = self.one.as_ref().unwrap().belief(mind);
+        let atoms: Vec<Atom> = belief.into_iter().map(|(state, mass)| Atom { state, other: 0, mass }).collect();
+        let k = self.levels[1].push(&atoms);
+        self.levels[1].minds[k as usize].one = mind;
+        #[cfg(test)]
+        self.copy(k);
+        self.numbers.insert(mind, k);
+        k
+    }
+
+    /// The best actions of a model by the module. Where two actions differ by about the tolerance it is `found` here, from a record of its own.
+    fn solved(&mut self, m: Id) -> Result<u8, Error> {
+        let atoms = self.mind(m).atoms.clone();
+        if self.mind(m).one == NONE {
+            let belief: Vec<(u32, f64)> = atoms.iter().map(|x| (x.state, x.mass)).collect();
+            self.mind_mut(m).one = self.ask(HISTORY, |one| Ok(one.mind(&belief)))?;
+        }
+        let mind = self.mind(m).one;
+        let x = self.ask(HISTORY, |one| one.solve(mind))?;
+        #[cfg(test)]
+        let x = tests::doubted(x);
+        if x.possible == x.certain && !x.close {
+            self.work[1].by_module += 1;
+            return Ok(x.possible as u8);
+        }
+        let k = self.levels[1].one(&atoms, self.rules.merge);
+        #[cfg(test)]
+        self.copy(k);
+        self.found(Id { level: 1, k })
+    }
+
+    /// Whether the module gives the beliefs after this one: those of models inside the beliefs one level up. In a replay every belief is the exact
+    /// filter's (`Engine::replay`), and a search here goes on from records of its own.
+    fn there(&self, m: Id, kind: usize) -> bool {
+        kind == MODEL && self.rules.merge && self.mind(m).one != NONE
+    }
+
+    /// `open` for a belief of the module. The observations of a model are weighed with the beliefs one level up, so no probabilities are needed.
+    fn open_there(&mut self, m: Id, a: usize) -> Result<Run, Error> {
+        let mind = self.mind(m).one;
+        let (after, from) = (self.ask(MODEL, |one| one.after(mind, a))?, self.levels[1].afters.len());
+        for (seen, next) in after {
+            let next = self.numbered(next);
+            self.formed(Id { level: 1, k: next }, MODEL);
+            self.levels[1].afters.push(After { seen, next, p: f64::NAN });
+        }
+        let list = Run::new(from, self.levels[1].afters.len());
+        self.mind_mut(m).opened[a] = list;
+        Ok(list)
     }
 
     /// Whether the beliefs of a level go by their lists of states. Our planner and the exact solver are left as they are.
@@ -738,15 +853,22 @@ impl Engine {
         {
             return Ok(next);
         }
-        let mut x = std::mem::take(&mut self.scratch[m.level]);
-        let rows = self.pour(&mut x, m, a, Some(o))?;
-        self.count(m.level, kind, rows)?;
-        if x.seen.is_empty() {
-            return Err(self.impossible(m, a, o));
-        }
-        x.belief(o, false)?;
-        let next = self.keep(m.level, &x, o, false);
-        self.scratch[m.level] = x;
+        let next = if self.there(m, kind) {
+            let mind = self.mind(m).one;
+            let next = self.ask(kind, |one| one.next(mind, a, o))?.ok_or_else(|| self.impossible(m, a, o))?;
+            self.numbered(next)
+        } else {
+            let mut x = std::mem::take(&mut self.scratch[m.level]);
+            let rows = self.pour(&mut x, m, a, Some(o))?;
+            self.count(m.level, kind, rows)?;
+            if x.seen.is_empty() {
+                return Err(self.impossible(m, a, o));
+            }
+            x.belief(o, false)?;
+            let next = self.keep(m.level, &x, o, false);
+            self.scratch[m.level] = x;
+            next
+        };
         let level = &mut self.levels[m.level];
         let block = &mut level.minds[m.k as usize].nexts[a];
         if *block == NONE {
@@ -766,6 +888,9 @@ impl Engine {
             return Ok(known);
         }
         let (level, me) = (m.level, self.agent(m));
+        if self.there(m, kind) {
+            return self.open_there(m, a);
+        }
         if self.listed(level) {
             let list = self.list(m);
             if let Some(laid) = self.lists.after(list, a, &mut self.steps[me]) {
@@ -1565,7 +1690,8 @@ impl Engine {
     fn tables(&self) -> u64 {
         if !self.rules.habits {
             let sequences = if self.rules.free { 0 } else { self.published.iter().map(|x| x.made).sum::<u64>() };
-            return self.averaging + self.side.iter().map(|x| x.table_products()).sum::<u64>() + sequences;
+            let one = self.one.as_ref().map_or(0, |x| x.counts.making());
+            return self.averaging + self.side.iter().map(|x| x.table_products()).sum::<u64>() + sequences + one;
         }
         let mut products = 0;
         for (agent, f) in self.base.frontier.iter().enumerate() {
@@ -1590,7 +1716,12 @@ impl Engine {
         self.graphs.iter_mut().for_each(|x| *x = Tree::default());
         self.scratch.iter_mut().for_each(|x| *x = Scratch::default());
         self.sums = Sums::default();
+        self.numbers.clear();
+        if let Some(one) = &mut self.one {
+            one.forget();
+        }
         if forget == Forget::Everything {
+            self.one = Self::one(&self.physics, top, self.horizon, self.rules);
             self.steps = Self::steps(&self.physics, top);
             self.lists = Lists::default();
             self.side = [0, 1].map(|agent| Side::new(&self.physics, agent, self.gamma, self.horizon));
@@ -1604,6 +1735,7 @@ impl Engine {
             }
         }
         self.tables_before = self.tables();
+        self.one_before = self.one.as_ref().map(|x| x.counts).unwrap_or_default();
         std::mem::replace(&mut self.work, vec![Work::default(); top + 1])
     }
 
@@ -1710,7 +1842,7 @@ fn resident_kib() -> u64 {
 }
 
 /// The work of every level from i's own down to level 1, and its sums: products of nested beliefs, look-ups, bookkeeping.
-fn work_json(work: &[Work]) -> ([u64; 3], J) {
+fn work_json(work: &[Work], module: bool) -> ([u64; 3], J) {
     let sums = [work.iter().flat_map(|w| w.rows).sum(), work.iter().map(|w| w.lookups).sum(), work.iter().map(|w| w.bookkeeping.get()).sum()];
-    (sums, J::Array((1..work.len()).rev().map(|level| work[level].json(level)).collect()))
+    (sums, J::Array((1..work.len()).rev().map(|level| work[level].json(level, module)).collect()))
 }

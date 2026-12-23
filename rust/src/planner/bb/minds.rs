@@ -88,6 +88,8 @@ pub struct Mind {
     alike: u32,
     /// At the lowest level the number of its list of states in `Lists`, once somebody has asked.
     pub list: u32,
+    /// At the lowest level its number in `level_one.rs`, if it is asked there.
+    pub one: u32,
     /// By own action, as far as asked for: the expected reward (else not a number), the lists in `Level::outlooks` and in `Level::afters`, and the
     /// block in `Level::nexts`.
     pub rewards: [f64; MOST],
@@ -136,7 +138,8 @@ impl Level {
         new
     }
 
-    fn push(&mut self, atoms: &[Atom]) -> u32 {
+    /// A new model, whether there is one with the same belief or not.
+    pub fn push(&mut self, atoms: &[Atom]) -> u32 {
         self.minds.push(Mind {
             atoms: atoms.into(),
             law: 0,
@@ -144,6 +147,7 @@ impl Level {
             noted: false,
             alike: NONE,
             list: NONE,
+            one: NONE,
             rewards: [f64::NAN; MOST],
             outlook: [Run::NONE; MOST],
             opened: [Run::NONE; MOST],

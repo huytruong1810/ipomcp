@@ -20,6 +20,7 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use rustc_hash::{FxHashMap, FxHasher};
+use serde_json::{json, Value as J};
 
 use super::rounding_allowance;
 use crate::belief::Error;
@@ -81,6 +82,16 @@ impl Counts {
 
     pub fn reading(&self) -> u64 {
         self.products + self.lookups + self.reads
+    }
+
+    /// What was counted since `before`: the making and the reading.
+    pub fn json(&self, before: &Counts) -> [J; 2] {
+        let (x, y) = (self, before);
+        let making = json!({"finding_places": x.same - y.same, "averaged_law": x.law - y.law, "upper_table": x.upper - y.upper, "lower_table": x.lower - y.lower,
+                            "vectors": x.vectors - y.vectors, "comparisons": x.compared - y.compared, "vectors_kept": x.kept - y.kept});
+        let reading = json!({"products": x.products - y.products, "lookups": x.lookups - y.lookups, "bookkeeping": x.reads - y.reads, "looked_at": x.looked - y.looked,
+                             "solved": x.solved - y.solved, "beliefs": x.beliefs - y.beliefs, "histories": x.nodes - y.nodes, "followed": x.followed - y.followed});
+        [making, reading]
     }
 }
 
@@ -943,6 +954,14 @@ impl LevelOne {
         }
         after.sort_unstable();
         Ok(after)
+    }
+
+    /// The mind after a move and one observation, by its place among all of the agent; none if it cannot be observed. Only this belief is formed, and
+    /// with it the same one behind other observations that tell the same.
+    pub fn next(&mut self, mind: u32, a: usize, o: u32) -> Result<Option<u32>, Error> {
+        let groups = self.groups(self.beliefs[mind as usize].list, a);
+        let Some(g) = groups.iter().position(|group| group.seen.contains(&o)) else { return Ok(None) };
+        Ok(Some(self.branch(mind, a, g)?.1))
     }
 
     /// A lower and an upper value of every move, by the two tables.

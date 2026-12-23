@@ -374,6 +374,160 @@ fn recount(one: &LevelOne) -> [u64; 4] {
     [law, tables, products, lookups].map(|x| x as u64)
 }
 
+/// Three of every state of another domain, with the same law. The second pays the first agent more.
+struct Triplets(Rc<dyn Physics>);
+
+impl Physics for Triplets {
+    fn name(&self) -> &str {
+        self.0.name()
+    }
+    fn n_actions(&self, agent: usize) -> usize {
+        self.0.n_actions(agent)
+    }
+    fn action_name(&self, agent: usize, action: usize) -> &'static str {
+        self.0.action_name(agent, action)
+    }
+    fn initial(&self) -> crate::physics::Law {
+        self.0.initial().iter().map(|x| (3 * x.0 + x.0 % 3, x.1)).collect()
+    }
+    fn transition(&self, state: u32, joint: [usize; 2]) -> Rc<[Trans]> {
+        let more = if state % 3 == 1 { 0.75 } else { 0.0 };
+        let to = |to: u32| 3 * to + (to + state / 3 + joint[0] as u32) % 3;
+        self.0.transition(state / 3, joint).iter().map(|t| Trans { to: to(t.to), p: t.p, r: [t.r[0] + more, t.r[1]] }).collect()
+    }
+    fn observe(&self, following: u32, joint: [usize; 2], agent: usize) -> crate::physics::Law {
+        self.0.observe(following / 3, joint, agent)
+    }
+    fn terminal(&self, state: u32) -> bool {
+        self.0.terminal(state / 3)
+    }
+    fn reward_bounds(&self, agent: usize) -> (f64, f64) {
+        let (lo, hi) = self.0.reward_bounds(agent);
+        (lo, hi + 0.75)
+    }
+    fn all_observations(&self, agent: usize) -> Rc<[u32]> {
+        self.0.all_observations(agent)
+    }
+    fn obs_value(&self, obs: u32) -> crate::pyval::V {
+        self.0.obs_value(obs)
+    }
+    fn obs_id(&self, value: &crate::pyval::V) -> u32 {
+        self.0.obs_id(value)
+    }
+    fn state_text(&self, state: u32) -> Rc<(String, String)> {
+        Rc::new((state.to_string(), state.to_string()))
+    }
+    fn state_value(&self, state: u32) -> crate::pyval::V {
+        self.0.state_value(state / 3)
+    }
+    fn identity(&self) -> &(String, String) {
+        self.0.identity()
+    }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+    fn states_known(&self) -> usize {
+        3 * self.0.states_known()
+    }
+}
+
+/// States with the same law are one place for an agent that they pay the same, and two for one that they do not.
+#[test]
+fn states_with_other_rewards_are_other_places() {
+    let mut apart = 0;
+    for seed in 500..540 {
+        let physics: Rc<dyn Physics> = Rc::new(Triplets(random(seed)));
+        let mut rng = PyRandom::from_text(&format!("triplets/{seed}"));
+        for agent in 0..2 {
+            let mut exact = Exact::new(physics.clone(), 3, GAMMA, REFERENCE_BRANCHES, 1_000_000);
+            let mut one = LevelOne::new(&physics, agent, GAMMA, 3, 1);
+            let going: Vec<u32> = physics.initial().iter().map(|x| x.0 / 3).filter(|&s| !physics.terminal(3 * s)).collect();
+            for &s in &going {
+                let [x, y, z] = [0, 1, 2].map(|k| one.place(3 * s + k));
+                assert!(x == z && (x == y) == (agent == 1), "domain {seed}, agent {agent}, state {s}");
+                apart += (x != y) as usize;
+            }
+            let all: Vec<u32> = going.iter().flat_map(|s| [3 * s, 3 * s + 1, 3 * s + 2]).collect();
+            let minds: Vec<_> = (0..5).map(|_| invented(&physics, agent, &all, &mut rng)).collect();
+            check(&mut exact, agent, 3, 2, &minds, &format!("triplets of domain {seed}"));
+        }
+        belief::reset();
+    }
+    assert!(apart > 60, "{apart}");
+}
+
+/// One observation leads to the mind that `after` names for it, and only the belief behind it is formed.
+#[test]
+fn a_single_observation() {
+    let (mut fewer, mut none) = (0, 0);
+    for (name, horizon) in [("tiger-joint-v2", 3), ("uav-v2", 3), ("pe-r23-v2", 4), ("rc-cap4-v1", 3)] {
+        let physics = variants::physics(name).unwrap();
+        let mut rng = PyRandom::from_text(&format!("single/{name}"));
+        for agent in 0..2 {
+            let mut exact = Exact::new(physics.clone(), horizon, GAMMA, REFERENCE_BRANCHES, 1_000_000);
+            let (mut all, mut single) = (LevelOne::new(&physics, agent, GAMMA, horizon, 1), LevelOne::new(&physics, agent, GAMMA, horizon, 1));
+            for m in some(&mut exact, agent, 3, 4, &mut rng, None) {
+                for a in 0..physics.n_actions(agent) {
+                    all.forget();
+                    let mind = all.mind(&states(&m));
+                    let after = all.after(mind, a).unwrap();
+                    for o in 0..single.observations.len() as u32 {
+                        single.forget();
+                        let mind = single.mind(&states(&m));
+                        let before = single.counts;
+                        let next = single.next(mind, a, o).unwrap();
+                        let (right, products) = (after.iter().find(|x| x.0 == o).map(|x| x.1), single.counts.products - before.products);
+                        let (x, y) = (next.map_or(vec![], |x| single.belief(x)), right.map_or(vec![], |x| all.belief(x)));
+                        assert!(next.is_some() == right.is_some() && x.len() == y.len() && x.iter().zip(&y).all(|(x, y)| x.0 == y.0 && (x.1 - y.1).abs() <= 2.0 * SAME), "{name}, agent {agent}, move {a}, observation {o}");
+                        let groups = single.lists[single.beliefs[mind as usize].list as usize].groups[a].clone().unwrap();
+                        let terms = |group: &Group| group.terms.len() as u64;
+                        assert_eq!(products, groups.iter().find(|x| x.seen.contains(&o)).map_or(0, terms));
+                        fewer += (next.is_some() && products < groups.iter().map(terms).sum()) as usize;
+                        none += next.is_none() as usize;
+                        assert_eq!((single.next(mind, a, o).unwrap(), single.counts.products), (next, before.products + products), "a belief is formed once");
+                    }
+                }
+            }
+        }
+        belief::reset();
+    }
+    assert!(fewer > 100 && none > 100, "{fewer} beliefs for fewer products than all, {none} observations that cannot be made");
+}
+
+/// The work for some minds, fixed: whoever changes it has to look at it. The rows: making, products of beliefs, look-ups, numbers read, beliefs, moves followed.
+#[test]
+fn work_is_as_it_was() {
+    let mut found = Vec::new();
+    for (name, horizon) in [("tiger-joint-v1", 3), ("uav-v1", 3), ("pe-r23-v2", 6)] {
+        let physics = variants::physics(name).unwrap();
+        let mut rng = PyRandom::from_text(&format!("work/{name}"));
+        let mut exact = Exact::new(physics.clone(), horizon, GAMMA, REFERENCE_BRANCHES, 1_000_000);
+        let minds: Vec<_> = some(&mut exact, 1, 3, 6, &mut rng, None).iter().map(|m| states(m)).collect();
+        for last in 0..3 {
+            let mut one = LevelOne::new(&physics, 1, GAMMA, horizon, last);
+            for m in &minds {
+                let mind = one.mind(m);
+                one.solve(mind).unwrap();
+            }
+            let c = one.counts;
+            found.push((name, last, [c.making(), c.products, c.lookups, c.reads, c.beliefs, c.followed]));
+        }
+        belief::reset();
+    }
+    let right = [
+        ("tiger-joint-v1", 0, [520, 188, 386, 327, 49, 26]),
+        ("tiger-joint-v1", 1, [542, 84, 386, 295, 23, 26]),
+        ("tiger-joint-v1", 2, [889, 0, 128, 82, 7, 7]),
+        ("uav-v1", 0, [14373, 2365, 4654, 1394, 117, 115]),
+        ("uav-v1", 1, [19090, 369, 3357, 1197, 43, 115]),
+        ("uav-v1", 2, [119952, 0, 1424, 378, 11, 25]),
+        ("pe-r23-v2", 0, [150819, 3752, 5971, 1724, 81, 268]),
+        ("pe-r23-v2", 1, [150819, 3752, 5971, 1724, 81, 268]),
+        ("pe-r23-v2", 2, [157462, 2368, 5941, 1718, 69, 268]),
+    ];
+    assert_eq!(found, right, "the work has changed");
+}
+
 #[test]
 fn counts_are_those_of_the_stores() {
     let mut all: Vec<(Rc<dyn Physics>, usize)> = ["tiger-joint-v1", "tiger-joint-v3", "uav-v1", "uav-v3", "pe-r2-v1", "pe-r56-v2"].iter().map(|x| (variants::physics(x).unwrap(), 3)).collect();
