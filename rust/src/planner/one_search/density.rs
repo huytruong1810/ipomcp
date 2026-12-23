@@ -13,6 +13,9 @@
 //!   the middle takes the place of all.
 //!   `--values`: how much worse the other actions are, up to `--width` (1e-4) of the largest return. `--map`: what is known about the first
 //!   actions of the other agent, to be drawn.
+//!   `--unknown P`: with probability P the other agent is one of which nothing is known. It may do anything, now and later, whatever its goals
+//!   and however deep it reasons. An action is proven if it is best whatever that agent does. Without a proof the search ends when nothing more
+//!   is to be learned about the other models.
 //!
 //! "Solved" counts the beliefs at which the other agent's problem was solved, for every first action. No clock is read.
 
@@ -27,7 +30,7 @@ use serde_json::{json, Map, Value as J};
 
 use super::aims::{self, Aims};
 use super::cells::{vertex, Given};
-use super::{bits, by_item, Atom, Cap, Config, Kind, Minds, Tree};
+use super::{bits, by_item, undecided, Atom, Cap, Config, Item, Kind, Minds, Tree};
 use crate::belief::Error;
 use crate::num::{argmin, max};
 use crate::physics::Physics;
@@ -54,6 +57,8 @@ pub struct Problem {
     pub horizon: usize,
     pub families: Vec<Family>,
     pub history: Vec<(usize, u32)>,
+    /// The part of i's belief that goes to an agent of which nothing is known.
+    pub unknown: f64,
 }
 
 fn text(value: &V) -> String {
@@ -232,7 +237,7 @@ fn from_json(json: &J) -> Result<Problem, String> {
         history.push((a, physics.obs_id(&V::from_json(&step[1]))));
     }
     let horizon = json["horizon"].as_u64().ok_or("no horizon")? as usize;
-    Ok(Problem { name, physics, horizon, families, history })
+    Ok(Problem { name, physics, horizon, families, history, unknown: 0.0 })
 }
 
 /// `density make`.
@@ -254,7 +259,7 @@ fn make(args: &Args) -> Result<(), String> {
         if let Some(history) = history.filter(|h| !seen.contains(h)) {
             barren = 0;
             seen.insert(history.clone());
-            let problem = Problem { name: name.into(), physics: physics.clone(), horizon, families, history };
+            let problem = Problem { name: name.into(), physics: physics.clone(), horizon, families, history, unknown: 0.0 };
             let path = folder.join(format!("d_{name}_k{corners}_h{horizon}_s{steps}_{seed}.json"));
             std::fs::write(&path, format!("{}\n", to_json(&problem))).map_err(|e| format!("{}: {e}", path.display()))?;
         }
@@ -310,6 +315,13 @@ fn whole(minds: &mut Minds, family: &Family) -> Result<u32, Error> {
     minds.region(1, given, vec![((0..k).map(|c| vertex(k, c)).collect(), 1.0)])
 }
 
+/// An agent of which nothing is known: every action is possible, now and later, and there is nothing to be worked on.
+fn anybody(minds: &mut Minds, agent: usize) -> u32 {
+    let possible = (1 << minds.side[agent].n) - 1;
+    minds.items.push(Item { agent, level: 1, possible, certain: 0, done: false, version: 0, worked: false, after: None, parts: None, kind: Kind::Set, next: FxHashMap::default() });
+    minds.items.len() as u32 - 1
+}
+
 /// The search for this problem, before its first round.
 pub fn begin(minds: &mut Minds, problem: &Problem, points: Option<Points>) -> Result<Tree, Error> {
     let mut atoms: Vec<Atom> = Vec::new();
@@ -337,6 +349,11 @@ pub fn begin(minds: &mut Minds, problem: &Problem, points: Option<Points>) -> Re
                 atoms.extend(family.prior.iter().map(|&(s, w)| (s, item, w)));
             }
         }
+    }
+    if problem.unknown > 0.0 {
+        atoms.iter_mut().for_each(|x| x.2 *= 1.0 - problem.unknown);
+        let item = anybody(minds, 1);
+        atoms.extend(problem.families.iter().flat_map(|f| f.prior.iter()).map(|&(s, w)| (s, item, w * problem.unknown)));
     }
     let mass = by_item(atoms).1.into_iter().map(|(item, mass)| (problem.history.len(), item, mass)).collect();
     minds.plant_later(0, 2, problem.history.clone(), mass)
@@ -396,7 +413,12 @@ fn row(problem: &Problem, args: &Args, draw: usize) -> Result<Map<String, J>, St
     let (arrived, n) = (tree.arrived, minds.side[0].n);
     let mut out = Map::new();
     out.insert("proven".into(), J::from(loss <= LOSS));
-    out.insert("end".into(), J::from(end.map_or_else(|e| e.to_string(), |_| "decision".into())));
+    let end = match end {
+        Ok(()) => "decision".into(),
+        Err(e) if problem.unknown > 0.0 && e.to_string() == undecided().to_string() => "nothing more is to be learned about the models".into(),
+        Err(e) => e.to_string(),
+    };
+    out.insert("end".into(), J::from(end));
     out.insert("returned_action".into(), J::from(action(leader)));
     out.insert("loss".into(), J::from(loss));
     out.insert("possible_actions".into(), names(tree.verdict.possible));
@@ -472,7 +494,12 @@ pub fn main(argv: &[String]) -> Result<(), String> {
         for (path, draw) in args.words.iter().flat_map(|path| (first..=last).map(move |draw| (path, draw))) {
             let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
             let problem = serde_json::from_str::<J>(&text).map_err(|e| format!("{path}: {e}")).and_then(|x| from_json(&x));
+            let unknown = args.float("unknown", 0.0);
+            let problem = problem.map(|p| Problem { unknown, ..p });
             let mut found = problem.and_then(|p| row(&p, &args, draw)).unwrap_or_else(|e| Map::from_iter([("error".to_string(), J::from(e))]));
+            if unknown > 0.0 {
+                found.insert("unknown".into(), J::from(unknown));
+            }
             found.insert("problem".into(), J::from(Path::new(path).file_stem().map(|x| x.to_string_lossy().into_owned())));
             found.insert("setting".into(), J::from(if args.has("settle") { "settle" } else { "" }));
             found.insert("points".into(), J::from(args.get("points")));

@@ -261,7 +261,8 @@ enum Kind {
     Met(Met),
     /// Infinitely many models of level 1 (`cells.rs`).
     Cell(u32),
-    /// Stands for all items with its possible actions at histories with one step to go (`tree/last.rs`).
+    /// Stands for all items with its possible actions at histories with one step to go (`tree/last.rs`), or for an agent of which nothing is
+    /// known (`density.rs`).
     Set,
 }
 

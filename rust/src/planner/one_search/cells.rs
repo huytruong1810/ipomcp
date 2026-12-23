@@ -392,8 +392,8 @@ impl Cells {
 #[cfg(test)]
 impl Minds {
     /// No plan returns more than the upper value of its first action, at the corner of any tile. Every corner of a tile believes what its place
-    /// among the given beliefs says, but for one merge with an equal belief. And the parts in which a corner of a cell reads its values from a
-    /// tile give the belief of its models.
+    /// among the given beliefs says, but for one merge with an equal belief. The parts in which a corner of a cell reads its values from a tile
+    /// give the belief of its models. And a single model is settled if its problem was solved for a cell.
     pub fn check_corners(&self, agent: usize) -> Result<(), String> {
         let cells = &self.cells[agent];
         for (belief, k) in &cells.known {
@@ -439,6 +439,10 @@ impl Minds {
                     return Err(format!("the corner of a cell is {off:e} away from where it reads its values"));
                 }
             }
+        }
+        let waits = |(belief, &x): (&u32, &u32)| cells.known.get(belief).is_some_and(|k| k.solved) && !self.items[x as usize].done;
+        if self.points[agent].iter().any(waits) {
+            return Err("the problem of a single model was solved for a cell, and the model is not settled".into());
         }
         Ok(())
     }
@@ -525,7 +529,7 @@ impl Minds {
         parts.iter().flat_map(|parts| parts.iter()).try_for_each(|part| self.meet_parts(part.0))
     }
 
-    /// An open cell that is too small to be worked on, or an open item that only stands for others.
+    /// An open cell that is too small to be worked on, or an open item that only stands for others or for nobody in particular.
     pub fn too_small(&self, x: u32) -> bool {
         let item = &self.items[x as usize];
         !item.done
@@ -656,7 +660,8 @@ impl Minds {
     }
 
     /// The parts of a simplex, and whether they are closed: it is cut as far as it goes for free. Where all parts of a cut are closed with the same
-    /// actions, they are one simplex again.
+    /// actions, they are one simplex again. (Parts that are all closed at once do have the same actions, but for rounding: they share the new
+    /// corner, and an action that is out in one of them is worse there than one that is best in another.)
     fn sort_out(&mut self, agent: usize, cell: usize, mut x: Simplex, latest: bool, found: &mut Vec<(bool, Simplex)>) {
         let at = match self.look_inside(agent, cell, &mut x, latest) {
             Next::Cut(at) => at,

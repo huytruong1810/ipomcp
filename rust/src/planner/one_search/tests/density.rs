@@ -6,9 +6,12 @@
 //! - Between two or three beliefs of the other agent the simplices of all cells, over all its histories, divide the line or the triangle into
 //!   pieces on which a model does the same in every history. So the exact solver with one model for each piece has the exact values of the
 //!   density: every round is held against them.
+//! - Where a part of the belief goes to an agent of which nothing is known, this agent is in truth one of several: every round has to be right for
+//!   each of them.
 //!
-//! `DENSITY_CHECK="DOMAIN CORNERS HORIZON STEPS SEEDS;..."` (SEEDS as FIRST-LAST) runs other problems with `cargo test ... more_densities`.
+//! `DENSITY_CHECK="DOMAIN CORNERS HORIZON STEPS SEEDS [UNKNOWN];..."` (SEEDS as FIRST-LAST) runs other problems with `cargo test ... more_densities`.
 
+use super::super::aims::Aims;
 use super::super::cells::{vertex, Given, Simplex};
 use super::super::density::{anywhere, begin, config, decide, families, mixture, play, Family, Problem, LOSS};
 use super::*;
@@ -67,17 +70,39 @@ fn random_families(physics: &dyn Physics, corners: usize, rng: &mut PyRandom) ->
     out
 }
 
+/// A small domain in which the other agent's first two actions leave the state as it is and pay the same, but only the first one shows anything.
+/// So both are equally good for it where its next action does not depend on what it sees, on a part of its beliefs, and elsewhere the first one is
+/// better.
+fn blind(seed: u64) -> Small {
+    let mut small = Small::new(seed);
+    small.seed += 1 << 40;
+    for state in 0..small.states as u8 {
+        for own in 0..small.actions[0] {
+            let (first, second) = (small.row(state, [own, 0]), small.row(state, [own, 1]));
+            small.moves[first] = vec![(state, 1.0)];
+            small.moves[second] = vec![(state, 1.0)];
+            small.rewards[second][1] = small.rewards[first][1];
+            small.seen[2 * second + 1] = vec![1.0 / small.observations as f64; small.observations];
+        }
+    }
+    small
+}
+
 fn problem_of(domain: &str, corners: usize, horizon: usize, steps: usize, seed: u64) -> Option<Problem> {
-    let physics = physics_of(domain, seed);
+    let physics = if domain == "blind" { Rc::new(crate::physics::Tables::new(blind(seed), &format!("blind-{seed}"))) } else { physics_of(domain, seed) };
     for attempt in 0..20 {
         let mut rng = PyRandom::from_text(&format!("density-test/{domain}/{corners}/{horizon}/{steps}/{seed}/{attempt}"));
-        let families = if domain == "small" || !domain.contains('+') && rng.choice(2) == 0 && domain.starts_with("tiger") {
+        let starts: Vec<u32> = physics.initial().iter().map(|x| x.0).collect();
+        let families = if domain == "blind" && starts.len() == corners {
+            // Each corner is sure of one state. Whatever the agent sees, it stays so, and the cells after all histories share their tiles.
+            vec![Family { prior: physics.initial().to_vec(), corners: starts.iter().map(|&s| vec![(s, 1.0)]).collect() }]
+        } else if ["small", "blind"].contains(&domain) || !domain.contains('+') && rng.choice(2) == 0 && domain.starts_with("tiger") {
             random_families(&*physics, corners, &mut rng)
         } else {
             families(&*physics, domain, corners).ok()?
         };
         if let Ok(Some(history)) = play(&physics, horizon, &families, steps, &mut rng) {
-            return Some(Problem { name: domain.into(), physics, horizon, families, history });
+            return Some(Problem { name: domain.into(), physics, horizon, families, history, unknown: 0.0 });
         }
     }
     None
@@ -320,14 +345,32 @@ fn whole(minds: &mut Minds, family: &Family) -> Result<u32, String> {
     minds.region(1, given, vec![((0..k).map(|c| vertex(k, c)).collect(), 1.0)]).map_err(|e| e.to_string())
 }
 
-/// The exact values of the own actions at the decision and the probability of what the agent has seen, from one model for each piece, by family.
-fn exact_values(problem: &Problem, pieces: &[Pieces]) -> Result<(Vec<f64>, f64), String> {
+/// What an agent of which nothing is known may be in truth: 0 acts at random, all others plan with some belief, in a domain with several aims
+/// also about their aim.
+fn somebody(problem: &Problem, others: &Others, which: usize) -> Rc<Model> {
+    if which == 0 {
+        return belief::model(&belief::frame(1, 0, &problem.physics), None);
+    }
+    let mut rng = PyRandom::from_text(&format!("somebody/{which}"));
+    let starts = problem.physics.as_any().downcast_ref().map_or_else(|| problem.physics.initial().iter().map(|x| x.0).collect(), Aims::starts);
+    let raw: Vec<(u32, f64)> = starts.into_iter().map(|s| (s, 0.01 + rng.random().powi(4))).collect();
+    let total: f64 = raw.iter().map(|x| x.1).sum();
+    others.model(&raw.into_iter().map(|(s, w)| (s, w / total)).collect::<Vec<_>>())
+}
+
+/// The exact values of the own actions at the decision and the probability of what the agent has seen, from one model for each piece, by family,
+/// and from `somebody` in the place of an unknown agent.
+fn exact_values(problem: &Problem, pieces: &[Pieces], which: usize) -> Result<(Vec<f64>, f64), String> {
     let mut others = Others::new(&problem.physics, problem.horizon);
     let mut rows = Vec::new();
+    if problem.unknown > 0.0 {
+        let model = somebody(problem, &others, which);
+        rows.extend(problem.families.iter().flat_map(|f| f.prior.iter()).map(|&(s, w)| (s, model.clone(), w * problem.unknown)));
+    }
     for (family, pieces) in problem.families.iter().zip(pieces) {
         for (place, part) in pieces {
             let model = others.model(&mixture(&family.corners, place));
-            rows.extend(family.prior.iter().map(|&(s, w)| (s, model.clone(), w * part)));
+            rows.extend(family.prior.iter().map(|&(s, w)| (s, model.clone(), w * part * (1.0 - problem.unknown))));
         }
     }
     let mut own = belief::model(&belief::frame(0, 2, &problem.physics), Some(belief::from_rows(rows).unwrap()));
@@ -341,23 +384,25 @@ fn exact_values(problem: &Problem, pieces: &[Pieces]) -> Result<(Vec<f64>, f64),
     Ok((q.to_vec(), probability))
 }
 
-fn run(problem: &Problem, settle: bool, look: impl FnMut(&mut Minds, &Tree)) -> Result<(Minds, usize), String> {
+/// The action that is proven; none if an unknown agent has too much of the belief for a proof.
+fn run(problem: &Problem, settle: bool, look: impl FnMut(&mut Minds, &Tree)) -> Result<(Minds, Option<usize>), String> {
     let mut minds = Minds::new(&problem.physics, problem.horizon, GAMMA, config(settle));
     let mut tree = begin(&mut minds, problem, None).map_err(|e| e.to_string())?;
     let end = decide(&mut minds, &mut tree, look);
     minds.check_corners(1).map_err(|e| format!("settled {settle}: {e}"))?;
     match end {
-        (x, loss, _) if loss <= LOSS => Ok((minds, x)),
+        (x, loss, _) if loss <= LOSS => Ok((minds, Some(x))),
+        (_, loss, Err(_)) if problem.unknown > 0.0 && loss.is_finite() => Ok((minds, None)),
         (_, loss, Err(e)) => Err(format!("given up at a loss of {loss}: {e}")),
         _ => unreachable!("it ends with a proof or an error"),
     }
 }
 
 /// The checks of one problem: models followed through cells, and rounds held against the exact values.
-fn examine_density(problem: &Problem, seed: u64) -> Result<(u64, u64), String> {
+fn examine_density(problem: &Problem, seed: u64) -> Result<(u64, u64, u64), String> {
     let mut others = Others::new(&problem.physics, problem.horizon);
     let mut rng = PyRandom::from_text(&format!("follow/{seed}"));
-    let (mut seen, mut rounds) = (0, 0);
+    let (mut seen, mut rounds, mut proven) = (0, 0, 0);
     for settle in [true, false] {
         let (mut minds, _) = run(problem, settle, |_, _| {})?;
         check_volumes(&minds)?;
@@ -366,10 +411,10 @@ fn examine_density(problem: &Problem, seed: u64) -> Result<(u64, u64), String> {
         }
     }
     if problem.families[0].corners.len() > 3 {
-        return Ok((seen, rounds));
+        return Ok((seen, rounds, proven));
     }
     let (pieces, left_open) = all_pieces(problem)?;
-    let (q, probability) = exact_values(problem, &pieces)?;
+    let truths = (0..if problem.unknown > 0.0 { 4 } else { 1 }).map(|which| exact_values(problem, &pieces, which)).collect::<Result<Vec<_>, _>>()?;
     let pieces: usize = pieces.iter().map(|p| p.len()).sum();
     for settle in [true, false] {
         let mut wrong = None;
@@ -379,28 +424,30 @@ fn examine_density(problem: &Problem, seed: u64) -> Result<(u64, u64), String> {
             if wrong.is_none() {
                 wrong = minds.check_kept(tree).err().map(|e| format!("settled {settle}: {e}"));
             }
-            let n = q.len();
             // The pieces do not tell what the models do in the cells that stay open.
             let slack = EPS * largest + 4.0 * largest * left_open;
-            for x in 0..n {
-                for b in (0..n).filter(|&b| b != x) {
-                    let (claimed, true_one) = (tree.margin[x * n + b], (q[x] - q[b]) * probability);
-                    if claimed > true_one + slack && wrong.is_none() {
-                        wrong = Some(format!("settled {settle}: margin of {x} over {b} is {claimed}, but only {true_one} is true ({pieces} pieces)"));
+            for (which, (q, probability)) in truths.iter().enumerate() {
+                let n = q.len();
+                for x in 0..n {
+                    for b in (0..n).filter(|&b| b != x) {
+                        let (claimed, true_one) = (tree.margin[x * n + b], (q[x] - q[b]) * probability);
+                        if claimed > true_one + slack && wrong.is_none() {
+                            wrong = Some(format!("settled {settle}: margin of {x} over {b} is {claimed}, but only {true_one} is true ({pieces} pieces, truth {which})"));
+                        }
+                    }
+                    let root = &tree.nodes[0];
+                    if !Minds::waits(tree) && wrong.is_none() {
+                        let value = q[x] * probability;
+                        if root.lo[x] > value + slack || root.up[x] < value - slack {
+                            wrong = Some(format!("settled {settle}: action {x} is worth {value}, not between {} and {} (truth {which})", root.lo[x], root.up[x]));
+                        }
                     }
                 }
-                let root = &tree.nodes[0];
-                if !Minds::waits(tree) && wrong.is_none() {
-                    let value = q[x] * probability;
-                    if root.lo[x] > value + slack || root.up[x] < value - slack {
-                        wrong = Some(format!("settled {settle}: action {x} is worth {value}, not between {} and {}", root.lo[x], root.up[x]));
+                let best = q.iter().fold(f64::NEG_INFINITY, |m, &v| m.max(v));
+                for a in bits(tree.verdict.certain) {
+                    if q[a] < best - 1e-9 * best.abs().max(1.0) - EPS && wrong.is_none() {
+                        wrong = Some(format!("settled {settle}: action {a} is called best and is not: {q:?}"));
                     }
-                }
-            }
-            let best = q.iter().fold(f64::NEG_INFINITY, |m, &v| m.max(v));
-            for a in bits(tree.verdict.certain) {
-                if q[a] < best - 1e-9 * best.abs().max(1.0) - EPS && wrong.is_none() {
-                    wrong = Some(format!("settled {settle}: action {a} is called best and is not: {q:?}"));
                 }
             }
             rounds += 1;
@@ -408,15 +455,19 @@ fn examine_density(problem: &Problem, seed: u64) -> Result<(u64, u64), String> {
         if let Some(wrong) = wrong {
             return Err(wrong);
         }
-        let best = q.iter().fold(f64::NEG_INFINITY, |m, &v| m.max(v));
-        if best - q[chosen] > LOSS * largest + EPS * largest / probability {
-            return Err(format!("settled {settle}: action {chosen} loses {}", best - q[chosen]));
+        let Some(chosen) = chosen else { continue };
+        proven += 1;
+        for (q, probability) in &truths {
+            let best = q.iter().fold(f64::NEG_INFINITY, |m, &v| m.max(v));
+            if best - q[chosen] > LOSS * largest + EPS * largest / probability {
+                return Err(format!("settled {settle}: action {chosen} loses {}", best - q[chosen]));
+            }
         }
     }
-    Ok((seen, rounds))
+    Ok((seen, rounds, proven))
 }
 
-/// Runs lines "DOMAIN CORNERS HORIZON STEPS FIRST-LAST" and panics at the end if anything was wrong.
+/// Runs lines "DOMAIN CORNERS HORIZON STEPS FIRST-LAST [UNKNOWN]" and panics at the end if anything was wrong.
 fn run_densities(lines: &[&str]) {
     let lines: Vec<String> = lines.iter().map(|x| x.to_string()).collect();
     let all = move || {
@@ -425,17 +476,18 @@ fn run_densities(lines: &[&str]) {
             let words: Vec<&str> = line.split_whitespace().collect();
             let number = |k: usize| words[k].parse::<usize>().unwrap();
             let (first, last) = words[4].split_once('-').unwrap();
-            let (mut here, mut seen, mut rounds) = (0, 0, 0);
+            let (mut here, mut seen, mut rounds, mut proven) = (0, 0, 0, 0);
             for seed in first.parse::<u64>().unwrap()..=last.parse::<u64>().unwrap() {
                 belief::reset();
-                let Some(problem) = problem_of(words[0], number(1), number(2), number(3), seed) else { continue };
+                let Some(mut problem) = problem_of(words[0], number(1), number(2), number(3), seed) else { continue };
+                problem.unknown = words.get(5).map_or(0.0, |x| x.parse().unwrap());
                 here += 1;
                 match examine_density(&problem, seed) {
-                    Ok((s, r)) => (seen, rounds) = (seen + s, rounds + r),
+                    Ok((s, r, p)) => (seen, rounds, proven) = (seen + s, rounds + r, proven + p),
                     Err(text) => wrong.push(format!("{line}, seed {seed}: {text}")),
                 }
             }
-            println!("{line}: {here} problems, models seen in {seen} cells, {rounds} rounds, {} wrong so far", wrong.len());
+            println!("{line}: {here} problems, models seen in {seen} cells, {rounds} rounds, {proven} proofs, {} wrong so far", wrong.len());
             problems += here;
         }
         for text in wrong.iter().take(8) {
@@ -452,8 +504,27 @@ fn densities_between_beliefs() {
 }
 
 #[test]
+fn densities_where_two_actions_are_equally_good() {
+    run_densities(&["blind 2 2 0 0-30", "blind 3 2 0 31-31", "blind 2 3 1 0-20", "blind 2 2 1 0-9 0.05"]);
+}
+
+#[test]
 fn densities_between_aims() {
     run_densities(&["tiger-joint-v1+own+friend 2 2 1 0-1", "uav-v4+own,post00x10+own,post22x10 2 2 1 0-1", "rc-cap4-v2+own,post0x10+own,post7x10 2 4 1 0-1", "rc-cap4-v1+own+post0x10+post7x10 3 3 1 0-0"]);
+}
+
+#[test]
+fn an_unknown_agent_beside_a_density() {
+    run_densities(&[
+        "small 2 2 0 0-19 0.05",
+        "small 2 2 1 0-39 0.02",
+        "small 3 2 0 0-4 0.1",
+        "tiger-joint-v1 2 3 0 0-0 0.2",
+        "tiger-joint-v3 2 2 2 0-3 0.05",
+        "tiger-joint-v1+gain+fear 2 2 1 0-1 0.1",
+        "uav-v4+own,post00x10+own,post22x10 2 2 0 0-0 0.05",
+        "uav-v4+own,post00x10+own,post22x10 2 2 1 0-1 0.05",
+    ]);
 }
 
 #[test]

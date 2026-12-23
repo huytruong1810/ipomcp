@@ -923,6 +923,10 @@ impl Minds {
             for &n in &place.histories {
                 self.refresh(t, n, t.nodes[n as usize].at[&x] as usize, all, all);
                 Self::mark(t, n, all);
+                if self.is_last(t, n) {
+                    // The plans keep how much is open there as one number.
+                    t.news.gained.push(n);
+                }
             }
             for &k in &place.late {
                 self.measure(t, k);
