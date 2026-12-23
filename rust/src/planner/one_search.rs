@@ -240,6 +240,12 @@ impl Counts {
         self.products() + self.lookups.iter().chain(&self.asked).sum::<u64>()
     }
 
+    /// What a round and a batch cost, where the one is measured by the other (`Config::paid`): the work, and what beliefs have cost that were added to a
+    /// whole and divided by it. What is read to choose or to compare is not in it.
+    pub fn cost(&self) -> u64 {
+        self.work() + self.scaled.iter().sum::<u64>()
+    }
+
     /// The work and the bookkeeping.
     pub fn all(&self) -> u64 {
         self.work() + self.reads.iter().chain(&self.scaled).chain(&self.equal).sum::<u64>()

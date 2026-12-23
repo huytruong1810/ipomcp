@@ -86,6 +86,17 @@ pub struct State {
     /// For the checks: the leads that the answer has taken in, `[x * own + b]`, and the same with the open mass charged anew.
     #[cfg(test)]
     pub taken: Vec<[Vec<f64>; 2]>,
+    #[cfg(test)]
+    pub sizes: Vec<Size>,
+}
+
+/// For the checks: how many models `batch_of` asked for, how many there were, and what had been counted before the round, after its pass and after every
+/// model of its batch.
+#[cfg(test)]
+pub struct Size {
+    pub few: usize,
+    pub models: usize,
+    pub counts: Vec<Counts>,
 }
 
 /// The answer so far. All of it is proven, so it only gets better: the action whose certified loss was the smallest in any pass, that loss, and what is
@@ -158,6 +169,9 @@ struct Run {
     on_the_way: usize,
     /// The least width that a batch has solved, or its level if it solved all that are as wide as that.
     least: Option<f64>,
+    /// What had been counted when the round began.
+    #[cfg(test)]
+    begun: Counts,
 }
 
 impl Minds {
@@ -263,7 +277,9 @@ impl Minds {
         let mut first = who.1 == self.batch.top && who.1 > 1 && self.meets() != Meets::Later;
         loop {
             g.new_round();
-            let start = self.counts.work();
+            let start = self.counts.cost();
+            #[cfg(test)]
+            run.begun.clone_from(&self.counts);
             let root = self.story_of(&mut g, who, self.horizon, atoms.clone(), if first { Meets::Later } else { self.meets() })?;
             let pass = if std::mem::take(&mut first) { self.first_look(&g, who, root, one) } else { self.pass(&mut g, who, root, one, &mut run)? };
             #[cfg(test)]
@@ -277,26 +293,32 @@ impl Minds {
                 }
                 Pass::Solve(wide, choice) => {
                     if let Some(choice) = choice {
-                        self.solve_batch(who.1, wide, choice, self.counts.work() - start, &mut run)?;
+                        self.solve_batch(who.1, wide, choice, self.counts.cost() - start, &mut run)?;
                     }
                 }
             }
         }
     }
 
-    /// Solves the next batch. `pass`: the products and look-ups of the pass that chose it, those of the models solved on its way among them. With
-    /// `Config::paid` the batch goes on until it has cost as many; what either has read to choose and to compare is not in this.
+    /// Solves the next batch. `pass`: the cost (`Counts::cost`) of the pass that chose it, with the models solved on its way. With `Config::paid` the batch
+    /// goes on until it has cost as much.
     fn solve_batch(&mut self, level: usize, wide: Vec<(u32, f64)>, choice: Choice, pass: u64, run: &mut Run) -> Result<(), Error> {
-        let (start, mut many, mut solved) = (self.counts.work(), 0, 0);
+        let (start, mut many, mut solved) = (self.counts.cost(), 0, 0);
+        #[cfg(test)]
+        let mut size = Size { few: choice.few, models: wide.len(), counts: vec![run.begun.clone(), self.counts.clone()] };
         for &(x, _) in &wide {
-            if many >= choice.few && !(self.config.paid && self.counts.work() - start < pass) {
+            if many >= choice.few && !(self.config.paid && self.counts.cost() - start < pass) {
                 break;
             }
             // One that was solved on the way may still stand open where its history has gone on.
             solved += !self.items[x as usize].done as usize;
             self.solve(x)?;
             many += 1;
+            #[cfg(test)]
+            size.counts.push(self.counts.clone());
         }
+        #[cfg(test)]
+        self.batch.sizes.push(size);
         let narrowest = wide[many - 1].1;
         let least = if many == wide.len() { choice.level } else { narrowest };
         run.least = Some(run.least.map_or(least, |old| min(old, least)));

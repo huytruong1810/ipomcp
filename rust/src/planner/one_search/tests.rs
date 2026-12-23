@@ -5,7 +5,7 @@
 
 use std::collections::HashSet;
 
-use super::batch::{Batch, Standing};
+use super::batch::{Batch, Size, Standing};
 use super::command::{known_digests, refuse_known};
 use super::proof::Own;
 use super::*;
@@ -529,6 +529,15 @@ fn examine_batches(physics: &Rc<dyn Physics>, horizon: usize, case: &Case, confi
     for (k, [taken, again]) in minds.batch.taken.iter().enumerate() {
         if let Some(j) = (0..own * own).find(|&j| j / own != j % own && taken[j] > min(q[j / own] - q[j % own], again[j]) + eps) {
             return Err(format!("state {k} says that {} leads {} by at least {}, the lower policy by {}, and the values are {q:?}", j / own, j % own, taken[j], again[j]));
+        }
+    }
+    // A batch goes on as long as it has fewer models than were asked for or, with `Config::paid`, has cost less than its round before it.
+    for (k, Size { few, models, counts }) in minds.batch.sizes.iter().enumerate() {
+        let cost = |c: &Counts| [c.rows, c.updates, c.vectors, c.plans, c.lookups, c.asked, c.scaled].iter().flatten().sum::<u64>();
+        let (solved, pass) = (counts.len() - 2, cost(&counts[1]) - cost(&counts[0]));
+        let goes_on = |many: usize| many < *few || (config.paid && cost(&counts[many + 1]) - cost(&counts[1]) < pass);
+        if (0..solved).any(|many| !goes_on(many)) || (solved < *models && goes_on(solved)) {
+            return Err(format!("batch {k} has {solved} of {models} models, {few} were asked for and its round has cost {pass}"));
         }
     }
     let last = minds.batch.standing.ok_or("no answer")?;
