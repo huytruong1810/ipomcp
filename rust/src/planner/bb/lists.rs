@@ -4,7 +4,9 @@
 //! tables over physical states.
 //!
 //! Every number is that of `minds.rs`, bit for bit. Products that are equal whatever the belief is, because actions of the other agent make no
-//! difference, are worked out once and added as often as they occur: the sums are exact, and so is a term times a power of two.
+//! difference, are worked out once and added as often as they occur: the sums are exact, and so is a term times a power of two. Such a product counts
+//! once for each power of two in the number of times. Of the fixed sequences of own actions those are left out that another one beats at every state of
+//! the list (`published.rs`).
 
 use std::rc::Rc;
 
@@ -12,6 +14,7 @@ use rustc_hash::FxHashMap;
 
 use super::super::state_tables::Side;
 use super::minds::{sum, Atom, Run, Steps, MOST};
+use super::published::{not_beaten, Lines, Published};
 use crate::num::max;
 
 /// So many beliefs must have a list before anything is laid out for it: where they seldom share one, the layouts would take more room than the beliefs.
@@ -24,15 +27,18 @@ pub struct Lists {
     all: Vec<List>,
     places: FxHashMap<Rc<[u32]>, u32>,
     asked: Vec<u32>,
-    /// How many rewards, updates and bounds went by a list.
+    /// One for every value of a sequence that is read to see whether another one beats it. It follows from the physics, as the tables do.
+    pub made: u64,
+    /// How many rewards, updates and bounds went by a list, and how many bounds by the sequences that are left.
     #[cfg(test)]
-    pub used: [usize; 3],
+    pub used: [usize; 4],
 }
 
-/// Physical states in the order of a belief, and the number of beliefs that have them.
+/// Physical states in the order of a belief, the number of beliefs that have them, and by steps to go how many of these have asked for sequences.
 struct List {
     states: Rc<[u32]>,
     beliefs: u32,
+    asked: Vec<u32>,
     laid: Option<Box<Laid>>,
 }
 
@@ -42,11 +48,24 @@ struct Laid {
     moves: [Option<Rc<Move>>; MOST],
     pays: [Option<Rc<Pay>>; MOST],
     lines: Vec<Option<Rc<[f64]>>>,
+    sequences: Vec<Option<Rc<Sequences>>>,
+}
+
+/// The fixed sequences of own actions that no other one with the same first action beats at every state of a list.
+pub struct Sequences {
+    /// How many there are by own action, and all together.
+    left: [usize; MOST],
+    pub all: usize,
+    /// How many of them have to be compared: not one that is the only one of its action.
+    pub compared: usize,
+    /// The values of each by state, and by own action those of the upper table.
+    low: Vec<f64>,
+    high: Vec<f64>,
 }
 
 /// The updates after an own action.
 pub struct Move {
-    /// The products of the definition: one for each atom, action of the other agent, next state and own observation.
+    /// The number of `terms`.
     pub products: u64,
     /// The different weights before the observation: the place in the list, the place of the next state's probability in `chances`.
     bases: Vec<(u32, u32)>,
@@ -70,7 +89,7 @@ pub struct Behind {
 
 /// The expected reward of an own action.
 pub struct Pay {
-    /// One product for each atom and action of the other agent.
+    /// The number of `terms`.
     pub products: u64,
     /// The different products: a place in the list, a place in `factors`.
     terms: Vec<(u32, u32)>,
@@ -117,7 +136,7 @@ impl Lists {
         }
         let (states, k): (Rc<[u32]>, u32) = (self.asked[..].into(), self.all.len() as u32);
         self.places.insert(states.clone(), k);
-        self.all.push(List { states, beliefs: 0, laid: None });
+        self.all.push(List { states, beliefs: 0, asked: vec![], laid: None });
         k
     }
 
@@ -138,10 +157,18 @@ impl Lists {
         &self.all[list as usize].states
     }
 
+    /// The beliefs are forgotten, the layouts are not: the same decision once more finds what it needs and lays nothing out.
+    pub fn forget_beliefs(&mut self) {
+        for x in &mut self.all {
+            x.beliefs = 0;
+            x.asked.clear();
+        }
+    }
+
     /// The layouts of a list that enough beliefs have, and its states.
     fn laid(&mut self, list: u32) -> Option<(&mut Laid, &[u32])> {
-        let List { states, beliefs, laid } = &mut self.all[list as usize];
-        (*beliefs >= OFTEN).then(|| (&mut **laid.get_or_insert_default(), &**states))
+        let List { states, beliefs, laid, .. } = &mut self.all[list as usize];
+        (laid.is_some() || *beliefs >= OFTEN).then(|| (&mut **laid.get_or_insert_default(), &**states))
     }
 
     /// The updates after `a`.
@@ -168,7 +195,6 @@ impl Lists {
                     let chance = different(&mut new.chances, step.p);
                     let base = place(&mut new.bases, own, |x| x.1 == chance, || (k as u32, chance)) as u32;
                     for &(o, likelihood) in steps.seen[step.own.range()].iter().filter(|x| x.1 != 0.0) {
-                        new.products += 1;
                         if behind.len() <= o as usize {
                             behind.resize_with(o as usize + 1, Vec::new);
                         }
@@ -193,6 +219,7 @@ impl Lists {
             new.afters.push(Behind { seen: seen as u32, list, terms: Run::new(first, new.terms.len()), ends: Run::new(from, new.ends.len()) });
         }
         (new.bases.shrink_to_fit(), new.terms.shrink_to_fit(), new.ends.shrink_to_fit());
+        new.products = new.terms.len() as u64;
         new
     }
 
@@ -200,7 +227,7 @@ impl Lists {
     pub fn pay(&mut self, list: u32, a: usize, steps: &mut Steps) -> Option<Rc<Pay>> {
         let (laid, states) = self.laid(list)?;
         let pay = laid.pays[a].get_or_insert_with(|| {
-            let mut new = Pay { products: (states.len() * steps.others) as u64, terms: vec![], factors: vec![] };
+            let mut new = Pay { products: 0, terms: vec![], factors: vec![] };
             for (k, &state) in states.iter().enumerate() {
                 let mut own: Vec<(f64, f64, u32)> = Vec::new();
                 for b in 0..steps.others {
@@ -214,6 +241,7 @@ impl Lists {
                 }
             }
             new.terms.shrink_to_fit();
+            new.products = new.terms.len() as u64;
             Rc::new(new)
         });
         Some(pay.clone())
@@ -233,9 +261,68 @@ impl Lists {
         });
         Some(lines.clone())
     }
+
+    /// The fixed sequences that are left for a list with `r` steps to go, once enough beliefs have asked for them.
+    pub fn sequences(&mut self, list: u32, r: usize, side: &mut Side, published: &mut Published, n: usize) -> Option<Rc<Sequences>> {
+        let List { states, asked, laid, .. } = &mut self.all[list as usize];
+        if let Some(Some(x)) = laid.as_ref().and_then(|x| x.sequences.get(r)) {
+            return Some(x.clone());
+        }
+        if asked.len() <= r {
+            asked.resize(r + 1, 0);
+        }
+        asked[r] += 1;
+        if asked[r] < OFTEN {
+            return None;
+        }
+        let lines: Vec<Rc<Lines>> = states.iter().map(|&s| published.lines(side, r, s, true)).collect();
+        let mut new = Sequences { left: [0; MOST], all: 0, compared: 0, low: vec![], high: vec![] };
+        for (a, left) in new.left[..n].iter_mut().enumerate() {
+            let kept = not_beaten(&lines, n, a);
+            #[cfg(test)]
+            super::tests::none_beats_them(&lines, n, a, &kept);
+            *left = kept.len();
+            new.low.extend(kept.into_iter().flat_map(|k| lines.iter().map(move |x| x.all[k])));
+        }
+        (new.all, new.compared) = (new.left.iter().sum(), new.left.iter().filter(|&&x| x > 1).sum());
+        let high: Vec<_> = states.iter().map(|&s| side.best(r, s, true)).collect();
+        new.high = (0..n).flat_map(|a| high.iter().map(move |x| x[a])).collect();
+        self.made += lines.iter().map(|x| x.all.len() as u64).sum::<u64>();
+        let (new, known) = (Rc::new(new), &mut laid.get_or_insert_default().sequences);
+        if known.len() <= r {
+            known.resize(r + 1, None);
+        }
+        known[r] = Some(new.clone());
+        Some(new)
+    }
+}
+
+impl Sequences {
+    /// The bounds of all actions for the masses of a belief: the largest sum over the sequences of an action, and the upper one.
+    pub fn bounds(&self, atoms: &[Atom], room: &mut Room, bounds: &mut [(f64, f64)]) {
+        let states = atoms.len();
+        let mut low = self.low.chunks_exact(states);
+        for ((bound, high), &left) in bounds.iter_mut().zip(self.high.chunks_exact(states)).zip(&self.left) {
+            // The best one is found by plain sums; its value is summed exactly.
+            let mut best: (&[f64], f64) = (&[], f64::NEG_INFINITY);
+            for x in low.by_ref().take(left) {
+                let worth = atoms.iter().zip(x).fold(0.0, |sum, (x, v)| sum + x.mass * v);
+                if worth > best.1 {
+                    best = (x, worth);
+                }
+            }
+            *bound = room.bounds(atoms, best.0, Some(high));
+        }
+    }
 }
 
 impl Move {
+    /// How many products the definition has: one for each atom, action of the other agent, next state and own observation.
+    #[cfg(test)]
+    pub fn all(&self) -> u64 {
+        self.terms.iter().map(|x| self.factors[x.1 as usize].1 as u64).sum()
+    }
+
     /// The weights of a belief before the observation; `share` is the probability of each action of the other agent.
     pub fn weigh(&self, atoms: &[Atom], share: f64, room: &mut Room) {
         room.bases.clear();
@@ -266,6 +353,12 @@ impl Move {
 }
 
 impl Pay {
+    /// How many products the definition has: one for each atom, action of the other agent and transition with a reward.
+    #[cfg(test)]
+    pub fn all(&self) -> u64 {
+        self.terms.iter().map(|x| self.factors[x.1 as usize].2 as u64).sum()
+    }
+
     pub fn value(&self, atoms: &[Atom], share: f64, room: &mut Room) -> f64 {
         room.terms.clear();
         let term = |&(k, factor): &(u32, u32)| {

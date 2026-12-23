@@ -69,7 +69,8 @@ pub struct Atom {
     pub mass: f64,
 }
 
-/// An own observation after an action, as its place among all of the agent: its probability and the model after it.
+/// An own observation after an action, as its place among all of the agent: its probability, not a number where the module for level 1 has made the
+/// belief, and the model after it.
 #[derive(Clone, Copy)]
 pub struct After {
     pub seen: u32,
@@ -104,6 +105,9 @@ pub struct Mind {
     /// The same model as `belief.rs` makes it.
     #[cfg(test)]
     pub model: Option<Rc<Model>>,
+    /// The own actions whose reward, and whose opening, went by what is laid out for its list of states.
+    #[cfg(test)]
+    pub by_list: [u8; 2],
 }
 
 /// The models of one level and what is known about them.
@@ -118,8 +122,9 @@ pub struct Level {
     /// (observation, probability) and what follows it, for each model and action one after the other.
     pub outlooks: Vec<(u32, f64)>,
     pub afters: Vec<After>,
-    /// Models after single observations, a block of all observations for each model and action.
+    /// Models after single observations, a block of all observations for each model and action, and the probabilities of these observations.
     pub nexts: Vec<u32>,
+    pub chances: Vec<f64>,
     /// (next model, probability) after an action when the observations follow a law (`Steps::seen`), those that lead to the same model as one; by model,
     /// action and place of the law their lists in `ways`.
     pub ways: Vec<(u32, f64)>,
@@ -141,6 +146,7 @@ impl Level {
             outlooks: Vec::new(),
             afters: Vec::new(),
             nexts: Vec::new(),
+            chances: Vec::new(),
             ways: Vec::new(),
             by_law: FxHashMap::default(),
             heads: FxHashMap::default(),
@@ -171,6 +177,8 @@ impl Level {
             nexts: [NONE; MOST],
             #[cfg(test)]
             model: None,
+            #[cfg(test)]
+            by_list: [0; 2],
         });
         self.minds.len() as u32 - 1
     }
@@ -196,12 +204,12 @@ impl Level {
         self.push(atoms)
     }
 
-    /// The model after an observation in a list of `afters`; `near` is a place to look first, and gets the one after it.
-    pub fn find(&self, list: Run, seen: u32, near: &mut usize) -> Option<u32> {
+    /// What follows an observation in a list of `afters`; `near` is a place to look first, and gets the one after it.
+    pub fn find(&self, list: Run, seen: u32, near: &mut usize) -> Option<After> {
         let list = &self.afters[list.range()];
         let k = if list.get(*near).is_some_and(|x| x.seen == seen) { *near } else { list.iter().position(|x| x.seen == seen)? };
         *near = k + 1;
-        Some(list[k].next)
+        Some(list[k])
     }
 }
 

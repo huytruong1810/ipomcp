@@ -8,6 +8,7 @@ use indexmap::IndexMap;
 
 use super::super::state_tables::tests::{layers, random};
 use super::super::{made, variants, Planner};
+use super::lists::Pay;
 use super::*;
 use crate::belief::Groups;
 use crate::domains::Joint;
@@ -33,6 +34,8 @@ static LONGER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::
 
 thread_local! {
     static DOUBT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// What `best_sequence` was asked for and has to take, by its definition: masses, values that are read, sums that are compared.
+    static SEARCHED: std::cell::Cell<[u64; 3]> = const { std::cell::Cell::new([0; 3]) };
 }
 
 /// While `DOUBT` is set every model of level 1 counts as one with close actions.
@@ -95,6 +98,41 @@ impl Tree {
     }
 }
 
+/// The answer of `best_sequence` by its definition. All beginnings of the sequences with `a` at first stand in the order of their bounds, of equal ones the
+/// one that comes first, then the shorter one. The search ends at the first of them that is a whole sequence or of which one sequence is the best of every
+/// state. Each of those before it was prolonged by every action. No other sequence is worth more.
+pub(super) fn is_the_best(lines: &[(f64, Rc<published::Lines>)], n: usize, a: usize, answer: (usize, usize)) {
+    let worth = |of: &dyn Fn(&[f64]) -> f64| lines.iter().fold(0.0, |sum, (w, x)| sum + w * of(&x.all));
+    let rest = lines[0].1.all.len() / n;
+    let (mut beginnings, mut width) = (Vec::new(), rest);
+    while width > 0 {
+        for from in (a * rest..(a + 1) * rest).step_by(width) {
+            let best = |x: &[f64]| (from..from + width).fold(from, |best, k| if x[k] > x[best] { k } else { best });
+            let places: BTreeSet<usize> = lines.iter().map(|x| best(&x.1.all)).collect();
+            beginnings.push((worth(&|x| x[best(x)]), from, std::cmp::Reverse(width), places));
+        }
+        width /= n;
+    }
+    beginnings.sort_by(|x, y| y.0.partial_cmp(&x.0).unwrap().then((x.1, x.2).cmp(&(y.1, y.2))));
+    let end = beginnings.iter().position(|x| x.3.len() == 1).unwrap();
+    assert_eq!(answer, (*beginnings[end].3.first().unwrap(), if end == 0 { 1 } else { end * n }), "the best of {rest} sequences for {} states, and the sums for it", lines.len());
+    assert!((a * rest..(a + 1) * rest).all(|k| worth(&|x| x[k]) <= worth(&|x| x[answer.0])), "a sequence is worth more than the best one");
+    let sums = answer.1 as u64;
+    SEARCHED.with(|x| x.set([x.get()[0] + (a == 0) as u64, x.get()[1] + lines.len() as u64 * sums, x.get()[2] + if sums > 1 { sums } else { 0 }]));
+}
+
+/// Whether a sequence beats another one: it is worth as much at every state, and comes first if both are worth the same everywhere.
+fn beats(lines: &[Rc<published::Lines>], x: usize, y: usize) -> bool {
+    x != y && lines.iter().all(|l| l.all[x] >= l.all[y]) && (x < y || lines.iter().any(|l| l.all[x] > l.all[y]))
+}
+
+/// The sequences that are left for a list of states, by the definition: none of them is beaten, and each of the others is.
+pub(super) fn none_beats_them(lines: &[Rc<published::Lines>], n: usize, a: usize, kept: &[usize]) {
+    let rest = lines[0].all.len() / n;
+    let beaten = |y: usize| kept.iter().any(|&x| beats(lines, x, y));
+    assert!((a * rest..(a + 1) * rest).all(|y| kept.contains(&y) != beaten(y)), "{} of {rest} sequences are left for {} states, others should be", kept.len(), lines.len());
+}
+
 /// What an engine knows, by the content numbers of `belief.rs`.
 impl Engine {
     /// The belief in `x` made a second time by `belief.rs`, from the same products: the same atoms in the same order, equal in every bit.
@@ -109,13 +147,17 @@ impl Engine {
         let m = belief::model(&belief::frame(self.levels[level].agent, level, &self.physics), Some(b));
         let merge = self.rules.merge;
         let known = self.levels[level].minds[k as usize].model.get_or_insert_with(|| m.clone());
-        assert!(known.cid == m.cid || merge, "two beliefs under one number");
+        // (The object that a replay hands over has a number of its own: `Engine::model`.)
+        let atoms = |m: &Rc<Model>| m.belief.as_ref().unwrap().mass.iter().map(|x| (x.0, x.1.cid, x.2.to_bits())).collect::<Vec<_>>();
+        assert!(known.cid == m.cid || merge || atoms(known) == atoms(&m), "two beliefs under one number");
     }
 
-    /// What goes by a list of states is made a second time here from the atoms one by one. The reward: equal in every bit, for as many products.
-    pub(super) fn pays(&mut self, m: Id, a: usize, x: f64, products: u64) {
+    /// What goes by a list of states is made a second time here from the atoms one by one. The reward: equal in every bit, with the same products, the
+    /// equal ones as often as they occur.
+    pub(super) fn pays(&mut self, m: Id, a: usize, x: f64, pay: &Pay) {
         let (right, rows) = self.paid(m, a).unwrap();
-        assert_eq!((x.to_bits(), products), (right.to_bits(), rows), "another reward than that of the atoms");
+        assert_eq!((x.to_bits(), pay.all()), (right.to_bits(), rows), "another reward than that of the atoms");
+        self.mind_mut(m).by_list[0] |= 1 << a;
         self.lists.used[0] += 1;
     }
 
@@ -123,7 +165,8 @@ impl Engine {
     pub(super) fn poured(&mut self, m: Id, a: usize, laid: &Move) -> Scratch {
         let (mut x, me) = (Scratch::default(), self.agent(m));
         self.pour(&mut x, m, a, None).unwrap();
-        assert_eq!(x.split(&self.steps[me].seen, self.levels[m.level].observations), laid.products, "products behind the observations");
+        assert_eq!(x.split(&self.steps[me].seen, self.levels[m.level].observations), laid.all(), "products behind the observations");
+        self.mind_mut(m).by_list[1] |= 1 << a;
         assert_eq!(x.seen, laid.afters.iter().map(|x| x.seen).collect::<Vec<_>>(), "observations that can occur");
         x
     }
@@ -153,6 +196,53 @@ impl Engine {
         let bits = |x: &Bounds| x.map(|x| (x.0.to_bits(), x.1.to_bits()));
         assert_eq!(bits(bounds), bits(&right), "other bounds than those of the atoms");
         self.lists.used[2] += 1;
+    }
+
+    /// The bounds by the sequences that are left: up to rounding those of the best of all sequences, and no table is made for them.
+    pub(super) fn left_to(&mut self, m: Id, r: usize, bounds: &Bounds) {
+        let mass: Mass = self.mind(m).atoms.iter().map(|x| (x.state, x.mass)).collect();
+        let (made, searched, limit) = (self.table_making(), SEARCHED.get(), std::mem::replace(&mut self.limit, u64::MAX));
+        let before = (self.work[m.level].clone(), self.looks);
+        let right = self.by_tables(m.level, r, true, &mass).unwrap();
+        ((self.work[m.level], self.looks), self.limit) = (before, limit);
+        SEARCHED.set(searched);
+        assert_eq!(made, self.table_making(), "tables made for the sequences that are left");
+        let near = |x: f64, y: f64| (x - y).abs() <= 1e-13 * max(1.0, x.abs());
+        assert!(bounds.iter().zip(&right).all(|(x, y)| near(x.0, y.0) && x.1.to_bits() == y.1.to_bits()), "other bounds than those of all sequences: {bounds:?}, {right:?}");
+        self.lists.used[3] += 1;
+    }
+
+    /// How many sequences are left for a list of states, by the definition, and how many of them have to be compared: not one that is alone.
+    fn left(&mut self, states: &[u32], r: usize) -> [u64; 2] {
+        let (agent, n) = (self.levels[1].agent, self.levels[1].n);
+        let lines: Vec<_> = states.iter().map(|&s| self.published[agent].lines(&mut self.side[agent], r, s, true)).collect();
+        let rest = n.pow(r as u32 - 1);
+        let left = (0..n).map(|a| {
+            let mut all: Vec<usize> = (a * rest..(a + 1) * rest).collect();
+            // What is worth much somewhere is asked first whether it beats a sequence: this order makes no difference to the answer.
+            all.sort_by(|&x, &y| lines[0].all[y].partial_cmp(&lines[0].all[x]).unwrap());
+            all.iter().filter(|&&y| !all.iter().any(|&x| beats(&lines, x, y))).count() as u64
+        });
+        left.fold([0; 2], |sum, x| [sum[0] + x, sum[1] + if x > 1 { x } else { 0 }])
+    }
+
+    /// What the sequences that are left take in a first decision: the masses that were compared by them, the values read, the sums compared, and the values
+    /// read before to find them. So many beliefs have to ask for them first as for the layouts (`OFTEN`), here two.
+    fn by_what_is_left(&mut self) -> [u64; 4] {
+        let mut out = [0; 4];
+        if !self.rules.sequences || self.rules.free || self.rules.modeled_step || self.rules.exact_models {
+            return out;
+        }
+        let mut asked: FxHashMap<(Vec<u32>, usize), u64> = FxHashMap::default();
+        for &(k, r) in self.starts[1].keys().filter(|x| x.1 > 1) {
+            *asked.entry((self.levels[1].minds[k as usize].atoms.iter().map(|x| x.state).collect(), r as usize)).or_default() += 1;
+        }
+        for ((states, r), masses) in asked.into_iter().filter(|x| x.0.0.len() > 1 && x.1 > 1) {
+            let ([all, compared], size) = (self.left(&states, r), states.len() as u64);
+            let each = [1, size * all, compared].map(|x| x * (masses - 1));
+            out = [out[0] + each[0], out[1] + each[1], out[2] + each[2], out[3] + size * (self.levels[1].n as u64).pow(r as u32)];
+        }
+        out
     }
 
     /// Reads the children of `a` once more where the search did not, without counting it: none may have moved unnoticed.
@@ -815,8 +905,9 @@ fn a_few_of_runner_chaser_and_pursuit_evasion() {
 fn lists_of_states_are_used() {
     for (name, level, horizon) in [("tiger-joint-v1", 2, 3), ("uav-v1", 2, 2), ("pe-r2-v1", 2, 4)] {
         for case in cases(name, &variants::physics(name).unwrap(), level, horizon, 2, 1) {
-            let lists = [("bb-early", [true; 3]), ("bb", [true, true, false]), ("hsvi-early", [true, true, false]), ("s3-early", [true, false, false]), ("s3-early-last1", [false; 3])];
-            for (method, used) in lists.into_iter().chain([("planner-timed", [false; 3]), ("exact", [false; 3])]) {
+            let lists = [("bb-early", [true, true, true, false]), ("bb", [true, true, false, true]), ("bb-early-free", [true, true, false, false]),
+                ("hsvi-early", [true, true, false, false]), ("s3-early", [true, false, false, false]), ("s3-early-last1", [false; 4])];
+            for (method, used) in lists.into_iter().chain([("planner-timed", [false; 4]), ("exact", [false; 4])]) {
                 let (mut e, m) = engine(&case, method);
                 e.decide(&m, None).0.unwrap();
                 assert_eq!(e.lists.used.map(|n| n > 0), used, "{} {method}: {:?}", case.name, e.lists.used);
@@ -824,7 +915,7 @@ fn lists_of_states_are_used() {
                 e.restart(Forget::Beliefs);
                 assert_eq!(e.lists.used, before);
                 e.restart(Forget::Everything);
-                assert_eq!(e.lists.used, [0; 3]);
+                assert_eq!(e.lists.used, [0; 4]);
             }
         }
         belief::reset();
@@ -1224,12 +1315,15 @@ fn tables_by_their_definitions() {
 /// The products of a decision counted a second time, from what it computed and by the definition in words.
 #[test]
 fn products_counted_twice() {
+    let mut left = 0;
     for (name, level, horizon, steps) in [("tiger-joint-v3", 2, 3, 1), ("tiger-joint-v1", 3, 2, 0), ("uav-v4", 2, 2, 1), ("rc-cap4-v2", 2, 6, 1), ("pe-r5-v1", 2, 4, 2)] {
         let physics = variants::physics(name).unwrap();
         for case in cases(name, &physics, level, horizon, steps, 2) {
             for method in LADDER.iter().chain(&OTHERS).chain(PLAIN.iter().filter(|x| !x.contains("-last"))) {
                 let (mut e, m) = engine(&case, method);
+                SEARCHED.set([0; 3]);
                 e.decide(&m, None).0.unwrap();
+                let (by_beginnings, by_lists) = (SEARCHED.get(), e.by_what_is_left());
                 assert_eq!(count_again(&mut e, &m), e.spent, "{} {method}: products", case.name);
                 assert_eq!(finished_again(&mut e, &m), e.work.iter().map(|w| [w.scaled, w.equal]).collect::<Vec<_>>(), "{} {method}: what it takes to finish beliefs", case.name);
                 let m = e.number(&m);
@@ -1240,12 +1334,18 @@ fn products_counted_twice() {
                     assert_eq!(read, read_by_enumeration(&e), "{}: numbers read", case.name);
                 }
                 if !e.rules.habits && *method != "exact" {
-                    assert_eq!(lookups_again(&e, &m), e.looks, "{} {method}: look-ups", case.name);
+                    let (looks, several) = lookups_again(&e, &m);
+                    let (masses, values) = if e.rules.free { (0, 0) } else { (by_beginnings[0] + by_lists[0], by_beginnings[1] + by_lists[1]) };
+                    assert_eq!((looks + values, several), (e.looks, masses), "{} {method}: look-ups, masses with several sequences", case.name);
+                    assert_eq!((e.lists.used[3] as u64, e.lists.made), (by_lists[0], by_lists[3]), "{} {method}: by the sequences that are left", case.name);
+                    left += by_lists[0];
                 }
             }
         }
         belief::reset();
     }
+    println!("masses whose best sequences were looked for among those that are left: {left}");
+    assert!(left > 1000);
 }
 
 /// A belief as it may come from outside: half of one mass stands on a model that differs from its own by rounding alone.
@@ -1359,7 +1459,7 @@ fn observations_that_lead_to_the_same_model_are_one() {
                         let next = |o: u32| {
                             let mind = &x.minds[k as usize];
                             let o = if mind.told[b] == NONE { o } else { e.alike[agent].first(mind.told[b], o) };
-                            if mind.opened[b].known() { x.find(mind.opened[b], o, &mut 0).unwrap() } else { x.nexts[(mind.nexts[b] + o) as usize] }
+                            if mind.opened[b].known() { x.find(mind.opened[b], o, &mut 0).unwrap().next } else { x.nexts[(mind.nexts[b] + o) as usize] }
                         };
                         // The law ends where its probabilities make 1.
                         let mut whole = 0.0;
@@ -1564,12 +1664,12 @@ fn masses_are_added_up_once() {
     assert!(saved["tiger"][0] < saved["tiger"][1] && saved["uav"][0] < saved["uav"][1] && saved["pe"][0] <= saved["pe"][1] && steps[0] > 4 * steps[1]);
 }
 
-/// An expected reward above level 1 takes a product for each physical state and action of the other agent whose reward is not zero, by the definition of
-/// the rewards, and none for the others. What these are is looked for once for each list of them, a look for every one of the list, and only where
-/// anything pays nothing. Nothing else changes, to the last bit.
+/// An expected reward above level 1 takes a product for each transition with a reward of its own, from every physical state with an action of the other
+/// agent, by the definition of the rewards, and none for the others. Which of them pay is looked for once for each list of them, a look for every one of
+/// the list, and only where anything pays nothing. Nothing else changes, to the last bit.
 #[test]
 fn rewards_take_only_what_pays() {
-    let mut products = FxHashMap::<&str, [u64; 3]>::default();
+    let mut products = FxHashMap::<&str, [u64; 2]>::default();
     for (name, level, horizon, steps_before) in [("tiger-joint-v3", 3, 2, 1), ("uav-v2", 2, 3, 1), ("uav-v1", 3, 2, 0), ("uav-v3", 3, 3, 1), ("pe-r5-v1", 2, 4, 2)] {
         let physics = variants::physics(name).unwrap();
         for case in cases(name, &physics, level, horizon, steps_before, 2) {
@@ -1591,28 +1691,27 @@ fn rewards_take_only_what_pays() {
                 let (laws, models): (_, FxHashMap<u32, Rc<Model>>) = (e.laws(), e.known(|m, cid, out| {
                     out.insert(cid, e.object(m));
                 }));
-                let (mut paying, mut whole_lists, mut looks, mut lists) = (vec![0; level + 1], vec![0; level + 1], [0; 2], FxHashSet::default());
+                let (mut products_of, mut looks, mut lists) = (vec![0; level + 1], [0; 2], FxHashSet::default());
                 for (cid, a) in e.rewards().into_keys().filter(|x| models[&x.0].frame.level > 1) {
                     let (me, at, all) = (models[&cid].frame.agent, models[&cid].frame.level, held(&models[&cid], &laws));
                     let n = all.len() as u64;
-                    whole_lists[at] += n;
-                    paying[at] += all.iter().filter(|&&(s, b)| physics.transition(s, joint(me, a, b)).iter().any(|t| t.p > 0.0 && t.r[me] != 0.0)).count() as u64;
+                    products_of[at] += all.iter().map(|&(s, b)| paying(&e, me, s, a, b).len() as u64).sum::<u64>();
                     if e.steps[me].unpaid && lists.insert((me, a, all)) {
                         looks[me] += n;
                     }
                 }
                 for at in 2..=level {
-                    assert_eq!((e.work[at].rows[REWARD], whole.work[at].rows[REWARD]), (paying[at], whole_lists[at]), "{what}: products behind the rewards of level {at}");
+                    assert_eq!([&e, &whole].map(|e| e.work[at].rows[REWARD]), [products_of[at]; 2], "{what}: products behind the rewards of level {at}");
                 }
                 assert_eq!([0, 1].map(|k| e.alike[k].made - whole.alike[k].made), looks, "{what}: looks for what pays");
                 let sums = products.entry(name.split('-').next().unwrap()).or_default();
-                *sums = [sums[0] + paying.iter().sum::<u64>(), sums[1] + looks[0] + looks[1], sums[2] + whole_lists.iter().sum::<u64>()];
+                *sums = [sums[0] + products_of.iter().sum::<u64>(), sums[1] + looks[0] + looks[1]];
             }
         }
         belief::reset();
     }
-    println!("products behind the rewards above level 1, looks for what pays, products with what pays nothing: {products:?}");
-    assert!(["tiger", "pe"].iter().all(|x| products[x][1] == 0 && products[x][0] == products[x][2]) && 2 * (products["uav"][0] + products["uav"][1]) < products["uav"][2]);
+    println!("products behind the rewards above level 1, looks for what pays: {products:?}");
+    assert!(products.values().all(|x| x[0] > 0) && ["tiger", "pe"].iter().all(|x| products[x][1] == 0) && products["uav"][1] > 0);
 }
 
 /// With `level_one.rs` the search above level 1 is the same and does no more than without it. Its reading is all the work of level 1 and its making a
@@ -1812,6 +1911,30 @@ fn finished_again(e: &mut Engine, start: &Rc<Model>) -> Vec<[u64; 2]> {
     out
 }
 
+/// The transitions after a physical state and an action of each agent that pay or cost `me` anything.
+fn paying(e: &Engine, me: usize, state: u32, a: usize, b: usize) -> Vec<(f64, f64)> {
+    e.physics.transition(state, joint(me, a, b)).iter().map(|t| (t.p, t.r[me])).filter(|x| x.0 * x.1 != 0.0).collect()
+}
+
+/// The products behind the reward of `a` and behind all its observations for a belief about level 0, equal ones once for each power of two in the number of
+/// times that they occur: those of one state with one probability and one reward, and those of one state, next state, observation and both probabilities.
+fn different(e: &Engine, m: &Model, a: usize) -> [u64; 2] {
+    let (me, physics, mut out) = (m.frame.agent, &e.physics, [0; 2]);
+    for (state, other, _) in &m.belief.as_ref().unwrap().mass {
+        assert_eq!(other.frame.level, 0);
+        let (mut rewards, mut nexts) = (BTreeMap::<_, u32>::new(), BTreeMap::<_, u32>::new());
+        for b in 0..physics.n_actions(1 - me) {
+            paying(e, me, *state, a, b).iter().for_each(|x| *rewards.entry((x.0.to_bits(), x.1.to_bits())).or_default() += 1);
+            for t in physics.transition(*state, joint(me, a, b)).iter().filter(|t| !physics.terminal(t.to)) {
+                let seen = physics.observe(t.to, joint(me, a, b), me);
+                seen.iter().filter(|x| x.1 != 0.0).for_each(|x| *nexts.entry((t.to, x.0, t.p.to_bits(), x.1.to_bits())).or_default() += 1);
+            }
+        }
+        out = [out[0] + rewards.values().map(|n| n.count_ones() as u64).sum::<u64>(), out[1] + nexts.values().map(|n| n.count_ones() as u64).sum::<u64>()];
+    }
+    out
+}
+
 fn count_again(e: &mut Engine, start: &Rc<Model>) -> u64 {
     let entered: u64 = entered_again(e, start).iter().map(|x| x[0]).sum();
     let start = e.number(start);
@@ -1838,17 +1961,17 @@ fn count_again(e: &mut Engine, start: &Rc<Model>) -> u64 {
         let next = |o: u32| successors[&(other, joint[agent], first[&(other, joint[agent])][&o])].cid;
         if e.rules.merge && e.rules.together { law.iter().map(|x| next(x.0)).collect::<FxHashSet<_>>().len() } else { law.len() }
     };
+    let law = |other: &Model| if other.frame.level == 0 { e.uniform(other.frame.agent) } else { laws[&other.cid].clone() };
     // Every (action of j, next state) of an atom of `m` under `a`: what follows it, the last argument the atom's model if it is above level 0.
-    let sum = |cid: &u32, a: usize, ended: bool, each: &dyn Fn(u32, Joint, usize, Option<u32>) -> usize| -> u64 {
+    let sum = |cid: &u32, a: usize, each: &dyn Fn(u32, Joint, usize, Option<u32>) -> usize| -> u64 {
         let m = &models[cid];
         let me = m.frame.agent;
         let mut n = 0;
         for (state, other, _) in &m.belief.as_ref().unwrap().mass {
-            let law = if other.frame.level == 0 { e.uniform(1 - me) } else { laws[&other.cid].clone() };
-            for &(b, _) in law.iter() {
+            for &(b, _) in law(other).iter() {
                 let joint = joint(me, a, b);
                 let next = e.physics.transition(*state, joint);
-                n += if ended { 1 } else { next.iter().filter(|t| !e.physics.terminal(t.to)).map(|t| each(t.to, joint, me, Some(other.cid).filter(|_| other.frame.level > 0))).sum::<usize>() };
+                n += next.iter().filter(|t| !e.physics.terminal(t.to)).map(|t| each(t.to, joint, me, Some(other.cid).filter(|_| other.frame.level > 0))).sum::<usize>();
             }
         }
         n as u64
@@ -1865,36 +1988,52 @@ fn count_again(e: &mut Engine, start: &Rc<Model>) -> u64 {
     };
     let pooled = |cid: &u32| e.pooled(models[cid].frame.level);
     let masses = e.paired().iter().map(|cid| pairs(cid).values().filter(|&&n| n > 1).sum::<u64>()).sum::<u64>();
-    let pays = |cid: &u32, a: usize, s: u32, b: usize| -> bool {
-        let me = models[cid].frame.agent;
-        !e.rules.paying || e.physics.transition(s, joint(me, a, b)).iter().any(|t| t.p > 0.0 && t.r[me] != 0.0)
+    let pays = |cid: &u32, a: usize, s: u32, b: usize| paying(e, models[cid].frame.agent, s, a, b).len() as u64;
+    let of_pairs = |cid: &u32, a: usize| pairs(cid).keys().map(|x| pays(cid, a, x.0, x.1)).sum::<u64>();
+    let of_atoms = |cid: &u32, a: usize| -> u64 {
+        let of = |x: &(u32, Rc<Model>, f64)| law(&x.1).iter().map(|y| pays(cid, a, x.0, y.0)).sum::<u64>();
+        models[cid].belief.as_ref().unwrap().mass.iter().map(of).sum()
     };
-    let of_pairs = |cid: &u32, a: usize| pairs(cid).keys().filter(|x| pays(cid, a, x.0, x.1)).count() as u64;
-    let rewards = e.rewards().keys().map(|(cid, a)| if pooled(cid) { of_pairs(cid, *a) } else { sum(cid, *a, true, &|_, _, _, _| 0) }).sum::<u64>();
+    // Where equal products are worked out once: what went by a layout for a list of states.
+    let by_list = e.known(|m, cid, out| out.extend((0..MOST).map(|a| ((cid, a), e.mind(m).by_list.map(|set| set >> a & 1 == 1)))));
+    let rewards = e.rewards();
+    let rewards = rewards.keys().map(|key @ (cid, a)| match pooled(cid) {
+        true => of_pairs(cid, *a),
+        false if by_list[key][0] => different(e, &models[cid], *a)[0],
+        false => of_atoms(cid, *a),
+    });
+    let rewards = rewards.sum::<u64>();
     let known = e.outlooks();
     let outlooks = known.keys().map(|(cid, a)| {
         if !pooled(cid) {
-            return sum(cid, *a, false, &|to, j, me, _| seen((*cid, *a), to, j, me).len());
+            return sum(cid, *a, &|to, j, me, _| seen((*cid, *a), to, j, me).len());
         }
         let me = models[cid].frame.agent;
         let after = |s: u32, b: usize| e.physics.transition(s, joint(me, *a, b)).iter().filter(|t| !e.physics.terminal(t.to)).map(|t| seen((*cid, *a), t.to, joint(me, *a, b), me).len() as u64).sum::<u64>();
         pairs(cid).keys().map(|&(s, b)| after(s, b)).sum()
     });
     let outlooks = outlooks.sum::<u64>();
-    let whole = opened.keys().map(|(cid, a)| sum(cid, *a, false, &|to, j, me, other| seen((*cid, *a), to, j, me).len() * other.map_or(1, |x| ways(x, to, j, 1 - me)))).sum::<u64>();
+    let whole = opened.keys().map(|key @ (cid, a)| match by_list[key][1] {
+        true => different(e, &models[cid], *a)[1],
+        false => sum(cid, *a, &|to, j, me, other| seen((*cid, *a), to, j, me).len() * other.map_or(1, |x| ways(x, to, j, 1 - me))),
+    });
+    let whole = whole.sum::<u64>();
     let single = successors.keys().filter(|(cid, a, _)| !opened.contains_key(&(*cid, *a)) || e.rules.enumerate);
-    let single = single.map(|(cid, a, o)| sum(cid, *a, false, &|to, j, me, other| 1 + other.filter(|_| seen((*cid, *a), to, j, me).contains(o)).map_or(0, |x| ways(x, to, j, 1 - me))));
+    // One observation: one for each next state that shows it, above level 1 one for each next model there.
+    let single = single.map(|(cid, a, o)| sum(cid, *a, &|to, j, me, other| if seen((*cid, *a), to, j, me).contains(o) { other.map_or(1, |x| ways(x, to, j, 1 - me)) } else { 0 }));
     // The masses are made for the beliefs of which a reward or anything about observations was asked for, and for no other.
     let mut asked: FxHashSet<u32> = e.rewards().keys().chain(e.outlooks().keys()).map(|x| x.0).filter(|cid| pooled(cid)).collect();
     if e.rules.alike {
         asked.extend(first.keys().map(|x| x.0).filter(|cid| pooled(cid)));
     }
     assert_eq!(asked, e.paired(), "beliefs whose masses were added up");
-    // With a whole opening one for the probability of every observation; or, if it is added up apart above level 1, the same transitions as in `outlooks`.
+    // The probabilities of observations are read off the beliefs after them and take nothing. The exact solver has one for each, and where they are added up
+    // apart above level 1 a whole opening has the same transitions as in `outlooks`.
     let deep = |cid: &u32| models[cid].frame.level > 1;
-    let after = opened.iter().map(|((cid, a), after)| match deep(cid) && !e.rules.enumerate && !e.rules.read_off {
-        true => sum(cid, *a, false, &|to, j, me, _| seen((*cid, *a), to, j, me).len()),
-        false => after.len() as u64,
+    let after = opened.iter().map(|((cid, a), after)| match e.rules {
+        Rules { enumerate: true, .. } => after.len() as u64,
+        Rules { read_off: false, .. } if deep(cid) => sum(cid, *a, &|to, j, me, _| seen((*cid, *a), to, j, me).len()),
+        _ => 0,
     });
     let after = after.sum::<u64>();
     // For the first bounds of a history above level 1 the masses that lie at the same physical state, those of the other agent's action apart if the
@@ -1928,33 +2067,207 @@ fn read_by_enumeration(e: &Engine) -> u64 {
     (inner + laws.keys().map(|&cid| n(cid, e.horizon)).sum::<usize>()) as u64
 }
 
-/// The numbers read in the first round of the published method, by hand: an action is opened at the root and nothing else happens.
+/// A new engine at the start of the game, with two steps to go: the belief there, and every (physical state, action of the other agent) of its atoms.
+fn at_the_start(name: &str, level: usize, method: &str) -> (Engine, Id, Vec<(u32, usize)>) {
+    let physics = variants::physics(name).unwrap();
+    let mut e = Engine::new(physics.clone(), level, 2, Rules::named(method).unwrap(), u64::MAX);
+    let m = e.enter(&build(&physics, level), &mut FxHashMap::default()).unwrap().0;
+    let mut pairs = Vec::new();
+    for x in e.mind(m).atoms.clone().iter() {
+        let law = e.law(Id { level: level - 1, k: x.other }).unwrap();
+        pairs.extend(bits(law).map(|b| (x.state, b)));
+    }
+    (e, m, pairs)
+}
+
+/// What the belief after one observation takes, by hand: a product for each of its weights, whatever the number of its factors. A next state that does not
+/// show the observation takes none, and above level 1 a transition takes none beside those of its next models.
+#[test]
+fn one_observation_takes_a_product_for_each_weight() {
+    let mut hidden = [0; 2];
+    for (name, level) in [("tiger-joint-v1", 1), ("uav-v1", 1), ("pe-r2-v1", 1), ("tiger-joint-v1", 2), ("uav-v1", 2), ("pe-r2-v1", 2), ("tiger-joint-v1", 3)] {
+        for method in ["hsvi", "hsvi-early", "s3-early", "s3-early-plain", "exact"] {
+            let (mut e, m, pairs) = at_the_start(name, level, method);
+            let (me, observations) = (e.agent(m), e.levels[level].observations as u32);
+            for (a, o) in (0..e.levels[level].n).flat_map(|a| (0..observations).map(move |o| (a, o))) {
+                let told = e.told(m, a).unwrap();
+                if e.alike[me].first(told, o) != o {
+                    continue;
+                }
+                let mut x = Scratch::default();
+                let products = e.pour(&mut x, m, a, Some(o)).unwrap();
+                let (weights, shown) = if x.seen.is_empty() { (0, 0) } else { (x.weights(o, false).len(), x.behind(o) as usize) };
+                assert_eq!(products, weights as u64, "{name} level {level} {method}, action {a}, observation {o}");
+                hidden[(level > 1) as usize] += pairs.iter().map(|&(s, b)| e.steps[me].after(s, a, b).len()).sum::<usize>() - shown;
+            }
+        }
+    }
+    assert!(hidden.iter().all(|&n| n > 100), "next states that do not show the observation, at level 1 and above: {hidden:?}");
+}
+
+/// Nothing is added up for the probability of an observation: it is what the masses of the belief after it add up to, and no search asks for it before it
+/// has that belief. The probabilities are those that are added up apart, the observations are the same ones, and the decision is the same. The exact solver
+/// has one for each belief that it forms.
+#[test]
+fn probabilities_are_read_off_the_beliefs() {
+    let (mut read, mut unread, mut steps) = (0, 0, [0; 2]);
+    for (name, level, horizon, steps_before) in [("tiger-joint-v1", 2, 3, 2), ("tiger-joint-v3", 3, 2, 1), ("uav-v2", 2, 3, 1), ("uav-v1", 3, 2, 0), ("pe-r5-v1", 2, 4, 2)] {
+        for case in cases(name, &variants::physics(name).unwrap(), level, horizon, steps_before, 2) {
+            for method in ["bb", "bb-early-last1", "s4", "hsvi", "hsvi-early", "hsvi-early-last1", "s3-early", "s3-early-last1"] {
+                let (what, (mut e, m)) = (format!("{} {method}", case.name), engine(&case, method));
+                let mut apart = Engine::new(case.physics.clone(), level, horizon, Rules { read_off: false, ..e.rules }, u64::MAX);
+                let ((end, x, rounds), (other, y, its_rounds)) = (e.decide(&m, None), apart.decide(&m, None));
+                assert!(end.is_ok() && other.is_ok());
+                agree(&x, &y, &what);
+                let same = rounds == its_rounds && e.work.iter().zip(&apart.work).all(|(x, y)| x.rounds == y.rounds && x.histories == y.histories);
+                steps[!same as usize] += 1;
+                let of = |e: &Engine| e.work.iter().map(|w| w.rows[OUTLOOK]).sum::<u64>();
+                // Without a round nothing is asked about observations, however their probabilities are found.
+                assert!(of(&e) == 0 && e.outlooks().is_empty() && (of(&apart) > 0 || rounds == 0), "{what}: products for the probabilities of observations");
+                if same {
+                    let rest = |e: &Engine| e.work.iter().map(|w| (w.rows.iter().sum::<u64>() - w.rows[OUTLOOK], w.lookups, w.scaled, w.equal)).collect::<Vec<_>>();
+                    assert_eq!((rest(&e), e.alike.iter().map(|x| x.made).sum::<u64>()), (rest(&apart), apart.alike.iter().map(|x| x.made).sum()), "{what}: other work");
+                    // An interval that moves by rounding alone is told to the histories above, so that what is read can differ a little.
+                    let [x, y] = [&e, &apart].map(|e| e.work.iter().map(|w| w.bookkeeping.get()).sum::<u64>() as f64);
+                    assert!((x - y).abs() <= 0.02 * x, "{what}: {x} and {y} numbers read");
+                }
+                let t = std::mem::take(&mut e.graphs[level]);
+                for (h, a) in t.nodes.iter().flat_map(|h| (0..MOST).filter(|&a| h.branches[a].known()).map(move |a| (h, a))) {
+                    let list = e.aside(|e| e.outlook(h.model, a).unwrap());
+                    let (right, mine) = (&e.levels[level].outlooks[list.range()], &t.branches[h.branches[a].range()]);
+                    assert!(right.iter().map(|x| x.0).eq(mine.iter().map(|x| x.seen)), "{what}: other observations");
+                    for (x, (_, p)) in mine.iter().zip(right) {
+                        assert!(if x.child == NONE { x.p.is_nan() } else { (x.p - p).abs() <= 1e-13 * p }, "{what}: the probability {} and not {p}", x.p);
+                        *if x.child == NONE { &mut unread } else { &mut read } += 1;
+                    }
+                }
+            }
+            let (mut e, m) = engine(&case, "exact");
+            e.decide(&m, None).0.unwrap();
+            assert_eq!(e.work.iter().map(|w| w.rows[OUTLOOK]).sum::<u64>(), e.opened().values().map(|x| x.len() as u64).sum::<u64>(), "{} exact", case.name);
+        }
+        belief::reset();
+    }
+    println!("probabilities read {read}, observations without a belief {unread}; decisions with the same search, with another {steps:?}");
+    assert!(read > 500 && unread > 20 && steps[0] > 9 * steps[1]);
+}
+
+/// What an expected reward takes, by hand: a product for each transition with a reward of its own, from every atom with every action of the other agent.
+/// Above level 1 the masses of one physical state with one action of the other agent are one, but in the forms without this. Some moves have several such
+/// transitions.
+#[test]
+fn a_reward_takes_a_product_for_each_transition_that_pays() {
+    let mut several = 0;
+    for (name, level) in [("tiger-joint-v1", 1), ("uav-v1", 1), ("pe-r2-v1", 1), ("tiger-joint-v1", 2), ("uav-v1", 2), ("pe-r2-v1", 2)] {
+        for method in ["bb", "bb-early", "s3-early-plain", "exact"] {
+            let (mut e, m, mut pairs) = at_the_start(name, level, method);
+            if e.pooled(level) {
+                pairs.sort_unstable();
+                pairs.dedup();
+            }
+            for a in 0..e.levels[level].n {
+                let before = e.work[level].rows[REWARD];
+                e.reward(m, a).unwrap();
+                let products: Vec<usize> = pairs.iter().map(|&(s, b)| paying(&e, e.agent(m), s, a, b).len()).collect();
+                assert_eq!(e.work[level].rows[REWARD] - before, products.iter().sum::<usize>() as u64, "{name} level {level} {method}, action {a}");
+                several += products.iter().filter(|&&n| n > 1).count();
+            }
+        }
+    }
+    assert!(several > 20, "{several} moves with more than one transition that pays");
+}
+
+/// Where a list of states has a layout, products that are equal whatever the masses are count once for each power of two in the number of times that they
+/// occur: those of a reward and those of an update, by hand from the physics.
+#[test]
+fn equal_products_count_once_by_a_list_of_states() {
+    let mut sums = BTreeMap::<&str, [[u64; 2]; 2]>::default();
+    for name in ["tiger-joint-v1", "uav-v1", "pe-r2-v1"] {
+        let cases = cases(name, &variants::physics(name).unwrap(), 2, 3, 2, 2);
+        for (case, method) in cases.iter().flat_map(|x| ["bb", "bb-early"].map(|y| (x, y))) {
+            let (mut e, m) = engine(case, method);
+            e.decide(&m, None).0.unwrap();
+            for m in e.all().into_iter().filter(|m| m.level == 1) {
+                let (object, by_list, list) = (e.object(m), e.mind(m).by_list, e.list(m));
+                for a in 0..e.levels[1].n {
+                    let (pay, after) = (e.lists.pay(list, a, &mut e.steps[1]), e.lists.after(list, a, &mut e.steps[1]));
+                    let laid = [pay.map(|x| [x.products, x.all()]), after.map(|x| [x.products, x.all()])];
+                    for (k, want) in different(&e, &object, a).into_iter().enumerate().filter(|x| by_list[x.0] >> a & 1 == 1) {
+                        let [once, all] = laid[k].unwrap();
+                        assert_eq!(once, want, "{} {method}, action {a}", case.name);
+                        let sum = &mut sums.entry(name).or_default()[k];
+                        *sum = [sum[0] + once, sum[1] + all];
+                    }
+                }
+            }
+        }
+        belief::reset();
+    }
+    println!("products of rewards and of updates by the layouts, equal ones once and as often as they occur: {sums:?}");
+    assert!(sums.values().all(|x| x[1][0] > 0 && x.iter().all(|x| x[0] <= x[1])) && ["tiger-joint-v1", "uav-v1"].iter().all(|x| sums[x].iter().all(|x| x[0] < x[1])));
+}
+
+/// The numbers read in the first round of the published method, by hand: an action is opened at the root and nothing else happens. The sums of sequences
+/// that are compared come from `is_the_best` and `by_what_is_left`.
 #[test]
 fn numbers_read_in_one_round() {
-    let physics = variants::physics("tiger-joint-v1").unwrap();
-    for method in ["bb-apart", "bb"] {
+    let mut compared = 0;
+    for (name, method) in ["tiger-joint-v1", "uav-v1", "pe-r2-v1"].iter().flat_map(|x| ["bb-apart", "bb"].map(|y| (x, y))) {
+        let physics = variants::physics(name).unwrap();
         let mut e = Engine::new(physics.clone(), 1, 3, Rules::named(method).unwrap(), u64::MAX);
-        let n = e.plans[0].n;
+        let (n, what) = (e.plans[0].n, format!("{name} {method}"));
+        SEARCHED.set([0; 3]);
         let mut t = planted(&mut e, &build(&physics, 1), false);
-        // The sums of all sequences are compared where a mass lies at several states, once for each belief.
-        let sums = |e: &Engine, t: &Tree, histories: std::ops::RangeInclusive<usize>| -> usize {
-            let beliefs: FxHashMap<Id, &History> = histories.map(|k| (t.nodes[k].model, &t.nodes[k])).collect();
-            beliefs.values().filter(|h| h.r > 1 && e.mind(h.model).atoms.len() > 1).map(|h| n.pow(h.r as u32)).sum()
-        };
+        // Where a mass lies at several states sums of sequences are compared, once for each belief.
+        let sums = |e: &mut Engine| (SEARCHED.get()[2] + e.by_what_is_left()[2]) as usize;
         // Both ends of every action to see what may be dropped, and again for the history's value; where equal histories are one, one reading does for all.
         let read = if e.rules.merge { 2 * n } else { 4 * n };
         let before = e.work[1].bookkeeping.get() as usize;
-        assert_eq!(before, read + sums(&e, &t, 0..=0), "{method}: the first bounds");
+        let first = sums(&mut e);
+        assert_eq!(before, read + first, "{what}: the first bounds");
         e.round(&mut t).unwrap();
         // Equal children are one history if they are not kept apart.
         let (children, histories) = (t.branches.len(), t.nodes.len() - 1);
-        assert!(histories > 1 && if e.rules.merge { histories < children } else { histories == children });
+        assert!(if e.rules.merge { histories < children || !name.starts_with("tiger") } else { histories == children }, "{what}: {children} children, {histories} histories");
         // The root's choice, if it is not known from the reading before; the new histories; the action's interval from its reward and its children; what may
         // be dropped at the root, and its value. The root is not read once more at the end, since no other way has led to its children.
         let choice = if e.rules.merge { 0 } else { 4 * n };
-        let round = choice + histories * read + sums(&e, &t, 1..=histories) + 1 + 2 * children + read;
-        assert_eq!(e.work[1].bookkeeping.get() as usize - before, round, "{method}: a round with {children} new histories");
+        let round = choice + histories * read + sums(&mut e) - first + 1 + 2 * children + read;
+        assert_eq!(e.work[1].bookkeeping.get() as usize - before, round, "{what}: a round with {children} new histories");
+        compared += SEARCHED.get()[2];
     }
+    assert!(compared > 100, "{compared} sums compared");
+}
+
+/// Once enough beliefs with a list of states have asked for the best sequences, the next one goes by those that are left: every value is one product with
+/// a mass, and the sums are compared where an action has more than one.
+#[test]
+fn a_further_belief_reads_what_is_left() {
+    let mut told = BTreeMap::<(&str, usize), [u64; 3]>::new();
+    for (name, horizon) in [("tiger-joint-v1", 3), ("uav-v1", 3), ("pe-r2-v1", 4)] {
+        let case = &cases(name, &variants::physics(name).unwrap(), 2, horizon, 2, 1)[0];
+        let (mut e, m) = engine(case, "bb");
+        e.decide(&m, None).0.unwrap();
+        let (n, mut left) = (e.levels[1].n as u64, FxHashMap::default());
+        for (m, r) in e.all().into_iter().filter(|m| m.level == 1).flat_map(|m| (2..=horizon).map(move |r| (m, r))) {
+            let states: Vec<u32> = e.mind(m).atoms.iter().map(|x| x.state).collect();
+            if states.len() == 1 {
+                continue;
+            }
+            for _ in 0..2 {
+                e.outside(m, r).unwrap();
+            }
+            let before = (e.looks, e.work[1].bookkeeping.get());
+            e.outside(m, r).unwrap();
+            let [all, compared] = *left.entry((states.clone(), r)).or_insert_with(|| e.left(&states, r));
+            assert_eq!((e.looks - before.0, e.work[1].bookkeeping.get() - before.1), (states.len() as u64 * (all + n), compared), "{name}, {r} steps, {states:?}");
+            let sum = told.entry((name, r)).or_default();
+            *sum = [sum[0] + 1, sum[1] + all, sum[2] + compared];
+        }
+        belief::reset();
+    }
+    println!("by domain and steps to go: beliefs, sequences left, of them compared: {told:?}");
+    assert!(told.values().all(|x| x[0] > 0) && told.values().filter(|x| x[2] > 0).count() > 3);
 }
 
 /// After how many own observations of `a` the game goes on: the other agent plays what its models are found to play, at level 0 everything.
@@ -2064,9 +2377,10 @@ fn a_round_brings_its_histories_up_to_date() {
     assert!(behind > 10);
 }
 
-/// The look-ups behind the first bounds of all histories: for each state of a mass the entries by first action, or by whole sequence where the mass
-/// lies at several states, and those of the upper table unless both hold the same numbers; before them, with j's modeled actions, every first step.
-fn lookups_again(e: &Engine, start: &Rc<Model>) -> u64 {
+/// The look-ups behind the first bounds of all histories: for each state of a mass the entries by first action, and those of the upper table unless both
+/// hold the same numbers; before them, with j's modeled actions, every first step. Where the best of several sequences was looked for, because the mass
+/// lies at several states, its entries of the lower table are not among them: the second number is that of these masses.
+fn lookups_again(e: &Engine, start: &Rc<Model>) -> (u64, u64) {
     let mut models: FxHashMap<u32, Rc<Model>> = FxHashMap::default();
     let mut open = vec![start.clone()];
     open.extend(e.successors().into_values());
@@ -2079,10 +2393,12 @@ fn lookups_again(e: &Engine, start: &Rc<Model>) -> u64 {
     let laws = e.laws();
     // States that lead on in the same way are one where a belief of level 2 and above holds them.
     let place = |level: usize, s: u32| place(&*e.physics, if e.rules.merge && e.rules.places { level } else { 0 }, s);
+    let several = std::cell::Cell::new(0);
     let entries = |agent: usize, r: usize, mass: &BTreeSet<(u64, bool)>| -> usize {
         let n = e.physics.n_actions(agent);
-        let low = if e.rules.sequences && !e.rules.free && mass.len() > 1 { n.pow(r as u32) } else { n };
-        mass.len() * if r == 1 && mass.iter().all(|x| x.1) { n } else { low + n }
+        let searched = e.rules.sequences && !e.rules.free && mass.len() > 1 && r > 1;
+        several.set(several.get() + searched as u64);
+        mass.len() * if searched || r == 1 && mass.iter().all(|x| x.1) { n } else { 2 * n }
     };
     let mut looks = 0;
     for &(cid, r) in e.first_bounds().keys() {
@@ -2122,13 +2438,14 @@ fn lookups_again(e: &Engine, start: &Rc<Model>) -> u64 {
             looks += after.values().map(|mass| entries(me, r - 1, mass)).sum::<usize>();
         }
     }
-    looks as u64
+    (looks as u64, several.get())
 }
 
 /// The products behind the table of sequences: for each state with more than one step to go, own action and law of the next state one for every
 /// sequence of the later actions and every next state, and one for the reward. The best line of one state is the best of all its lines.
 #[test]
 fn sequences_counted_a_second_time() {
+    let (mut numbers, mut sums) = (PyRandom::from_int(5), [0; 3]);
     let mut cases: Vec<(Rc<dyn Physics>, usize)> = (0..100).map(|seed| (random(seed), 4)).collect();
     for (name, horizon) in [("tiger-joint-v1", 4), ("uav-v1", 3), ("rc-cap4-v2", 6), ("pe-r5-v1", 4)] {
         cases.push((variants::physics(name).unwrap(), horizon));
@@ -2170,8 +2487,25 @@ fn sequences_counted_a_second_time() {
                 }
             }
             assert_eq!(published.made, products as u64, "{} agent {agent}, level 0 {known}", physics.name());
+            // For any masses the best sequence is found, by beginnings and among those that are left (`is_the_best` and `none_beats_them` hold the definitions).
+            let states: Vec<u32> = physics.initial().iter().map(|x| x.0).collect();
+            for r in 2..=horizon {
+                let some: Vec<u32> = (0..2 + numbers.choice(3)).map(|_| states[numbers.choice(states.len())]).collect();
+                let lines: Vec<(f64, Rc<published::Lines>)> = some.iter().map(|&s| ([0.0, 1e-17, 0.25, 0.5, numbers.random()][numbers.choice(5)], published.lines(&mut side, r, s, known))).collect();
+                let all: Vec<Rc<published::Lines>> = lines.iter().map(|x| x.1.clone()).collect();
+                let worth = |k: usize| lines.iter().fold(0.0, |sum, (w, x)| sum + w * x.all[k]);
+                for a in 0..n {
+                    let (best, left) = (best_sequence(&lines, n, a, &mut Vec::new()), published::not_beaten(&all, n, a));
+                    is_the_best(&lines, n, a, best);
+                    none_beats_them(&all, n, a, &left);
+                    assert_eq!(left.iter().map(|&k| worth(k)).fold(f64::NEG_INFINITY, max), worth(best.0));
+                    (sums[0], sums[1], sums[2]) = (sums[0] + n.pow(r as u32 - 1), sums[1] + best.1, sums[2] + left.len());
+                }
+            }
         }
     }
+    println!("sequences {}, sums to find the best by beginnings {}, sequences left {}", sums[0], sums[1], sums[2]);
+    assert!(sums[1] < sums[0] && sums[2] < sums[0]);
     // Nothing is made for a state that has been made for another one that leads on in the same way, whoever asks.
     let (physics, horizon) = (variants::physics("pe-r2-v1").unwrap(), 4);
     let layers = layers(&physics, horizon);
@@ -2265,25 +2599,41 @@ fn an_undefined_update_is_named() {
     }
 }
 
-/// With the tables of a first decision the same decision comes out the same, with the same work and nothing to make.
+/// With the tables of a first decision the same decision comes out the same, with the same work and nothing to make. Where the lowest level has layouts for
+/// lists of states, they are there from the beginning and save some products and look-ups at this level.
 #[test]
 fn a_later_decision_makes_no_tables() {
+    let mut fewer = 0;
     for (name, level, horizon, steps) in [("tiger-joint-v1", 2, 3, 2), ("tiger-joint-v2", 3, 2, 1), ("uav-v2", 2, 3, 1), ("rc-cap4-v1", 2, 7, 1), ("pe-r23-v1", 2, 4, 1)] {
         let physics = variants::physics(name).unwrap();
         for case in cases(name, &physics, level, horizon, steps, 1) {
             for method in every_method() {
                 let (mut e, m) = engine(&case, method);
+                // Products, look-ups and numbers read, and apart from them the decision with all the rest of its work. Where the lowest level has layouts for
+                // lists of states, what it takes there stands with the first alone.
                 let decide = |e: &mut Engine| {
                     let mut lines = Vec::new();
                     let (end, bounds, rounds) = e.decide(&m, Some(&mut lines));
                     end.unwrap();
-                    (bounds, rounds, e.spent, e.looks, work_json(&e.work, true), lines)
+                    let (sums, mut levels) = work_json(&e.work, true);
+                    let mut counts = vec![e.spent, e.looks, sums[2]];
+                    assert_eq!(counts, sums[..3]);
+                    if e.listed(1) {
+                        let lowest = levels.as_array_mut().unwrap().last_mut().unwrap().as_object_mut().unwrap();
+                        ["rows", "rows_by_kind", "lookups", "bookkeeping"].iter().for_each(|&key| assert!(lowest.remove(key).is_some()));
+                        for line in lines.iter_mut().map(|x| x.as_object_mut().unwrap()) {
+                            counts.extend(["rows", "lookups"].map(|key| line.remove(key).unwrap().as_u64().unwrap()));
+                        }
+                    }
+                    (counts, (bounds, rounds, sums[3], sums[4], levels, lines))
                 };
                 let first = decide(&mut e);
                 let made = e.table_making();
                 e.restart(Forget::Beliefs);
                 let again = decide(&mut e);
-                assert_eq!(first, again, "{} {method}: a later decision", case.name);
+                assert_eq!(first.1, again.1, "{} {method}: a later decision", case.name);
+                assert!(first.0.iter().zip(&again.0).all(|(x, y)| if e.listed(1) { x >= y } else { x == y }), "{} {method}: more work than before: {:?}, {:?}", case.name, first.0, again.0);
+                fewer += (first.0 != again.0) as usize;
                 assert_eq!((made == 0, e.table_making()), (method == "exact", 0), "{} {method}: tables made", case.name);
                 // Nor does the module tell the making of the first decision again.
                 let of_the_module = e.one.as_ref().map(|one| one.counts.json(&e.one_before)[0].clone());
@@ -2295,6 +2645,7 @@ fn a_later_decision_makes_no_tables() {
         }
         belief::reset();
     }
+    assert!(fewer > 10, "{fewer} later decisions with less work");
 }
 
 // ---------------------------------------------------------------- the made problems
@@ -2334,7 +2685,7 @@ fn listed_beliefs_are_refused() {
     run(&file, &free).unwrap();
     main(&words(format!("{file} --method bb-early --again --known {free} --out {}", folder.join("again").display()))).unwrap();
     let row: J = serde_json::from_str(&std::fs::read_to_string(folder.join("again")).unwrap()).unwrap();
-    assert!(row["proven"] == true && row["again"]["proven"] == true && row["again"]["rows"] == row["rows"] && row["again"]["lookups"] == row["lookups"]);
+    assert!(row["proven"] == true && row["again"]["proven"] == true && row["again"]["leader"] == row["leader"]);
     assert!(row["again"]["table_making"] == 0 && row["table_making"].as_u64().unwrap() > 0);
     // With the module for level 1: its tables and vectors are not made again, its reading is the same.
     main(&words(format!("{file} --method s3-early-last2 --again --known {free} --out {}", folder.join("module").display()))).unwrap();
@@ -2379,6 +2730,68 @@ fn listed_beliefs_are_refused() {
         assert!(run(&file, &write(name, &bad)).is_err(), "a list with a wrong {name} was taken");
     }
     assert!(main(&words(format!("{file} --method bb"))).unwrap_err().contains("--known"));
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+/// A row tells under each name what its engine has counted, by level and all together. The later decision in it does the same, but for the work at the
+/// lowest level that the layouts of the first one save it, and no limit stops it: the first one was made within them.
+#[test]
+fn rows_tell_what_was_counted() {
+    let folder = std::env::temp_dir().join(format!("bb-2017-rows-{}", std::process::id()));
+    let words = |text: String| text.split(' ').map(str::to_string).collect::<Vec<_>>();
+    std::fs::create_dir_all(&folder).unwrap();
+    let list = folder.join("free.tsv");
+    std::fs::write(&list, format!("uav\t2\t3\t{}\tstudy\n", "0".repeat(64))).unwrap();
+    let mut saved = BTreeMap::<&str, u64>::new();
+    for (domain, horizon) in [("tiger-joint-v1", 3), ("uav-v2", 3), ("pe-r5-v1", 4)] {
+        let to = folder.join(domain);
+        std::fs::create_dir_all(&to).unwrap();
+        main(&words(format!("--make --domain {domain} --level 2 --horizon {horizon} --steps 2 --seed 1 --tries 9 --want 2 --known {} --folder {}", list.display(), to.display()))).unwrap();
+        for file in std::fs::read_dir(&to).unwrap().map(|f| f.unwrap().path()) {
+            for method in ["bb", "bb-early", "s1", "hsvi-early", "s3-early", "bb-early-last1", "s3-early-last2", "planner-timed", "exact"] {
+                let out = folder.join(format!("{domain}-{method}-{}", saved.len()));
+                let run = |more: &str| {
+                    let _ = std::fs::remove_file(&out);
+                    main(&words(format!("{} --method {method} --again --known {} --out {}{more}", file.display(), list.display(), out.display()))).unwrap();
+                    serde_json::from_str::<J>(&std::fs::read_to_string(&out).unwrap()).unwrap()
+                };
+                let row = run("");
+                belief::reset();
+                let problem = variants::load(&file).unwrap();
+                let mut e = Engine::new(problem.physics.clone(), problem.level, problem.horizon, Rules::named(method).unwrap(), u64::MAX);
+                let m = e.replay(&build(&problem.physics, problem.level), &problem.history).unwrap();
+                e.restart(Forget::Everything);
+                let what = format!("{domain} {method}");
+                for (part, level_by_level) in [("", &row["levels"]), ("again", &row["again"]["levels"])] {
+                    let row = if part.is_empty() { &row } else { &row[part] };
+                    e.decide(&m, None).0.unwrap();
+                    // What the module takes to finish its beliefs is counted a second time in its own tests.
+                    let finished = if e.one.is_some() { e.work.iter().map(|w| [w.scaled, w.equal]).collect() } else { finished_again(&mut e, &m) };
+                    let of = |w: &Work, finished: &[u64; 2]| [w.rows.iter().sum(), w.lookups, w.bookkeeping.get(), finished[0], finished[1]];
+                    let mut all = [0; 5];
+                    for level in (1..e.work.len()).rev() {
+                        let counts = of(&e.work[level], &finished[level]);
+                        let told = ["rows", "lookups", "bookkeeping", "scaled", "equal"].map(|key| level_by_level[e.work.len() - 1 - level][key].as_u64().unwrap());
+                        assert_eq!(told, counts, "{what} {part}: level {level}");
+                        all.iter_mut().zip(counts).for_each(|(x, y)| *x += y);
+                    }
+                    assert_eq!(["rows", "lookups", "bookkeeping", "scaled", "equal"].map(|key| row[key].as_u64().unwrap()), all, "{what} {part}: all levels");
+                    assert_eq!(row["table_making"].as_u64().unwrap(), e.table_making(), "{what} {part}: making");
+                    assert!(row["proven"] == true && (row["scaled"].as_u64() > row["equal"].as_u64() || method == "s3-early"), "{what} {part}");
+                    e.restart(Forget::Beliefs);
+                }
+                let sum = |row: &J| ["rows", "lookups", "bookkeeping"].iter().map(|&key| row[key].as_u64().unwrap()).sum::<u64>();
+                *saved.entry(method).or_default() += sum(&row) - sum(&row["again"]);
+                // The first decision within a limit that it just reaches, and the later one after it.
+                let limit: u64 = ["rows", "lookups", "table_making"].iter().map(|&key| row[key].as_u64().unwrap()).sum();
+                let mut within = run(&format!(" --limit {limit}"));
+                assert_eq!(within.as_object_mut().unwrap().remove("limit"), Some(J::from(limit)));
+                assert_eq!(within, row, "{what}: within its limit");
+            }
+        }
+    }
+    println!("what the layouts save a later decision: {saved:?}");
+    assert!(saved.iter().all(|(&method, &n)| (n > 0) == ["bb", "bb-early", "hsvi-early", "s1", "s3-early"].contains(&method)), "{saved:?}");
     std::fs::remove_dir_all(&folder).unwrap();
 }
 

@@ -54,9 +54,9 @@ mod tests;
 
 use alike::Alike;
 pub use command::main;
-use lists::{Lists, Move, Room};
+use lists::{Lists, Move, Room, Sequences};
 use minds::{bits, same, sum, After, Atom, Id, Level, Mind, Run, Scratch, Steps, Sums, MOST, NONE};
-use published::Published;
+use published::{best_sequence, Published};
 
 /// How the tables over physical states choose the actions of j.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -116,8 +116,9 @@ pub struct Rules {
     /// A belief above level 1 holds one state for all physical states that lead on in the same way (`Side::first`), where it is given and where it moves
     /// on. Only with `merge`.
     places: bool,
-    /// Where the beliefs behind all observations of an action are formed at once, the probability of an observation is read off its belief: the masses add
-    /// up to it before they are divided. Else it is added up apart above level 1.
+    /// The probability of an observation is read off the belief after it: the masses add up to it before they are divided. No search asks for it before
+    /// that. Else it is added up apart: above level 1 where the beliefs behind all observations of an action are formed at once, and at every level for
+    /// all observations of an action before the first of their beliefs.
     read_off: bool,
     /// Models of level 1 are solved by `level_one.rs`, this many of their last steps from vectors, else by the search here.
     last: Option<usize>,
@@ -187,8 +188,8 @@ impl Rules {
             "s3-early" => Rules { early: true, ..s3 },
             "s4" => s4,
             "s5" => s5,
-            "planner" => Rules { merge: false, habits: true, all_outlooks: true, ..s5 },
-            "planner-timed" => Rules { merge: false, habits: true, ..s5 },
+            "planner" => Rules { merge: false, habits: true, read_off: false, all_outlooks: true, ..s5 },
+            "planner-timed" => Rules { merge: false, habits: true, read_off: false, ..s5 },
             "hsvi" => hsvi,
             "hsvi-sequences" => Rules { sequences: true, ..hsvi },
             "hsvi-early" => Rules { early: true, ..hsvi },
@@ -267,8 +268,8 @@ impl Work {
 
 // ---------------------------------------------------------------- the tree
 
-/// One observation of an action: its place, its probability, bounds on probability times value from the parent's belief, and the child once it has a
-/// belief of its own.
+/// One observation of an action: its place, bounds on probability times value from the parent's belief, and the child once it has a belief of its own;
+/// from then on at the latest its probability.
 #[derive(Clone, Copy)]
 struct Branch {
     seen: u32,
@@ -446,6 +447,8 @@ pub struct Engine {
     terms: Vec<f64>,
     plain: Vec<f64>,
     lines: Vec<Lines>,
+    sequences: Vec<(f64, Rc<published::Lines>)>,
+    beginnings: Vec<published::Beginning>,
     parts: Vec<(u32, u32, f64)>,
 }
 
@@ -502,6 +505,8 @@ impl Engine {
             terms: Vec::new(),
             plain: Vec::new(),
             lines: Vec::new(),
+            sequences: Vec::new(),
+            beginnings: Vec::new(),
             parts: Vec::new(),
             physics,
         }
@@ -781,7 +786,7 @@ impl Engine {
                 let share = self.at_random();
                 let x = pay.value(&self.levels[m.level].minds[m.k as usize].atoms, share, &mut self.room);
                 #[cfg(test)]
-                self.pays(m, a, x, pay.products);
+                self.pays(m, a, x, &pay);
                 self.mind_mut(m).rewards[a] = x;
                 return Ok(x);
             }
@@ -825,7 +830,7 @@ impl Engine {
         level > 1 && self.rules.merge && self.rules.pooled
     }
 
-    /// The same without a list of states, with the number of products.
+    /// The same without a list of states, with the number of products: one for every transition with a reward of its own.
     fn paid(&mut self, m: Id, a: usize) -> Result<(f64, u64), Error> {
         let (me, mut pairs) = (self.agent(m), std::mem::take(&mut self.parts));
         self.each_pair(m, &mut pairs)?;
@@ -836,7 +841,7 @@ impl Engine {
         for &(state, b, mass) in &pairs {
             self.terms.extend(self.steps[me].pays(state, a, b as usize).iter().map(|x| mass * x.0 * x.1));
         }
-        let (x, rows) = (sum(&self.terms), pairs.len() as u64);
+        let (x, rows) = (sum(&self.terms), self.terms.len() as u64);
         self.parts = pairs;
         Ok((x, rows))
     }
@@ -961,7 +966,6 @@ impl Engine {
                     let own = self.alike[me].law(told, step.own);
                     let mut likelihood = 0.0;
                     if let Some(o) = only {
-                        rows += 1;
                         likelihood = self.steps[me].seen[own.range()].iter().find(|x| x.0 == o).map_or(0.0, |x| x.1);
                         if likelihood == 0.0 {
                             continue;
@@ -985,9 +989,9 @@ impl Engine {
                             let (seen, p) = self.steps[me].seen[k];
                             let next = if lists {
                                 let first = self.alike[1 - me].first(theirs, seen);
-                                self.levels[level - 1].find(list, first, &mut near).ok_or_else(|| self.impossible(other, b, seen))?
+                                self.levels[level - 1].find(list, first, &mut near).ok_or_else(|| self.impossible(other, b, seen))?.next
                             } else {
-                                self.successor(other, b, seen, MODEL)?
+                                self.successor(other, b, seen, MODEL)?.next
                             };
                             x.part(to, next, p);
                             most = max(most, p);
@@ -998,7 +1002,7 @@ impl Engine {
                     }
                     x.unit(weight * step.p, most, from, own);
                     if let Some(o) = only {
-                        rows += if level == 1 { 0 } else { x.parts() - from } as u64;
+                        rows += (x.parts() - from) as u64;
                         x.follows(o, likelihood);
                     }
                 }
@@ -1023,13 +1027,14 @@ impl Engine {
         most
     }
 
-    /// The model after `a` and `o` while the episode goes on (`belief::advance`), as the belief of a history or inside one (`kind`).
-    fn successor(&mut self, m: Id, a: usize, o: u32, kind: usize) -> Result<u32, Error> {
+    /// The model after `a` and `o` while the episode goes on (`belief::advance`), as the belief of a history or inside one (`kind`), and the probability of
+    /// `o` or of all observations that tell the same.
+    fn successor(&mut self, m: Id, a: usize, o: u32, kind: usize) -> Result<After, Error> {
         let told = self.told(m, a)?;
         let o = self.alike[self.agent(m)].first(told, o);
         let (known, list, level) = (self.mind(m).nexts[a], self.mind(m).opened[a], &self.levels[m.level]);
         if known != NONE && level.nexts[(known + o) as usize] != NONE {
-            return Ok(level.nexts[(known + o) as usize]);
+            return Ok(After { seen: o, next: level.nexts[(known + o) as usize], p: level.chances[(known + o) as usize] });
         }
         if list.known()
             && !self.rules.enumerate
@@ -1037,10 +1042,10 @@ impl Engine {
         {
             return Ok(next);
         }
-        let next = if self.there(m, kind) {
+        let (next, p) = if self.there(m, kind) {
             let mind = self.mind(m).one;
             let next = self.ask(kind, |one| one.next(mind, a, o))?.ok_or_else(|| self.impossible(m, a, o))?;
-            self.numbered(next)
+            (self.numbered(next), f64::NAN)
         } else {
             let mut x = std::mem::take(&mut self.scratch[m.level]);
             let rows = self.pour(&mut x, m, a, Some(o))?;
@@ -1048,20 +1053,42 @@ impl Engine {
             if x.seen.is_empty() {
                 return Err(self.impossible(m, a, o));
             }
-            x.belief(o, false)?;
+            let whole = x.belief(o, false)?;
             let next = self.keep(m.level, &x, o, false);
             self.scratch[m.level] = x;
-            next
+            (next, whole)
         };
         let level = &mut self.levels[m.level];
         let block = &mut level.minds[m.k as usize].nexts[a];
         if *block == NONE {
             *block = level.nexts.len() as u32;
             level.nexts.resize(level.nexts.len() + level.observations, NONE);
+            level.chances.resize(level.nexts.len(), f64::NAN);
         }
-        level.nexts[(*block + o) as usize] = next;
+        (level.nexts[(*block + o) as usize], level.chances[(*block + o) as usize]) = (next, p);
         self.formed(Id { level: m.level, k: next }, kind);
-        Ok(next)
+        Ok(After { seen: o, next, p })
+    }
+
+    /// The observations after `a` at `m` with `r` steps to go and their probabilities. Where these are read off the beliefs after them, the observations are
+    /// those of the first bounds, and no probability is known yet.
+    fn shown(&mut self, m: Id, r: usize, a: usize) -> Result<Vec<(u32, f64)>, Error> {
+        if !self.rules.read_off {
+            let list = self.outlook(m, a)?;
+            return Ok(self.levels[m.level].outlooks[list.range()].to_vec());
+        }
+        let (start, steps) = (self.start(m, r)?, &self.steps[self.agent(m)]);
+        let mut list: Vec<(u32, f64)> = start.branches[a].iter().map(|x| (steps.place(x.0).unwrap(), f64::NAN)).collect();
+        list.sort_unstable_by_key(|x| x.0);
+        Ok(list)
+    }
+
+    /// The history after one of these observations, `p` its probability if it is known, and then that probability.
+    fn entered(&mut self, m: Id, a: usize, (o, p): (u32, f64)) -> Result<(Id, f64), Error> {
+        let after = self.successor(m, a, o, HISTORY)?;
+        let p = if self.rules.read_off { after.p } else { p };
+        assert!(p > 0.0, "a belief without the probability of its observation");
+        Ok((Id { level: m.level, k: after.next }, p))
     }
 
     /// Every observation after `a` at `m` with its probability and the model after it, all of them in one pass over the atoms (Algorithm 4), as the beliefs
@@ -1091,9 +1118,10 @@ impl Engine {
         for k in 0..x.seen.len() {
             let seen = x.seen[k];
             let whole = x.belief(seen, as_exact)?;
+            // The masses of the belief have added up to the probability of its observation. The exact solver adds the weights up once more, which gives the
+            // same but for rounding; this is counted as one.
             let apart = level > 1 && !as_exact && !self.rules.read_off;
-            self.count(level, OUTLOOK, if apart { x.behind(seen) } else { 1 })?;
-            // The exact solver adds the weights up once more, which gives the same but for rounding.
+            self.count(level, OUTLOOK, if apart { x.behind(seen) } else { as_exact as u64 })?;
             let p = if as_exact { x.whole(seen) } else if apart { x.probability(seen) } else { whole };
             let next = self.keep(level, &x, seen, as_exact);
             self.formed(Id { level, k: next }, kind);
@@ -1109,7 +1137,6 @@ impl Engine {
     fn open_listed(&mut self, m: Id, a: usize, kind: usize, laid: &Move) -> Result<Run, Error> {
         let level = m.level;
         self.count(level, kind, laid.products)?;
-        self.count(level, OUTLOOK, laid.afters.len() as u64)?;
         let mut room = std::mem::take(&mut self.room);
         laid.weigh(&self.mind(m).atoms, self.at_random(), &mut room);
         #[cfg(test)]
@@ -1204,9 +1231,10 @@ impl Engine {
     /// and of everything that it can begin. `known`: the other agent is at level 0, so that its law is known.
     fn by_tables(&mut self, level: usize, r: usize, known: bool, mass: &[(u32, f64)]) -> Result<Bounds, Error> {
         let (agent, n, gamma) = (self.levels[level].agent, self.levels[level].n, self.gamma);
-        let alone = mass.len() == 1;
-        let mut lines = std::mem::take(&mut self.lines);
-        lines.clear();
+        // Whether an action begins several sequences of which none is known to be the best one, as for a mass at one state.
+        let several = self.rules.sequences && r > 1 && mass.len() > 1;
+        let (mut lines, mut sequences) = (std::mem::take(&mut self.lines), std::mem::take(&mut self.sequences));
+        (lines.clear(), sequences.clear());
         let mut back = 0.0;
         for &(s, w) in mass {
             let (side, published) = (&mut self.side[agent], &mut self.published[agent]);
@@ -1215,12 +1243,16 @@ impl Engine {
                 (f.alpha_lo(&*self.physics, gamma, r, s, known), f.qbar(&*self.physics, gamma, r, s, known))
             } else if !self.rules.sequences {
                 (side.repeated(r, s, known), side.best(r, s, known))
-            } else if known || self.rules.tables == Tables::Joint {
-                let lines = published.lines(side, r, s, known);
-                (if alone { &lines.best } else { &lines.all }.clone(), side.best(r, s, known))
             } else {
-                let x = published.printed(side, &self.physics, r, s);
-                (if alone { &x.low.best } else { &x.low.all }.clone(), x.high.clone())
+                let (low, high) = if known || self.rules.tables == Tables::Joint {
+                    (published.lines(side, r, s, known), side.best(r, s, known))
+                } else {
+                    let x = published.printed(side, &self.physics, r, s);
+                    (x.low.clone(), x.high.clone())
+                };
+                let line = if several { &low.all } else { &low.best }.clone();
+                sequences.push((w, low));
+                (line, high)
             };
             lines.push((w, low, high));
         }
@@ -1233,33 +1265,34 @@ impl Engine {
             terms.extend(lines.iter().map(|x| x.0 * entry(x)));
             sum(&terms)
         };
-        let rest = lines[0].1.len() / n;
-        // With several sequences for each first action the best one is found by plain sums; its value is summed exactly.
-        let mut sums = std::mem::take(&mut self.plain);
-        sums.clear();
-        if rest > 1 {
-            sums.extend(lines[0].1.iter().map(|v| 0.0 + lines[0].0 * v));
-            for (w, low, _) in &lines[1..] {
-                sums.iter_mut().zip(low.iter()).for_each(|(x, v)| *x += w * v);
-            }
-        }
-        // The first of the largest sums.
-        let first = |sums: &[f64]| (1..sums.len()).fold(0, |best, k| if sums[k] > sums[best] { k } else { best });
         // At the last step against level 0's law both tables hold the expected reward.
         let same = r == 1 && known && !self.rules.habits;
-        let mut bounds = [(0.0, 0.0); MOST];
+        let (mut bounds, mut sums, mut compared) = ([(0.0, 0.0); MOST], 0, 0);
         for (a, bound) in bounds[..n].iter_mut().enumerate() {
-            let k = a * rest + if rest > 1 { first(&sums[a * rest..(a + 1) * rest]) } else { 0 };
+            // The best sequence is found by plain sums; its value is summed exactly.
+            let k = if several {
+                let (best, made) = best_sequence(&sequences, n, a, &mut self.beginnings);
+                #[cfg(test)]
+                tests::is_the_best(&sequences, n, a, (best, made));
+                sums += made;
+                compared += if made > 1 { made } else { 0 };
+                best
+            } else {
+                a
+            };
             let low = total(&|x| x.1[k]) - back;
             *bound = (low, if same { low } else { total(&|x| x.2[a]) - back });
         }
-        let looks = lines.iter().map(|x| if self.rules.free { n } else { x.1.len() } + if same { 0 } else { n }).sum::<usize>() as u64;
-        lines.clear();
-        (self.lines, self.terms) = (lines, terms);
+        if self.rules.free {
+            (sums, compared) = (0, 0);
+        }
+        // One for every value that is multiplied by the weight of its state and added to a sum.
+        let looks = (mass.len() * (if sums > 0 { sums } else { n } + if same { 0 } else { n })) as u64;
+        (lines.clear(), sequences.clear());
+        (self.lines, self.sequences, self.terms) = (lines, sequences, terms);
         self.work[level].lookups += looks;
         self.looks += looks;
-        self.read(level, if self.rules.free { 0 } else { sums.len() });
-        self.plain = sums;
+        self.read(level, compared);
         self.check()?;
         Ok(bounds)
     }
@@ -1290,6 +1323,12 @@ impl Engine {
             if let Some(lines) = self.lists.lines(list, r, &mut self.side[me], n) {
                 return self.by_lines(m, r, &lines);
             }
+        } else if self.listed(level) && r > 1 && self.mind(m).atoms.len() > 1 {
+            let list = self.list(m);
+            let left = if self.rules.free { None } else { self.lists.sequences(list, r, &mut self.side[me], &mut self.published[me], n) };
+            if let Some(left) = left {
+                return self.by_sequences(m, r, &left);
+            }
         }
         let (atoms, known) = (self.mind(m).atoms.clone(), level == 1);
         let mut mass: Mass = Vec::with_capacity(atoms.len());
@@ -1318,6 +1357,21 @@ impl Engine {
         self.looked_up(m, r, &bounds, looks);
         self.work[level].lookups += looks;
         self.looks += looks;
+        self.check()?;
+        Ok(bounds)
+    }
+
+    /// The same by the fixed sequences that are left for the list of states of `m`.
+    fn by_sequences(&mut self, m: Id, _r: usize, left: &Sequences) -> Result<Bounds, Error> {
+        let (level, n, atoms) = (m.level, self.levels[m.level].n, &self.levels[m.level].minds[m.k as usize].atoms);
+        let mut bounds = [(0.0, 0.0); MOST];
+        left.bounds(atoms, &mut self.room, &mut bounds[..n]);
+        let looks = (atoms.len() * (left.all + n)) as u64;
+        #[cfg(test)]
+        self.left_to(m, _r, &bounds);
+        self.work[level].lookups += looks;
+        self.looks += looks;
+        self.read(level, left.compared);
         self.check()?;
         Ok(bounds)
     }
@@ -1490,9 +1544,8 @@ impl Engine {
     /// The exact value of `a` with two steps to go: every belief after it is formed and its best reward taken.
     fn two_steps(&mut self, m: Id, a: usize) -> Result<f64, Error> {
         let (mut terms, n) = (Vec::new(), self.levels[m.level].n);
-        for k in self.outlook(m, a)?.range() {
-            let (o, p) = self.levels[m.level].outlooks[k];
-            let next = Id { level: m.level, k: self.successor(m, a, o, HISTORY)? };
+        for x in self.shown(m, 2, a)? {
+            let (next, p) = self.entered(m, a, x)?;
             self.meet(next);
             let mut rewards = [0.0; MOST];
             for (b, x) in rewards[..n].iter_mut().enumerate() {
@@ -1628,8 +1681,7 @@ impl Engine {
             if self.rules.late_beliefs {
                 let start = self.start(m, r)?;
                 let (names, from) = (self.physics.all_observations(me), t.branches.len());
-                for x in self.outlook(m, a)?.range() {
-                    let (seen, p) = self.levels[level].outlooks[x];
+                for (seen, p) in self.shown(m, r, a)? {
                     let (lo, hi) = start.branch(a, names[seen as usize]);
                     t.branches.push(Branch { seen, child: NONE, p, lo, hi });
                 }
@@ -1677,12 +1729,12 @@ impl Engine {
                 if child != NONE {
                     self.visit(t, child as usize)?;
                 } else {
-                    let next = self.successor(m, a, seen, HISTORY)?;
+                    let (next, p) = self.entered(m, a, (seen, p))?;
                     // What the first bounds of this history say about the new one, divided by its probability.
                     self.read(level, 2);
-                    let child = self.begin(t, Id { level, k: next }, r - 1, (lo / p, hi / p))?;
+                    let child = self.begin(t, next, r - 1, (lo / p, hi / p))?;
                     self.attach(t, k, a, child);
-                    t.branches[x].child = child;
+                    (t.branches[x].child, t.branches[x].p) = (child, p);
                 }
             }
         }
@@ -1879,7 +1931,7 @@ impl Engine {
         let (start, _) = self.enter(start, &mut FxHashMap::default())?;
         history.iter().try_fold(start, |m, &(a, o)| {
             let o = self.steps[self.agent(m)].place(o).expect("an observation of the agent");
-            Ok(Id { level: m.level, k: self.successor(m, a, o, HISTORY)? })
+            Ok(Id { level: m.level, k: self.successor(m, a, o, HISTORY)?.next })
         })
     }
 
@@ -1911,7 +1963,7 @@ impl Engine {
             let sequences = if self.rules.free { 0 } else { self.published.iter().map(|x| x.made).sum::<u64>() };
             let one = self.one.as_ref().map_or(0, |x| x.counts.making());
             let alike = self.alike.iter().map(|x| x.made).sum::<u64>();
-            return self.averaging + self.side.iter().map(|x| x.table_products()).sum::<u64>() + sequences + one + alike;
+            return self.averaging + self.side.iter().map(|x| x.table_products()).sum::<u64>() + sequences + one + alike + self.lists.made;
         }
         let mut made = 0;
         for (agent, f) in self.base.frontier.iter().enumerate() {
@@ -1963,6 +2015,7 @@ impl Engine {
                 f.alpha.clear();
             }
         }
+        self.lists.forget_beliefs();
         self.tables_before = self.tables();
         self.one_before = self.one.as_ref().map(|x| x.counts).unwrap_or_default();
         std::mem::replace(&mut self.work, vec![Work::default(); top + 1])

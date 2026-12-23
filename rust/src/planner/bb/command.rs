@@ -11,9 +11,10 @@
 //!   step of a search inside.
 //! - `level_one` and `level_one_making`, for methods that end with `-last0` to `-last3`: what `level_one.rs` has counted. Its making is part of
 //!   `table_making`, its reading of the other numbers of level 1; `models_by_module` are the models that it has solved.
-//! - `--again`: after the decision everything is forgotten but what follows from the physics alone, that is its laws, their layouts for lists of
+//! - `--again`: after a proven decision everything is forgotten but what follows from the physics alone, that is its laws, their layouts for lists of
 //!   states (`lists.rs`) and the tables over physical states, and it is made once more, as a later decision would be. It has to come out the same,
-//!   with no product for tables. Its row stands under `again`.
+//!   with no product for tables, and the layouts can only save it work at the lowest level. Its row stands under `again`. It has no limits of its own:
+//!   as it begins with all that the first one has made, the limit of memory could stop it all the same.
 //! - `--from-start`: the row counts everything that agent i has worked out since the start of the game: its own updates by the method itself, with the
 //!   models of the other agent behind them, and the decision on top of them, the tables made once. The exact replay before is for the check of the
 //!   belief alone and is not counted, as always.
@@ -127,16 +128,34 @@ pub(super) fn decision(problem: &Problem, method: &str, rules: Rules, how: How, 
     let first = outcome(&mut engine, problem, &model, how)?;
     if how.again && first["proven"] == true {
         engine.restart(Forget::Beliefs);
+        (engine.limit, engine.memory) = (u64::MAX, u64::MAX);
         let again = outcome(&mut engine, problem, &model, how)?;
-        let of_its_own = |key: &str| ["table_making", "level_one_making", "cpu_seconds"].contains(&key);
-        let own = |row: &Map<String, J>| row.iter().filter(|x| !of_its_own(x.0)).map(|x| x.1.clone()).collect::<Vec<J>>();
-        if own(&again) != own(&first) || again["table_making"] != 0 {
+        let ((right, most), (same, counts)) = (apart(&first), apart(&again));
+        if same != right || again["table_making"] != 0 || counts.iter().zip(&most).any(|(x, most)| x > most) {
             return Err("the same decision came out in another way with the tables of the first".into());
         }
         row.insert("again".into(), J::Object(again));
     }
     row.extend(first);
     Ok(row)
+}
+
+/// What a later decision has in common with the first one, and apart from it what the layouts for lists of states can save at the lowest level: products,
+/// look-ups and numbers read. The making of tables and the clock are in neither.
+fn apart(row: &Map<String, J>) -> (J, [u64; 3]) {
+    let mut own = row.clone();
+    ["table_making", "level_one_making", "cpu_seconds"].iter().for_each(|&key| {
+        own.remove(key);
+    });
+    let counts = ["rows", "lookups", "bookkeeping"].map(|key| own.remove(key).and_then(|x| x.as_u64()).unwrap());
+    let lowest = own["levels"].as_array_mut().and_then(|x| x.last_mut()).and_then(J::as_object_mut).unwrap();
+    ["rows", "rows_by_kind", "lookups", "bookkeeping"].iter().for_each(|&key| {
+        lowest.remove(key).unwrap();
+    });
+    for line in own.get_mut("trace").and_then(J::as_array_mut).into_iter().flatten() {
+        ["rows", "lookups"].iter().for_each(|&key| line[key] = J::Null);
+    }
+    (J::Object(own), counts)
 }
 
 /// The counts of the replay; what it has computed is forgotten.
