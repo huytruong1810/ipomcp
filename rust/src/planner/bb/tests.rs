@@ -734,6 +734,41 @@ fn lists_of_states_are_used() {
     }
 }
 
+/// Every history above one whose values move hears of it, on every way and once for each, also where another way to it brings tighter bounds; bounds that
+/// bring nothing are told to nobody. Each one that is told is one number read.
+#[test]
+fn every_way_hears_of_a_move() {
+    let case = &cases("uav-v1", &variants::physics("uav-v1").unwrap(), 2, 3, 2, 1)[0];
+    let ways = |t: &Tree, k: usize| -> BTreeSet<(usize, u8)> {
+        std::iter::successors(t.ways.get(t.nodes[k].above as usize), |way| t.ways.get(way.2 as usize)).map(|way| (way.0 as usize, way.1)).collect()
+    };
+    let told = |t: &Tree| -> BTreeSet<(usize, u8)> { t.nodes.iter().enumerate().flat_map(|(k, h)| bits(h.stale).map(move |a| (k, a as u8))).collect() };
+    let (mut tried, mut several) = (0, 0);
+    for method in ["bb", "bb-early", "s5", "hsvi-early"] {
+        let (mut e, m) = engine(case, method);
+        e.decide(&m, None).0.unwrap();
+        for level in 1..=case.level {
+            let mut t = std::mem::take(&mut e.graphs[level]);
+            for k in 0..t.nodes.len() {
+                let (model, r, lo, hi, ways) = (t.nodes[k].model, t.nodes[k].r, t.nodes[k].lo, t.nodes[k].hi, ways(&t, k));
+                if t.nodes[k].solved || ways.is_empty() {
+                    continue;
+                }
+                t.nodes.iter_mut().for_each(|h| h.stale = 0);
+                let before = e.work[level].bookkeeping.get();
+                assert_eq!(e.begin(&mut t, model, r, (lo - 1.0, hi + 1.0)).unwrap(), k as u32);
+                assert_eq!((told(&t), e.work[level].bookkeeping.get()), (BTreeSet::new(), before), "{method}: bounds that bring nothing");
+                let tighter = (lo + (hi - lo) / 4.0, hi - (hi - lo) / 4.0);
+                assert_eq!(e.begin(&mut t, model, r, tighter).unwrap(), k as u32);
+                assert_eq!((t.nodes[k].lo, t.nodes[k].hi), tighter);
+                assert_eq!((told(&t), e.work[level].bookkeeping.get()), (ways.clone(), before + ways.len() as u64), "{method}: a move is not told as it should be");
+                (tried, several) = (tried + 1, several + (ways.len() > 1) as usize);
+            }
+        }
+    }
+    assert!(tried >= 50 && several >= 5, "{tried} histories, {several} of them behind more than one way");
+}
+
 /// A state whose probability is too small for a number drops out of a belief, and an observation that only it explains has none: whichever way the belief
 /// is formed.
 #[test]
