@@ -270,14 +270,14 @@ pub struct Tree {
 
 /// What goes on from a history. Many rows make few atoms, so they are added up in the order in which they come.
 #[derive(Default)]
-struct Onward {
+pub(super) struct Onward {
     at: FxHashMap<(u32, u32, u32), u32>,
     /// (own observation, item, state, weight)
-    atoms: Vec<(u32, u32, u32, f64)>,
+    pub(super) atoms: Vec<(u32, u32, u32, f64)>,
 }
 
 impl Onward {
-    fn add(&mut self, o: u32, item: u32, state: u32, w: f64) {
+    pub(super) fn add(&mut self, o: u32, item: u32, state: u32, w: f64) {
         let next = self.atoms.len() as u32;
         let k = *self.at.entry((o, item, state)).or_insert(next);
         if k == next { self.atoms.push((o, item, state, w)) } else { self.atoms[k as usize].3 += w }

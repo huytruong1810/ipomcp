@@ -96,6 +96,7 @@ fn config(args: &Args) -> Result<Config, String> {
     (c.share, c.reuse, c.proven, c.single) = (!args.has("no-share"), args.has("reuse"), args.has("proven"), args.has("single"));
     (c.settle_first, c.merge, c.eager) = (args.has("settle"), !args.has("no-merge"), args.has("eager"));
     (c.joint, c.open_past, c.shared) = (args.has("joint"), args.has("open-past"), args.has("shared"));
+    (c.batch, c.every_level, c.record) = (args.has("batch"), args.has("every-level"), args.has("rounds"));
     if c.shared && !c.share {
         return Err("--shared needs the shared graph of level-1 beliefs".into());
     }
@@ -319,6 +320,33 @@ fn decision(minds: &mut Minds, problem: &Problem, model: &Model, args: &Args, bu
     let held = if args.has("sizes") { super::resident_kib() } else { 0 };
     let action = |a: usize| problem.physics.action_name(0, a);
     let names = |set: u32| J::from(bits(set).map(action).collect::<Vec<_>>());
+    if minds.config.batch {
+        let decided = minds.decide_in_batches(model);
+        let mut row = counts(&minds.counts, problem.level);
+        let made = minds.table_products();
+        row.insert("table_products".into(), J::from([0, 1].map(|k| made[k] - tables[k]).to_vec()));
+        row.insert("proven".into(), J::Bool(decided.is_ok()));
+        if minds.config.record {
+            row.insert("batches".into(), J::from(minds.batches.iter().map(|b| J::from(b.to_vec())).collect::<Vec<J>>()));
+            let mut widest: Vec<f64> = minds.widest.values().copied().collect();
+            widest.sort_by(|p, q| q.partial_cmp(p).unwrap());
+            row.insert("widest".into(), J::from(widest));
+        }
+        match decided {
+            Ok(v) => {
+                let x = v.certain.trailing_zeros() as usize;
+                row.insert("returned_action".into(), J::from(action(x)));
+                row.insert("end".into(), J::from("decision"));
+                row.insert("best_actions".into(), names(v.certain));
+                row.insert("possible_actions".into(), names(v.possible));
+                row.insert("loss".into(), loss(&*problem.physics, &[(x, 1.0)], &problem.q));
+            }
+            Err(e) => {
+                row.insert("end".into(), J::from(format!("unfinished: {e}")));
+            }
+        }
+        return Ok(row);
+    }
     let tree = if from_start { minds.root_since(&exact::build(&problem.physics, problem.level), &problem.history) } else { minds.root_of(model) };
     let mut tree = match tree {
         Ok(tree) => tree,

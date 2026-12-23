@@ -16,6 +16,7 @@ use crate::exact::TIE_TOLERANCE;
 use crate::num::{max, min};
 use crate::physics::Physics;
 
+mod batch;
 mod command;
 mod floor;
 mod proof;
@@ -105,6 +106,12 @@ pub struct Config {
     /// A model is looked at as soon as it is met. Else every action is possible for it until the first step of work on it, and none of its tables
     /// is read before.
     pub eager: bool,
+    /// The decision is made by whole models, in rounds that each begin anew: `batch.rs`.
+    pub batch: bool,
+    /// With `batch`: a model of level 2 or above is solved in the same way, else every model inside it is solved as soon as its mass has to go on.
+    pub every_level: bool,
+    /// With `batch`: what every round found and chose is kept.
+    pub record: bool,
     /// Models of level 1 share one graph of beliefs.
     pub share: bool,
     /// Histories of one search with the same steps to go and the same mass up to a factor, waiting mass included, are one history.
@@ -137,6 +144,9 @@ impl Default for Config {
             single: false,
             settle_first: false,
             eager: false,
+            batch: false,
+            every_level: false,
+            record: false,
             share: true,
             shared: false,
             merge: true,
@@ -280,6 +290,14 @@ pub struct Minds {
     pub cap: Cap,
     /// Steps since the start, for the looks at the memory and at the tables, which cost something themselves.
     steps: u64,
+    /// With `Config::batch`: by level the histories that the searches of its models share, and where the search of a model begins.
+    graphs: Vec<batch::Graph>,
+    roots: FxHashMap<u32, u32>,
+    top: usize,
+    batches: Vec<[f64; 8]>,
+    widest: FxHashMap<u32, f64>,
+    #[cfg(test)]
+    passes: Vec<((usize, usize), u32, batch::Graph)>,
     /// The items in the order in which they changed, once for each change.
     changes: Vec<u32>,
     /// For the checks: by how much every sum that is kept is made wrong whenever a part of it changes, in parts of the largest return. Lower
@@ -323,6 +341,13 @@ impl Minds {
             counts: Counts::default(),
             cap: Cap::NONE,
             steps: 0,
+            graphs: (0..LEVELS).map(|_| batch::Graph::default()).collect(),
+            roots: FxHashMap::default(),
+            top: 0,
+            batches: Vec::new(),
+            widest: FxHashMap::default(),
+            #[cfg(test)]
+            passes: Vec::new(),
             changes: Vec::new(),
             #[cfg(test)]
             skew: 0.0,
@@ -518,7 +543,7 @@ impl Minds {
     }
 
     fn new_tree_item(&mut self, agent: usize, level: usize, steps: Vec<(usize, u32)>, mass: Vec<Waiting>) -> Result<u32, Error> {
-        if self.puts_off(agent) {
+        if self.config.batch || self.puts_off(agent) {
             return Ok(self.only_met(agent, level, Met::Mass { steps, mass }));
         }
         let tree = self.plant_at(agent, level, steps, mass)?;
