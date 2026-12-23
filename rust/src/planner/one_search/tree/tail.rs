@@ -229,8 +229,8 @@ impl Minds {
         let still: Vec<u32> = t.places.keys().copied().filter(|&item| self.items[item as usize].still).collect();
         let (mut sum, mut read) = (0.0, t.places.len());
         for item in still {
-            let (width, _, places) = self.width_of(t, plans, item, x, Some(b));
-            (sum, read) = (sum + width, read + places);
+            let width = self.width_of(t, plans, item, x, Some(b));
+            (sum, read) = (sum + width.all, read + width.read);
         }
         self.counts.reads[t.level] += read as u64;
         sum > max(-t.latest[b * n + x], -t.latest[x * n + b])
@@ -354,7 +354,7 @@ impl Minds {
         (entry.mass, entry.up, entry.lo, entry.alone) = (mass, up.into(), lo.into(), Box::default());
         entry.flows.clear();
         let all = (1 << own) - 1;
-        self.refresh(t, 0, e as usize, all, all);
+        self.refresh(t, 0, e as usize, all, all, 0);
         Self::mark(t, 0, all);
     }
 

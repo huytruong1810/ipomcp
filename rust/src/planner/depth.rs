@@ -788,4 +788,6 @@ pub mod problems {
         ("pe-r23-v2", 2, 1, 0..4),
         ("pe-r54-v2", 2, 2, 0..4),
     ];
+    /// More of them, which take the exact solver too long.
+    pub const LONG: (&str, usize, usize, std::ops::Range<u64>) = ("tiger-joint-v2", 3, 0, 2..6);
 }

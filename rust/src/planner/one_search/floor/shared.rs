@@ -17,7 +17,7 @@ use std::rc::Rc;
 use rustc_hash::FxHashMap;
 
 use super::super::Side;
-use super::super::{bits, Config, Counts, Verdict};
+use super::super::{bits, Counts, Verdict};
 use super::Floor;
 use crate::num::{argmax, min};
 
@@ -104,8 +104,8 @@ impl Floor {
             for y in bits(v.possible) {
                 self.points[point as usize].learn(y, f64::NEG_INFINITY, table[y] + ratio * solved.less[y]);
                 counts.asked[1] += 1;
-                counts.reads[1] += 2 * side.n as u64;
             }
+            self.points[point as usize].sum_up();
             v = self.verdict(side.gamma, counts, point, rounding);
         }
         for y in bits(v.possible) {
@@ -118,16 +118,16 @@ impl Floor {
             }
             counts.asked[1] += belief.len() as u64;
             self.points[point as usize].learn(y, value, f64::INFINITY);
-            counts.reads[1] += 2 * side.n as u64;
+            self.points[point as usize].sum_up();
             v = self.verdict(side.gamma, counts, point, rounding);
         }
         v
     }
 
     /// A model that a search of its own has settled: every first action is closed, and the others can ask it from now on.
-    pub fn keep(&mut self, side: &mut Side, counts: &mut Counts, config: &Config, narrow: f64, point: u32) {
+    pub fn keep(&mut self, side: &mut Side, counts: &mut Counts, narrow: f64, point: u32) {
         for a in 0..side.n {
-            while self.step(side, counts, config, narrow, point, a) {}
+            while self.step(side, counts, narrow, point, a) {}
         }
         self.refresh(side.gamma, counts, point);
         let p = &self.points[point as usize];

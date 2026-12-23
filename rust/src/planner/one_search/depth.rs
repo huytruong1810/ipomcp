@@ -148,7 +148,7 @@ mod tests {
     use super::*;
     use crate::belief;
     use crate::num::max;
-    use crate::planner::depth::{problems::{problem, PROBLEMS}, Filling, Judge, Nest};
+    use crate::planner::depth::{problems::{problem, LONG, PROBLEMS}, Filling, Judge, Nest};
 
     /// The claims of one search, at every round.
     struct Claims {
@@ -302,7 +302,7 @@ mod tests {
         let run = || {
             let (mut checked, mut refuted) = (0, 0);
             let settings = [Config::default(), Config { open_past: true, ..Config::default() }, Config { settle_first: true, ..Config::default() }];
-            for (domain, horizon, steps, seeds) in PROBLEMS {
+            for (domain, horizon, steps, seeds) in PROBLEMS.into_iter().chain([LONG]) {
                 for seed in seeds {
                     belief::reset();
                     let Some(problem) = problem(domain, horizon, steps, seed) else { continue };
