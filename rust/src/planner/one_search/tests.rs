@@ -7,6 +7,7 @@ use std::collections::HashSet;
 
 use super::batch::{Batch, Standing};
 use super::command::{known_digests, refuse_known};
+use super::proof::Own;
 use super::*;
 use crate::num::argmax;
 use crate::belief::{self, Ctx};
@@ -493,12 +494,13 @@ fn examine_batches(physics: &Rc<dyn Physics>, horizon: usize, case: &Case, confi
     let mut checks = 0;
     let passes = std::mem::take(&mut minds.batch.passes);
     let decided = (case.model.frame.agent, case.model.frame.level);
-    for (_, root, g) in passes.iter().filter(|x| x.0 == decided) {
+    for (k, (_, root, g)) in passes.iter().filter(|x| x.0 == decided).enumerate() {
         let off = apart(&minds, g.root(*root).1, &by_item(atoms.clone()).0);
         if off > 1e-11 {
             return Err(format!("the belief at the decision is off by {off}"));
         }
-        if config.settle_first && g.claims().any(|x| x.1.iter().any(|x| !minds.items[x.1 as usize].done)) {
+        // The first look is at the tables alone.
+        if config.settle_first && (k > 0 || decided.1 == 1) && g.claims().any(|x| x.1.iter().any(|x| !minds.items[x.1 as usize].done)) {
             return Err("a model that was met is open, and all had to be solved".into());
         }
     }
@@ -827,25 +829,34 @@ fn a_proof_of_every_decision() {
         for (domain, level, horizon, steps) in
             [("tiger-joint-v1", 2, 3, 2), ("tiger-joint-v3", 3, 2, 2), ("uav-v2", 2, 2, 1), ("rc-cap4-v1", 2, 4, 2), ("pe-r2-v1", 2, 2, 1), ("small", 1, 3, 2), ("small", 2, 3, 2), ("small", 3, 2, 2)]
         {
-            for (seed, config) in (0..).zip(settings().into_iter().filter(|config| !config.joint)) {
+            let batch = Config { batch: true, ..Config::default() };
+            let control = [Config { settle_first: true, ..batch.clone() }, Config { settle_late: true, ..batch.clone() }];
+            let batches = [batch.clone(), batch.clone(), batch.clone(), Config { set: true, ..batch }].into_iter().chain(control);
+            for (seed, config) in (0..).zip(settings().into_iter().filter(|config| !config.joint)).chain((0..).zip(batches)) {
                 belief::reset();
                 let physics = physics_of(domain, seed);
                 let Some(case) = played(&physics, level, horizon, steps, seed) else { continue };
                 let Ok(q) = Exact::new(physics.clone(), horizon, GAMMA, REFERENCE_BRANCHES, usize::MAX).q_values(&case.model, horizon) else { continue };
                 let (mut minds, prior) = (Minds::new(&physics, horizon, GAMMA, config), build(&physics, level));
-                let Ok(mut t) = minds.root_since(&prior, &case.history) else { continue };
-                if !matches!(minds.run(&mut t, u64::MAX, |_, _| ()), Ok(true)) {
-                    continue;
-                }
-                let action = t.verdict.certain.trailing_zeros() as usize;
-                let text = minds.proof(&mut t, &prior, action, &*physics, domain).unwrap();
+                let (action, text) = if minds.config.batch {
+                    minds.decide_in_batches(&prior, &case.history).unwrap();
+                    let action = minds.batch.standing.unwrap().leader;
+                    (action, minds.proof(Own::Pass, &prior, &case.history, action, &*physics, domain).unwrap())
+                } else {
+                    let Ok(mut t) = minds.root_since(&prior, &case.history) else { continue };
+                    if !matches!(minds.run(&mut t, u64::MAX, |_, _| ()), Ok(true)) {
+                        continue;
+                    }
+                    let action = t.verdict.certain.trailing_zeros() as usize;
+                    (action, minds.proof(Own::Tree(&mut t), &prior, &case.history, action, &*physics, domain).unwrap())
+                };
                 check_proof(&serde_json::from_str(&text).unwrap(), &physics, level, action, &case.history);
                 let best = q.iter().copied().fold(f64::NEG_INFINITY, f64::max);
                 assert!(q[action] >= best - 2.0 * TIE_TOLERANCE * f64::max(1.0, best.abs()));
                 files += 1;
             }
         }
-        assert!(files > 40, "{files} files");
+        assert!(files > 80, "{files} files");
     };
     std::thread::Builder::new().stack_size(256 << 20).spawn(run).unwrap().join().unwrap();
 }

@@ -5,7 +5,7 @@
 //! format is that of `PROOF_FORMAT.md`, version 2; the file begins at the start of the game, so that agent i's own belief is proven as well.
 //!
 //! All this happens after the decision and after its counts. Where the last state of a search does not prove by itself what is used of it, the
-//! search goes on (`tree/alone.rs`); that work is in no count.
+//! search goes on (`tree/alone.rs`); that work is in no count. In the form by batches every pass proves by itself what it claims.
 
 use std::collections::BTreeMap;
 use std::fmt::Write;
@@ -13,6 +13,7 @@ use std::fmt::Write;
 use indexmap::IndexSet;
 use rustc_hash::{FxBuildHasher, FxHashMap};
 
+use super::batch::Graph;
 use super::tree::{reached, Claim, Tree};
 use super::{bits, Kind, Met, Minds};
 use crate::belief::{Error, Model};
@@ -29,6 +30,14 @@ struct Piece {
 /// The models of a file by level, below agent i's own, and whether their sets of actions are used; then they are proven in the file.
 type Cast = Vec<BTreeMap<u32, bool>>;
 
+/// Agent i's own search.
+pub enum Own<'a> {
+    /// One that began at the start of the game.
+    Tree(&'a mut Tree),
+    /// The last pass of a decision by batches.
+    Pass,
+}
+
 struct Writer {
     /// By agent: the places of its observations in the file.
     observations: [FxHashMap<u32, usize>; 2],
@@ -37,6 +46,8 @@ struct Writer {
     pieces: IndexSet<Piece, FxBuildHasher>,
     /// By agent: the pieces of the points of the shared graph.
     points: [FxHashMap<u32, u32>; 2],
+    /// In the form by batches: the pieces of the histories, (level, history).
+    stories: FxHashMap<(usize, u32), u32>,
 }
 
 fn list(items: impl IntoIterator<Item = impl std::fmt::Display>) -> String {
@@ -48,20 +59,23 @@ fn list(items: impl IntoIterator<Item = impl std::fmt::Display>) -> String {
 }
 
 impl Minds {
-    /// The file that proves `action` to be a best one for agent i, whose search `t` began at the start of the game with the belief `prior`.
-    /// `domain`: the name of the physics in the problem file.
-    pub fn proof(&mut self, t: &mut Tree, prior: &Model, action: usize, physics: &dyn Physics, domain: &str) -> Result<String, Error> {
-        self.cap.products = u64::MAX;
+    /// The file that proves `action` to be a best one for agent i after `steps`, (own action, own observation), from the start of the game with the
+    /// belief `prior`. `domain`: the name of the physics in the problem file.
+    pub fn proof(&mut self, mut own: Own, prior: &Model, steps: &[(usize, u32)], action: usize, physics: &dyn Physics, domain: &str) -> Result<String, Error> {
+        (self.cap.products, self.batch.budget) = (u64::MAX, None);
+        self.batch.marks.clear();
+        let who = (prior.frame.agent, prior.frame.level);
         let (may, cast) = loop {
             let changes = self.changes.len();
-            let found = self.cast(t, prior, action)?;
+            let found = self.cast(&mut own, prior, steps, action)?;
             // While a set of actions still shrinks somewhere, what was looked at before it may be another state than the last one.
             if self.changes.len() == changes {
                 break found;
             }
         };
         let place = |agent: usize| physics.all_observations(agent).iter().enumerate().map(|(k, &o)| (o, k)).collect();
-        let mut w = Writer { observations: [place(0), place(1)], numbers: FxHashMap::default(), pieces: IndexSet::default(), points: Default::default() };
+        let observations = [place(0), place(1)];
+        let mut w = Writer { observations, numbers: FxHashMap::default(), pieces: IndexSet::default(), points: Default::default(), stories: FxHashMap::default() };
         w.numbers.extend(cast.iter().skip(1).flatten().zip(1..).map(|((&x, _), number)| (x, number)));
         let mut models = String::from("null");
         let priors = self.priors(prior)?;
@@ -91,16 +105,22 @@ impl Minds {
             _ = write!(models, ",\n{row}}}");
         }
         // Agent i's own models, from the start to the decision.
-        let (first, steps) = (cast.iter().skip(1).map(BTreeMap::len).sum::<usize>() + 1, &t.past.steps);
+        let first = cast.iter().skip(1).map(BTreeMap::len).sum::<usize>() + 1;
         for k in 0..=steps.len() {
-            _ = write!(models, ",\n{{\"agent\":{},\"level\":{}", t.agent, t.level);
+            _ = write!(models, ",\n{{\"agent\":{},\"level\":{}", who.0, who.1);
             if k == 0 {
                 _ = write!(models, ",\"prior\":{}", priors.first().map_or(0, |p| w.numbers[p]));
             }
             match steps.get(k) {
-                Some((a, o)) => _ = write!(models, ",\"next\":[[{a},{},{}]]", w.observations[t.agent][o], first + k + 1),
+                Some((a, o)) => _ = write!(models, ",\"next\":[[{a},{},{}]]", w.observations[who.0][o], first + k + 1),
                 None => {
-                    let root = self.pieces_of(&mut w, t);
+                    let root = match (&own, &self.batch.last) {
+                        (Own::Tree(t), _) => self.pieces_of(&mut w, t),
+                        (Own::Pass, last) => {
+                            let (root, g) = last.as_ref().expect("a proven decision");
+                            self.pieces_behind(&mut w, who, g, *root)
+                        }
+                    };
                     let may = if may.count_ones() == 1 { format!("\"may\":[{action}],") } else { String::new() };
                     _ = write!(models, ",{may}\"sure\":[{action}],\"trees\":[{root}]");
                 }
@@ -163,14 +183,23 @@ impl Minds {
     /// Everybody in the file: the models that agent i meets on the way to the decision and in its search, those in their beliefs, and so on
     /// down. Every search of which something is used goes on until its last state proves that. With the actions that may be best by the
     /// claim about agent i's own.
-    fn cast(&mut self, t: &mut Tree, prior: &Model, action: usize) -> Result<(u32, Cast), Error> {
-        let mut cast: Cast = vec![BTreeMap::new(); t.level];
-        let may = self.stand(t, Claim::Action(action))?;
-        for x in self.along(t, prior)?.into_iter().chain(met(t)) {
-            cast[t.level - 1].insert(x, true);
+    fn cast(&mut self, own: &mut Own, prior: &Model, steps: &[(usize, u32)], action: usize) -> Result<(u32, Cast), Error> {
+        let top = prior.frame.level;
+        let mut cast: Cast = vec![BTreeMap::new(); top];
+        let (may, searched) = match own {
+            Own::Tree(t) => (self.stand(t, Claim::Action(action))?, met(t)),
+            Own::Pass => {
+                let v = self.judged_last(prior.frame.agent);
+                assert!(v.certain >> action & 1 == 1, "the last pass proves another action");
+                let (root, g) = self.batch.last.as_ref().expect("a proven decision");
+                (v.possible, g.reached([*root]).into_iter().flat_map(|n| g.models(n)).collect())
+            }
+        };
+        for x in self.along(prior, steps)?.into_iter().chain(searched) {
+            cast[top - 1].insert(x, true);
         }
-        for level in (1..t.level).rev() {
-            let models: Vec<(u32, bool)> = cast[level].iter().map(|x| (*x.0, *x.1)).collect();
+        for level in (1..top).rev() {
+            let (models, mut roots): (Vec<(u32, bool)>, _) = (cast[level].iter().map(|x| (*x.0, *x.1)).collect(), Vec::new());
             for (x, used) in models {
                 let used = used && self.told(x);
                 if used {
@@ -188,6 +217,8 @@ impl Minds {
                     }
                     self.items[x as usize].kind = Kind::Tree(Some(own));
                     settled?;
+                } else if used {
+                    roots.push(self.batch.roots[&x]);
                 }
                 let belief = self.belief_of(x);
                 // Whoever acts has a belief after it, which rests on what the models in the belief before it do.
@@ -196,6 +227,8 @@ impl Minds {
                 belief.into_iter().for_each(|y| *cast[level - 1].entry(y).or_insert(false) |= acts);
                 searched.into_iter().for_each(|y| _ = cast[level - 1].insert(y, true));
             }
+            let g = &self.batch.graphs[level];
+            g.reached(roots).into_iter().flat_map(|n| g.models(n)).for_each(|y| _ = cast[level - 1].insert(y, true));
         }
         Ok((may, cast))
     }
@@ -205,7 +238,8 @@ impl Minds {
         let (may, sure) = (self.items[x as usize].possible, self.sure(x));
         let agent = self.items[x as usize].agent;
         match &mut self.items[x as usize].kind {
-            Kind::Random | Kind::Met(_) => unreachable!("nothing is told about this model"),
+            Kind::Random | Kind::Met(Met::Belief(_)) => unreachable!("nothing is told about this model"),
+            Kind::Met(Met::Mass { .. }) => self.stand_above(x),
             &mut Kind::Point { point, .. } => loop {
                 // The intervals in the shared graph only shrink. More has to be opened only where another model's solution has settled this one.
                 let (floor, side, counts) = (&mut self.floor[agent], &mut self.side[agent], &mut self.counts);
@@ -225,22 +259,22 @@ impl Minds {
     }
 
     /// The models in agent i's beliefs from the start of the game to the decision. Mass of a model that is not settled waits.
-    fn along(&mut self, t: &Tree, prior: &Model) -> Result<Vec<u32>, Error> {
+    fn along(&mut self, prior: &Model, steps: &[(usize, u32)]) -> Result<Vec<u32>, Error> {
         let mut now: Vec<(u32, u32)> = self.atoms_of(prior)?.into_iter().map(|(s, x, _)| (x, s)).collect();
         let mut met: Vec<u32> = now.iter().map(|x| x.0).collect();
-        for &(a, o) in &t.past.steps {
+        for &(a, o) in steps {
             let mut next = Vec::new();
             for (x, s) in now {
                 let (possible, level, done) = (self.items[x as usize].possible, self.items[x as usize].level, self.items[x as usize].done);
                 for b in bits(possible).filter(|_| done) {
-                    let event = self.side[t.agent].event(s, a, b);
+                    let event = self.side[prior.frame.agent].event(s, a, b);
                     for y in event.next.iter().filter(|y| y.own.iter().any(|z| z.0 == o)) {
                         if level == 0 {
                             next.push((x, y.to));
                             continue;
                         }
                         for &(q, _) in y.other.iter() {
-                            next.push((self.advance(x, b, q)?, y.to));
+                            next.push((if self.config.batch { self.follow_up(x, b, q)? } else { self.advance(x, b, q)? }, y.to));
                         }
                     }
                 }
@@ -257,7 +291,8 @@ impl Minds {
     fn plan_of(&self, w: &mut Writer, x: u32) -> u32 {
         let item = &self.items[x as usize];
         match &item.kind {
-            Kind::Random | Kind::Met(_) => unreachable!("nothing is told about this model"),
+            Kind::Random | Kind::Met(Met::Belief(_)) => unreachable!("nothing is told about this model"),
+            Kind::Met(Met::Mass { .. }) => self.pieces_behind(w, (item.agent, item.level), &self.batch.graphs[item.level], self.batch.roots[&x]),
             Kind::Point { point, .. } => self.pieces_below(w, item.agent, *point),
             Kind::Tree(tree) => self.pieces_of(w, tree.as_ref().expect("a model does not occur inside itself")),
         }
@@ -276,6 +311,29 @@ impl Minds {
         }
         let piece = w.pieces.insert_full(Piece { act, open }).0 as u32;
         w.points[agent].insert(point, piece);
+        piece
+    }
+
+    /// The plan from a history of the form by batches on.
+    fn pieces_behind(&self, w: &mut Writer, who: (usize, usize), g: &Graph, n: u32) -> u32 {
+        if let Some(&piece) = w.stories.get(&(who.1, n)) {
+            return piece;
+        }
+        let (page, mut open) = (g.page(n), Vec::new());
+        // Models that have been settled since the pass.
+        let mut wait: Vec<u32> = page.waits.iter().filter(|&&x| self.items[x as usize].done).map(|x| w.numbers[x]).collect();
+        wait.sort_unstable();
+        wait.dedup();
+        for (a, after, blind) in page.opened {
+            let mut next: Vec<(usize, u32)> = after.into_iter().map(|(o, kid)| (w.observations[who.0][&o], self.pieces_behind(w, who, g, kid))).collect();
+            // Where nothing is said the lower policy repeats the action.
+            let blind = blind.into_iter().filter(|x| x.1 != a);
+            next.extend(blind.map(|(o, act)| (w.observations[who.0][&o], w.pieces.insert_full(Piece { act, open: Vec::new() }).0 as u32)));
+            next.sort_unstable();
+            open.push((a, next, wait.clone()));
+        }
+        let piece = w.pieces.insert_full(Piece { act: page.act, open }).0 as u32;
+        w.stories.insert((who.1, n), piece);
         piece
     }
 

@@ -18,9 +18,9 @@
 //!   the row. Without a proven decision there is no file, and a line on the error stream says so.
 //! - `--sizes`: what the searches hold at the end, and the memory of the process then and at its largest.
 //! - `--batch`: the decision by whole models, in rounds (`batch.rs`). With it go `--settle`, `--settle-late`, `--every-level`, `--set`, `--no-share` and
-//!   `--shared`, and of the switches above all but `--proof` and `--sizes`. The search is given up as soon as its work reaches the budget or a cap, anywhere
-//!   inside a round, and what it returns then is the answer of the last pass. `--trace`: one line for the end of every round, with the
-//!   interval of each action's value and how the batch was chosen. `--widths`: the largest width of every model that was open in a round.
+//!   `--shared`, and of the switches above all but `--sizes`; `--proof` not with `--every-level`. The search is given up as soon as its work reaches the
+//!   budget or a cap, anywhere inside a round, and what it returns then is the answer of the last pass. `--trace`: one line for the end of every round,
+//!   with the interval of each action's value and how the batch was chosen. `--widths`: the largest width of every model that was open in a round.
 //! - `--known FILE`: the beliefs that must not be run; the command refuses them. Only `--registered` lifts this.
 //! - `--clock`: CPU seconds in the row and in the trace. Without it no clock is read.
 
@@ -33,6 +33,7 @@ use std::rc::Rc;
 use serde_json::{json, Map, Value as J};
 
 use super::batch::Standing;
+use super::proof::Own;
 use super::{bits, replayed, Cap, Config, Counts, Minds, Order, Tree, Verdict, LEVELS};
 use crate::belief::{self, Error, Model};
 use crate::exact::{self, Exact};
@@ -106,12 +107,15 @@ fn config(args: &Args) -> Result<Config, String> {
     if c.shared && !c.share {
         return Err("--shared needs the shared graph of level-1 beliefs".into());
     }
-    let others = ["top", "inside", "half", "own-first", "branch", "eager", "no-merge", "reuse", "proven", "single", "joint", "open-past", "sizes", "proof"];
+    let others = ["top", "inside", "half", "own-first", "branch", "eager", "no-merge", "reuse", "proven", "single", "joint", "open-past", "sizes"];
     if let Some(flag) = others.iter().find(|flag| c.batch && args.has(flag)) {
         return Err(format!("--{flag} does not go with --batch"));
     }
     if !c.batch && (c.every_level || c.settle_late || args.has("widths")) {
         return Err("--every-level, --settle-late and --widths need --batch".into());
+    }
+    if c.every_level && args.has("proof") {
+        return Err("--proof does not go with --every-level".into());
     }
     if [c.settle_first, c.settle_late, c.every_level].iter().filter(|&&x| x).count() > 1 {
         return Err("only one of --settle, --settle-late and --every-level".into());
@@ -404,7 +408,24 @@ fn in_batches(minds: &mut Minds, problem: &Problem, model: &Model, args: &Args, 
         });
         row.insert("marks".into(), marked.collect());
     }
+    if let Some(path) = args.get("proof") {
+        write_proof(minds, Own::Pass, problem, standing.filter(|_| row["proven"] == true).map(|s| s.leader), path)?;
+    }
     Ok(row)
+}
+
+/// `--proof`, when the row is complete: what follows is in none of its counts.
+fn write_proof(minds: &mut Minds, own: Own, problem: &Problem, proven: Option<usize>, path: &str) -> Result<(), String> {
+    let domain = problem.json["domain"].as_str().ok_or("a problem without a domain")?;
+    let text = match proven {
+        Some(action) => minds.proof(own, &exact::build(&problem.physics, problem.level), &problem.history, action, &*problem.physics, domain).map_err(|e| e.to_string()),
+        None => Err("the decision is not proven".to_string()),
+    };
+    match text {
+        Ok(text) => std::fs::write(path, text).map_err(|e| format!("{path}: {e}"))?,
+        Err(why) => eprintln!("no proof in {path}: {why}"),
+    }
+    Ok(())
 }
 
 /// One decision and its counts.
@@ -511,16 +532,7 @@ fn decision(minds: &mut Minds, problem: &Problem, model: &Model, args: &Args, bu
         row.insert("marks".into(), J::Array(marked));
     }
     if let Some(path) = args.get("proof") {
-        // The row is complete. What follows is in none of its counts.
-        let domain = problem.json["domain"].as_str().ok_or("a problem without a domain")?;
-        let text = match proven {
-            true => minds.proof(&mut tree, &exact::build(&problem.physics, problem.level), leader, &*problem.physics, domain).map_err(|e| e.to_string()),
-            false => Err("the decision is not proven".to_string()),
-        };
-        match text {
-            Ok(text) => std::fs::write(path, text).map_err(|e| format!("{path}: {e}"))?,
-            Err(why) => eprintln!("no proof in {path}: {why}"),
-        }
+        write_proof(minds, Own::Tree(&mut tree), problem, proven.then_some(leader), path)?;
     }
     Ok(row)
 }
