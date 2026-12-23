@@ -11,6 +11,8 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
+#[cfg(test)]
+use std::cmp::Reverse;
 use std::rc::Rc;
 
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -19,6 +21,10 @@ use super::super::tree::Onward;
 use super::super::{bits, by_model, distance, joined, mark_of, quantized, Atom, Error, Item, Mass, Minds, SAME};
 use super::Meets;
 use crate::num::{argmax, max};
+#[cfg(test)]
+use super::super::Kind;
+#[cfg(test)]
+use crate::num::min;
 
 /// What the tables say about a unit of mass at these states whose models may play the actions `possible`.
 pub(super) struct Unit {
@@ -55,6 +61,10 @@ pub(super) struct Story {
     pub r: usize,
     /// The number of the list of `by_law`, once it was asked for (`lists.rs`).
     list: Option<u32>,
+    /// `Config::threshold`: the open models with their parts of the whole mass, the most likely last, once they were asked for; and whether one of them has been
+    /// solved since the history was read.
+    shares: Option<Vec<(u32, f64)>>,
+    pub old: bool,
     /// Models that are not told apart here, since all of them are solved before their mass goes on.
     unsolved: Vec<u32>,
     pub atoms: Rc<[Atom]>,
@@ -89,6 +99,8 @@ pub struct Graph {
     pub(super) stories: Vec<Story>,
     /// By steps to go and mass.
     index: FxHashMap<(usize, u64), Vec<u32>>,
+    /// `Config::threshold`: by open model the histories where it stands.
+    left: FxHashMap<u32, Vec<u32>>,
     /// The pairs of a state and a model at histories with one step to go. None are counted with two steps in all: there the models after the first are
     /// made from this mass.
     last: usize,
@@ -186,6 +198,10 @@ impl Minds {
         let mut story = Story::new(r, self.side[agent].n, atoms);
         self.take_in(who, &mut story, came, meets);
         let n = g.stories.len() as u32;
+        if meets == Meets::Leave && self.config.threshold.is_some() {
+            let open: BTreeSet<u32> = story.open_models().collect();
+            open.into_iter().for_each(|x| g.left.entry(x).or_default().push(n));
+        }
         g.stories.push(story);
         g.index.entry(place).or_default().push(n);
         Ok(n)
@@ -221,7 +237,7 @@ impl Minds {
             }
         }
         for ((s, possible), models) in alone {
-            let unit = self.unit(who, r, possible, vec![(s, 1.0)]);
+            let unit = if meets == Meets::Leave { self.any_unit(who, r, s) } else { self.unit(who, r, possible, vec![(s, 1.0)]) };
             read += if models.len() > 1 { models.len() } else { 0 };
             cells.push(Cell { unit, mass: models.iter().map(|x| x.1).sum(), models, returns: Vec::new() });
         }
@@ -353,6 +369,24 @@ impl Minds {
         unit
     }
 
+    /// A unit of open mass at one state for which every action is possible. Before a search has its root the extremes stand in the tables.
+    fn any_unit(&mut self, who: (usize, usize), r: usize, s: u32) -> Rc<Unit> {
+        let ((agent, level), own, any) = (who, self.side[who.0].n, (1 << self.side[who.0].others) - 1);
+        if r == self.horizon {
+            return self.unit(who, r, any, vec![(s, 1.0)]);
+        }
+        if let Some(unit) = self.batch.any.get(&(agent, r, s)) {
+            return unit.clone();
+        }
+        let (least, most) = (self.side[agent].below(r, s).to_vec(), self.side[agent].above(r, s).to_vec());
+        // With one step to go it is seen once which of them are zero.
+        self.counts.reads[level] += if r == 1 { 2 * own as u64 } else { 0 };
+        let pays = (0..own).filter(|&a| r > 1 || least[a] != 0.0 || most[a] != 0.0).fold(0, |m, a| m | 1 << a);
+        let unit = Rc::new(Unit { least, most, mean: Vec::new(), pays, leads: Vec::new(), states: vec![(s, 1.0)], possible: any, up: Vec::new() });
+        self.batch.any.insert((agent, r, s), unit.clone());
+        unit
+    }
+
     /// The settled mass of a history goes on under own action `a`.
     pub(super) fn go_on_from(&mut self, g: &mut Graph, who: (usize, usize), n: u32, a: usize, meets: Meets) -> Result<(), Error> {
         self.allowed()?;
@@ -462,10 +496,32 @@ impl Minds {
             }
         }
         story.cells.retain(|cell| !cell.models.is_empty());
+        story.old = false;
         self.add_settled(who, &mut story, by_model(&joined(solved)));
         let own = story.table.len();
         self.add_up(who, &mut story, vec![(0.0, 0.0); own]);
         self.put_back(g, who.1, n, story);
+    }
+
+    /// The most likely one of the models that are open at a history and not solved, with its part of the whole mass there. A list that is put in order counts
+    /// one for each number in it, and one is compared each time.
+    pub(super) fn likeliest_at(&mut self, g: &mut Graph, level: usize, n: u32) -> Option<(u32, f64)> {
+        let story = &mut g.stories[n as usize];
+        if story.shares.is_none() {
+            let mut shares: Sums<u32> = Sums::default();
+            story.cells.iter().flat_map(|cell| &cell.models).for_each(|&(x, w)| shares.add(x, w));
+            self.counts.reads[level] += shares.added();
+            let mut all = shares.each();
+            self.counts.reads[level] += all.len() as u64;
+            all.sort_unstable_by(|p, q| p.1.partial_cmp(&q.1).unwrap().then(q.0.cmp(&p.0)));
+            story.shares = Some(all);
+        }
+        let shares = story.shares.as_mut().unwrap();
+        while shares.last().is_some_and(|x| self.items[x.0 as usize].done) {
+            shares.pop();
+        }
+        self.counts.reads[level] += 1;
+        shares.last().copied()
     }
 
     /// A history that was read again. Those before it are brought up to date.
@@ -668,6 +724,8 @@ impl Story {
         Story {
             r,
             list: None,
+            shares: None,
+            old: false,
             unsolved: Vec::new(),
             atoms,
             by_law: Vec::new(),
@@ -731,7 +789,13 @@ impl Graph {
     pub(super) fn new_round(&mut self) {
         self.stories.clear();
         self.index.clear();
+        self.left.clear();
         self.stale.clear();
+    }
+
+    /// A model that stood open is solved.
+    pub fn solved(&mut self, x: u32) {
+        self.left.remove(&x).into_iter().flatten().for_each(|n| self.stories[n as usize].old = true);
     }
 
     /// Between two searches: if more than `most` pairs of a state and a model stand at histories with one step to go, these histories are let go. Those
@@ -907,6 +971,86 @@ impl Minds {
         }
         known.insert((n, a, s, k), value);
         Ok(value)
+    }
+}
+
+#[cfg(test)]
+impl Minds {
+    /// `Config::threshold`, all passes of a decision (root, histories): the probability of every round; the models that it solves are at least so likely
+    /// where they stand, and of those that nothing has gone on from it leaves none open in its two plans that is; what is left was not looked at.
+    pub fn audit_likely(&self, (agent, level): (usize, usize), passes: &[(u32, &Graph)], part: f64) -> Result<(), String> {
+        const NEAR: f64 = 1e-12;
+        let shares = |g: &Graph, n: u32| {
+            let mut shares: BTreeMap<u32, f64> = BTreeMap::new();
+            g.stories[n as usize].atoms.iter().for_each(|x| *shares.entry(x.1).or_default() += x.2);
+            shares
+        };
+        let (ends, mut before, mut left) = (&self.batch.ends, 1.0, 1.0);
+        if ends.len() != passes.len() {
+            return Err(format!("{} passes and {} ends", passes.len(), ends.len()));
+        }
+        for (k, (&(root, g), (least, pair, unsolved))) in passes.iter().zip(ends).enumerate() {
+            let right = if k == 0 { 1.0 } else if left > 0.0 { min(before, left) / part } else { before };
+            if (least - right).abs() > NEAR {
+                return Err(format!("round {k} solves models from {least} on, and after {before} the largest that was left is {left}"));
+            }
+            // The largest weight that any plan can give a history, those with more steps to go first.
+            let mut order: Vec<u32> = (0..g.stories.len() as u32).collect();
+            order.sort_by_key(|&n| Reverse(g.stories[n as usize].r));
+            let mut most = vec![0.0; order.len()];
+            most[root as usize] = 1.0;
+            for &n in &order {
+                for &(kid, p) in g.stories[n as usize].kids.iter().flatten() {
+                    most[kid as usize] += most[n as usize] * self.gamma * p;
+                }
+            }
+            for &(_, x, n) in self.batch.solved_for.iter().filter(|x| x.0 == k) {
+                let likely = most[n as usize] * shares(g, n)[&x];
+                if likely < least - NEAR {
+                    return Err(format!("round {k} solves models from {least} on, and model {x} has at most {likely} at history {n}"));
+                }
+            }
+            // What the two plans leave open.
+            let mut plans: BTreeMap<(Reverse<usize>, u32), Vec<(usize, f64)>> = BTreeMap::new();
+            plans.insert((Reverse(g.stories[root as usize].r), root), pair.iter().flat_map(|&(x, b)| [(x, 1.0), (b, 1.0)]).collect());
+            (before, left) = (*least, 0.0);
+            while let Some(((_, n), from)) = plans.pop_first() {
+                let story = &g.stories[n as usize];
+                let (weight, shares) = (if n == root { 1.0 } else { from.iter().map(|x| x.1).sum() }, shares(g, n));
+                for x in story.open_models() {
+                    let likely = weight * shares[&x];
+                    if !unsolved[x as usize] && story.opened == 0 {
+                        return Err(format!("round {k} leaves model {x} open at history {n}, and it is solved"));
+                    }
+                    if unsolved[x as usize] && (story.opened == 0 || n == root) && likely >= least + NEAR {
+                        return Err(format!("round {k} solves models from {least} on and leaves model {x} with {likely} at history {n}"));
+                    }
+                    left = if unsolved[x as usize] { max(left, likely) } else { left };
+                }
+                for (a, weight) in from {
+                    for &(kid, p) in &story.kids[a] {
+                        let below = &g.stories[kid as usize];
+                        if below.value().1 > below.value().0 + self.even[agent] {
+                            plans.entry((Reverse(below.r), kid)).or_default().push((below.act_up, weight * self.gamma * p));
+                        }
+                    }
+                }
+            }
+            if k == 0 {
+                left = shares(g, root).into_iter().filter(|x| unsolved[x.0 as usize]).map(|x| x.1).fold(0.0, max);
+            }
+        }
+        for (x, item) in self.items.iter().enumerate().filter(|x| x.1.level + 1 == level && !x.1.done) {
+            let read = match item.kind {
+                Kind::Mind { seen, .. } => seen,
+                Kind::Met(_) => self.batch.roots.contains_key(&(x as u32)),
+                _ => true,
+            };
+            if read {
+                return Err(format!("model {x} is not solved and was looked at"));
+            }
+        }
+        Ok(())
     }
 }
 

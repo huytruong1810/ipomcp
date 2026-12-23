@@ -20,7 +20,7 @@
 //! - `--batch`: the decision by whole models, in rounds (`batch.rs`). With it go `--settle`, `--settle-late`, `--every-level`, `--set`, `--no-share` and
 //!   `--shared`, and of the switches above all but `--sizes`; `--proof` not with `--every-level`. `--last N`: models of level 1 are looked up and solved by
 //!   `LevelOne`, which works out the last N of their steps once for all of them (not with `--no-share` and `--shared`). `--share N` (for
-//!   `Config::part` = 1/N), `--paid`, `--on-the-way`, `--likeliest`: see `Config`. The search is given up as soon as its work reaches the budget or a cap,
+//!   `Config::part` = 1/N), `--paid`, `--on-the-way`, `--likeliest`, `--threshold N`: see `Config`. The search is given up as soon as its work reaches the budget or a cap,
 //!   anywhere inside a round, and what it returns then is the answer of the last pass. `--trace`: one line for the end of every round, with the interval
 //!   of each action's value, the models solved on the way, and how the batch was chosen. `--widths`: the largest width of every model that was open in a
 //!   round.
@@ -116,6 +116,12 @@ fn config(args: &Args) -> Result<Config, String> {
         }
         c.part = 1.0 / share as f64;
     }
+    if let Some(part) = numbers(args, "threshold")?.pop() {
+        if part < 2 {
+            return Err("--threshold N, by which a probability is divided from round to round, needs an N from 2 on".into());
+        }
+        c.threshold = Some(part as u32);
+    }
     if c.shared && !c.share {
         return Err("--shared needs the shared graph of level-1 beliefs".into());
     }
@@ -123,12 +129,15 @@ fn config(args: &Args) -> Result<Config, String> {
     if let Some(flag) = others.iter().find(|flag| c.batch && args.has(flag)) {
         return Err(format!("--{flag} does not go with --batch"));
     }
-    if !c.batch && (c.every_level || c.settle_late || c.last.is_some() || ["widths", "on-the-way", "paid", "share", "likeliest"].iter().any(|flag| args.has(flag))) {
-        return Err("--every-level, --settle-late, --last, --share, --paid, --on-the-way, --likeliest and --widths need --batch".into());
+    if !c.batch && (c.every_level || c.settle_late || c.last.is_some() || ["widths", "on-the-way", "paid", "share", "likeliest", "threshold"].iter().any(|flag| args.has(flag))) {
+        return Err("--every-level, --settle-late, --last, --share, --paid, --on-the-way, --likeliest, --threshold and --widths need --batch".into());
     }
-    let batches = ["settle", "settle-late", "every-level", "on-the-way", "paid", "share", "widths", "proof"];
-    if let Some(flag) = batches.iter().find(|flag| c.likeliest && args.has(flag)) {
-        return Err(format!("--{flag} does not go with --likeliest"));
+    let batches = ["settle", "settle-late", "every-level", "on-the-way", "paid", "share", "widths"];
+    if let Some(flag) = batches.iter().find(|flag| (c.likeliest || c.threshold.is_some()) && args.has(flag)) {
+        return Err(format!("--{flag} does not go with --likeliest and --threshold"));
+    }
+    if c.likeliest && c.threshold.is_some() {
+        return Err("only one of --likeliest and --threshold".into());
     }
     if c.last.is_some() && (c.shared || !c.share) {
         return Err("--last goes with none of --shared and --no-share".into());
@@ -335,7 +344,7 @@ fn search(problem: &Problem, start: &Start, args: &Args) -> Result<Map<String, J
     if config.batch {
         row.insert(
             "options".into(),
-            json!({"batch": true, "settle": config.settle_first, "settle_late": config.settle_late, "every_level": config.every_level, "last": config.last, "part": config.part, "paid": config.paid, "on_the_way": config.on_the_way, "likeliest": config.likeliest,
+            json!({"batch": true, "settle": config.settle_first, "settle_late": config.settle_late, "every_level": config.every_level, "last": config.last, "part": config.part, "paid": config.paid, "on_the_way": config.on_the_way, "likeliest": config.likeliest, "threshold": config.threshold,
                    "share": config.share, "shared": config.shared, "set": config.set}),
         );
     }
@@ -427,6 +436,9 @@ fn in_batches(minds: &mut Minds, problem: &Problem, model: &Model, args: &Args, 
             let mut line = state(&round.counts, round.made, Some(round.standing), round.clock);
             line.insert("values".into(), J::Object(round.values.iter().enumerate().map(|(a, v)| (physics.action_name(0, a).to_string(), json!([v.0, v.1]))).collect()));
             line.insert("on_the_way".into(), J::from(round.on_the_way));
+            if let Some(likely) = round.likely {
+                line.insert("threshold".into(), J::from(likely));
+            }
             if let Some(b) = &round.batch {
                 let batch = json!({"gap": b.gap, "room": b.room, "own": b.own, "open": b.open, "level": b.level, "narrowest": b.narrowest, "few": b.few, "solved": b.solved, "models": b.models});
                 line.insert("batch".into(), batch);

@@ -578,6 +578,11 @@ fn examine_batches(physics: &Rc<dyn Physics>, horizon: usize, case: &Case, confi
         let mut g = std::mem::take(&mut minds.batch.graphs[level]);
         minds.audit(&mut g, (other(level), level))?;
     }
+    if let Some(part) = config.threshold.filter(|_| decided.1 > 1) {
+        let passes: Vec<_> = passes.iter().filter(|x| x.0 == decided).map(|x| (x.1, &x.2)).collect();
+        minds.audit_likely(decided, &passes, part as f64)?;
+        return Ok(checks);
+    }
     if config.likeliest && decided.1 > 1 {
         let (_, root, g) = passes.iter().rfind(|x| x.0 == decided).ok_or("no pass")?;
         first_models(&minds, g.root(*root).1)?;
@@ -712,6 +717,9 @@ fn examine_all(domain: &str, level: usize, horizon: usize, steps: usize, seeds: 
             (Config { likeliest: true, last: Some((seed as usize + 2) % 4), ..batch.clone() }, false),
             (Config { likeliest: true, last: Some((seed as usize + 3) % 4), ..batch.clone() }, true),
             (Config { likeliest: true, set: seed % 3 == 2, ..batch.clone() }, seed % 2 == 1),
+            (Config { threshold: Some(2), last: Some((seed as usize + 1) % 4), ..batch.clone() }, false),
+            (Config { threshold: Some(4), last: Some(seed as usize % 4), ..batch.clone() }, true),
+            (Config { threshold: Some(2 + seed as u32 % 4), set: seed % 3 == 1, ..batch.clone() }, seed % 2 == 0),
             (Config { settle_first: true, set: seed % 3 == 0, ..batch.clone() }, seed % 2 == 0),
             (Config { settle_late: true, set: seed % 3 == 1, ..batch.clone() }, seed % 2 == 1),
             (Config { every_level: true, set: seed % 2 == 0, ..batch.clone() }, false),
@@ -722,8 +730,8 @@ fn examine_all(domain: &str, level: usize, horizon: usize, steps: usize, seeds: 
             (Config { settle_late: true, set: seed % 3 == 0, last: Some((seed as usize + 3) % 4), ..up.clone() }, seed % 2 == 0),
             (Config { every_level: true, set: seed % 2 == 1, ..up }, seed % 3 == 1),
         ];
-        // All but the first seven go through all combinations of what may change about the rounds.
-        for (j, (config, _)) in batches.iter_mut().enumerate().skip(7) {
+        // All but the first ten go through all combinations of what may change about the rounds.
+        for (j, (config, _)) in batches.iter_mut().enumerate().skip(10) {
             let k = seed as usize + 5 * j + steps + level;
             (config.on_the_way, config.paid, config.part) = (k % 2 == 1, k / 2 % 2 == 1, [0.5, 0.25, 0.125][k % 3]);
             config.hold = if k % 5 == 0 { 0 } else { config.hold };
@@ -1003,7 +1011,9 @@ fn a_proof_of_every_decision() {
             let control = [Config { settle_first: true, ..batch.clone() }, Config { settle_late: true, ..batch.clone() }];
             let up = (0..4).map(|last| Config { last: Some(last), settle_late: last == 3, ..batch.clone() }).collect::<Vec<_>>();
             let quick = Config { on_the_way: true, paid: true, part: 0.25, ..batch.clone() };
-            let batches = [batch.clone(), quick.clone(), Config { last: Some(1), ..quick }, Config { set: true, ..batch }].into_iter().chain(control).chain(up);
+            let likely = [Config { likeliest: true, ..batch.clone() }, Config { threshold: Some(2), ..batch.clone() }, Config { threshold: Some(4), set: true, ..batch.clone() }];
+            let likely = likely.into_iter().flat_map(|config| [Config { last: Some(1), ..config.clone() }, config]).collect::<Vec<_>>();
+            let batches = [batch.clone(), quick.clone(), Config { last: Some(1), ..quick }, Config { set: true, ..batch }].into_iter().chain(control).chain(up).chain(likely);
             for (seed, config) in (0..).zip(settings().into_iter().filter(|config| !config.joint)).chain((0..).zip(batches)) {
                 belief::reset();
                 let physics = physics_of(domain, seed);
@@ -1276,15 +1286,15 @@ fn a_cap_leaves_what_is_proven() {
             };
             // The form in rounds and its controls, from i's belief and from the start of the game.
             let in_rounds = |cap: Cap, settle: usize, from_start: bool| {
-                let last = if from_start == (seed % 2 == 0) { Some(settle) } else { None };
-                let config = Config { batch: true, record: true, settle_first: settle == 1, settle_late: settle == 2, likeliest: settle == 3, last, set: seed % 2 == 0, ..Config::default() };
+                let last = if from_start == (seed % 2 == 0) { Some(settle % 4) } else { None };
+                let config = Config { batch: true, record: true, settle_first: settle == 1, settle_late: settle == 2, likeliest: settle == 3, threshold: (settle == 4).then_some(2 + seed as u32), last, set: seed % 2 == 0, ..Config::default() };
                 let mut minds = Minds::new(&physics, horizon, GAMMA, config);
                 minds.cap = cap;
                 let result = if from_start { minds.decide_in_batches(&build(&physics, level), &case.history) } else { minds.decide_in_batches(&case.model, &[]) };
                 assert!(!matches!(result, Err(Error::Unsupported(_))), "{domain} seed {seed}: {result:?}");
                 (result.is_ok(), minds.batch.standing, minds.counts.work() + minds.made())
             };
-            for (settle, from_start) in (0..4).flat_map(|settle| [(settle, false), (settle, true)]) {
+            for (settle, from_start) in (0..5).flat_map(|settle| [(settle, false), (settle, true)]) {
                 let whole = in_rounds(Cap::NONE, settle, from_start);
                 assert!(whole.0 && whole.1.is_some_and(|s| s.loss == 0.0 && exact >> s.leader & 1 == 1));
                 let mut loss = f64::INFINITY;
@@ -1346,7 +1356,7 @@ fn marks_and_a_later_decision() {
             let json = serde_json::json!({"domain": domain, "level": 2, "horizon": horizon, "steps": steps, "seed": seed, "history": history, "digest": digest});
             let json = json.as_object().unwrap();
             // The belief is made here, so no list of known ones is needed.
-            for form in ["", "--batch", "--batch --from-start", "--batch --settle", "--batch --settle-late --set", "--batch --last 1", "--batch --last 2 --from-start", "--batch --last 0 --settle-late", "--batch --likeliest", "--batch --likeliest --last 1"] {
+            for form in ["", "--batch", "--batch --from-start", "--batch --settle", "--batch --settle-late --set", "--batch --last 1", "--batch --last 2 --from-start", "--batch --last 0 --settle-late", "--batch --likeliest", "--batch --likeliest --last 1", "--batch --threshold 2", "--batch --threshold 4 --last 1 --from-start"] {
                 let whole = run(json, &format!("--registered --again --trace --marks 0,50,1000,5000,20000,1000000000000 {form}"));
                 assert_eq!(whole["again"]["returned_action"], whole["returned_action"]);
                 assert_eq!(whole["again"]["table_products"], serde_json::json!([0, 0]));

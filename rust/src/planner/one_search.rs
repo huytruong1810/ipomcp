@@ -129,6 +129,11 @@ pub struct Config {
     /// them from round to round. The others are not looked at; their mass stays at the root, where it is bounded state by state with every action possible.
     /// What is met behind the root is solved as soon as its mass has to go on.
     pub likeliest: bool,
+    /// With `batch`, one rule for every depth in place of the batches: a round solves the models that stand at a history of its two plans with at least a
+    /// probability p, discounted as the values there are. The others are not looked at; their mass stays where it is and is bounded state by state with
+    /// every action possible. At first p is 1. From round to round it is divided by this number, and before that lowered to the largest such probability
+    /// of a model that is still open.
+    pub threshold: Option<u32>,
     /// With `batch`: so many pairs of a state and a model may stand at histories where models of level 2 and above have one step to go, before these
     /// histories are let go (`batch::Graph::let_go`).
     pub hold: usize,
@@ -177,6 +182,7 @@ impl Default for Config {
             paid: false,
             on_the_way: false,
             likeliest: false,
+            threshold: None,
             hold: 1 << 24,
             record: false,
             #[cfg(test)]

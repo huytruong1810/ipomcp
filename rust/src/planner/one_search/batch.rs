@@ -40,7 +40,7 @@ use crate::physics::Law;
 pub use alike::Told;
 use alike::Ways;
 pub use history::Graph;
-use history::{first_best, Cell, Story, Units};
+use history::{first_best, Cell, Story, Unit, Units};
 pub use lists::Lists;
 
 /// What is done about a model that a search meets.
@@ -63,12 +63,16 @@ pub struct State {
     pub graphs: [Graph; LEVELS],
     pub roots: FxHashMap<u32, u32>,
     units: Units,
+    /// The same for open mass at one state with every action possible, by agent, steps to go and state.
+    any: FxHashMap<(usize, usize, u32), Rc<Unit>>,
     ways: Ways,
     pub lists: Lists,
     /// The pass that proved the decision, and its root.
     pub last: Option<(u32, Graph)>,
     /// The level of the decision.
     top: usize,
+    /// `Config::threshold`: the probability from which on this round solves a model.
+    pub likely: Option<f64>,
     /// The products and the work behind agent i's belief, done before the decision itself began.
     pub past: (u64, u64),
     /// None before the decision has begun.
@@ -90,6 +94,12 @@ pub struct State {
     pub taken: Vec<[Vec<f64>; 2]>,
     #[cfg(test)]
     pub sizes: Vec<Size>,
+    /// For the checks of `Config::threshold`, by pass of the decision's search: the probability, the own actions with which the two plans begin if the pass
+    /// ends without a proof, and the models that are not solved at its end; and for every model that was solved the pass and the history.
+    #[cfg(test)]
+    pub ends: Vec<(f64, Option<(usize, usize)>, Vec<bool>)>,
+    #[cfg(test)]
+    pub solved_for: Vec<(usize, u32, u32)>,
     /// For the checks: how many of the most likely models were to be solved, the rounds until then, and how many of the new ones were solved already.
     #[cfg(test)]
     pub firsts: Vec<[usize; 3]>,
@@ -131,6 +141,8 @@ pub struct Round {
     pub clock: Option<f64>,
     /// By own action, the interval of its value in this pass.
     pub values: Vec<(f64, f64)>,
+    /// `Config::threshold`: the probability from which on it has solved models.
+    pub likely: Option<f64>,
     /// Models solved while the pass went through the plans.
     pub on_the_way: usize,
     /// None in the last round.
@@ -172,6 +184,14 @@ struct Run {
     /// Models solved in the rounds before this one, and on the way in this one.
     solved: usize,
     on_the_way: usize,
+    /// `Config::likeliest` and `Config::threshold`: the models of the belief at the decision with their probabilities, the most likely first, and how many of
+    /// them were to be solved so far; the largest probability of an open model behind the root in the two plans of the last pass.
+    order: Vec<(u32, f64)>,
+    many: usize,
+    behind: f64,
+    /// The own actions with which the two plans of the pass began.
+    #[cfg(test)]
+    pair: Option<(usize, usize)>,
     /// The least width that a batch has solved, or its level if it solved all that are as wide as that.
     least: Option<f64>,
     /// What had been counted when the round began.
@@ -230,6 +250,8 @@ impl Minds {
             Meets::Solve
         } else if self.config.settle_late || self.config.likeliest {
             Meets::Later
+        } else if self.config.threshold.is_some() {
+            Meets::Leave
         } else {
             Meets::Look
         }
@@ -270,7 +292,7 @@ impl Minds {
         if self.config.record {
             let values = story.lo.iter().copied().zip(story.up.iter().copied()).collect();
             let standing = self.batch.standing.expect("a pass has told something");
-            self.batch.rounds.push(Round { counts: self.counts.clone(), made: self.made(), standing, clock: self.batch.clock.map(|read| read()), values, on_the_way, batch });
+            self.batch.rounds.push(Round { counts: self.counts.clone(), made: self.made(), standing, clock: self.batch.clock.map(|read| read()), values, likely: self.batch.likely, on_the_way, batch });
         }
     }
 
@@ -280,16 +302,22 @@ impl Minds {
         // Models of level 0 have nothing to be looked up, a model inside has had its first look (`glance`), and where models are solved only when their
         // mass has to go on the first pass begins with this look.
         let mut first = who.1 == self.batch.top && who.1 > 1 && (self.config.likeliest || self.meets() != Meets::Later);
-        // `Config::likeliest`: the models of the belief, and how many of them have been solved.
-        let (order, mut many) = (if first && self.config.likeliest { self.by_probability(who.1, &atoms) } else { Vec::new() }, 0);
+        if first && (self.config.likeliest || self.config.threshold.is_some()) {
+            run.order = self.by_probability(who.1, &atoms);
+            self.batch.likely = self.config.threshold.map(|_| 1.0);
+        }
         loop {
             g.new_round();
             let start = self.counts.cost();
             #[cfg(test)]
             run.begun.clone_from(&self.counts);
-            let meets = if first { Meets::Later } else if order.is_empty() { self.meets() } else { Meets::Leave };
+            let meets = if first { Meets::Later } else if run.order.is_empty() { self.meets() } else { Meets::Leave };
             let root = self.story_of(&mut g, who, self.horizon, atoms.clone(), meets)?;
             let pass = if std::mem::take(&mut first) { self.first_look(&g, who, root, one) } else { self.pass(&mut g, who, root, one, &mut run)? };
+            #[cfg(test)]
+            if let Some(least) = self.batch.likely.filter(|_| who.1 == self.batch.top) {
+                self.batch.ends.push((least, run.pair.take(), self.items.iter().map(|x| !x.done).collect()));
+            }
             #[cfg(test)]
             self.batch.passes.push((who, root, g.clone()));
             match pass {
@@ -302,8 +330,10 @@ impl Minds {
                 Pass::Solve(wide, choice) => {
                     if let Some(choice) = choice {
                         self.solve_batch(who.1, wide, choice, self.counts.cost() - start, &mut run)?;
-                    } else if !order.is_empty() {
-                        self.solve_first(&g.stories[root as usize], &order, &mut many)?;
+                    } else if let Some(part) = self.config.threshold.filter(|_| !run.order.is_empty()) {
+                        self.solve_from(who.1, part as f64, &mut run)?;
+                    } else if !run.order.is_empty() {
+                        self.solve_first(&g.stories[root as usize], &mut run)?;
                     }
                 }
             }
@@ -342,7 +372,7 @@ impl Minds {
     }
 
     /// The models of a belief, the most likely first, and among equally likely ones the first that was met.
-    fn by_probability(&mut self, level: usize, atoms: &[Atom]) -> Vec<u32> {
+    fn by_probability(&mut self, level: usize, atoms: &[Atom]) -> Vec<(u32, f64)> {
         let mut read = 0;
         let mut all: Vec<(u32, f64)> = by_model(atoms).into_iter().map(|(x, states)| {
             read += if states.len() > 1 { states.len() as u64 } else { 0 };
@@ -351,29 +381,71 @@ impl Minds {
         self.counts.reads[level] += read;
         all.sort_unstable_by(|p, q| q.1.partial_cmp(&p.1).unwrap());
         all.chunk_by_mut(|p, q| p.1 - q.1 <= SAME).for_each(|same| same.sort_unstable_by_key(|x| x.0));
-        all.into_iter().map(|x| x.0).collect()
+        all
     }
 
     /// `Config::likeliest`: twice as many models as before are solved, the first ones in this order. If none of the new ones was open at the last root, a
     /// round would tell nothing new, and the number is doubled again.
-    fn solve_first(&mut self, last: &Story, order: &[u32], many: &mut usize) -> Result<(), Error> {
+    fn solve_first(&mut self, last: &Story, run: &mut Run) -> Result<(), Error> {
         let open: BTreeSet<u32> = last.not_settled().collect();
         let (mut new, mut solved) = (false, 0);
-        while !new && *many < order.len() {
-            let next = (2 * *many).clamp(1, order.len());
+        while !new && run.many < run.order.len() {
+            let next = (2 * run.many).clamp(1, run.order.len());
             #[cfg(test)]
-            self.batch.firsts.push([next, self.counts.rounds.iter().sum::<u64>() as usize, order[*many..next].iter().filter(|&&x| self.items[x as usize].done).count()]);
-            for &x in &order[*many..next] {
+            self.batch.firsts.push([next, self.counts.rounds.iter().sum::<u64>() as usize, run.order[run.many..next].iter().filter(|x| self.items[x.0 as usize].done).count()]);
+            for &(x, _) in &run.order[run.many..next] {
                 new |= open.contains(&x);
                 solved += !self.items[x as usize].done as usize;
                 self.solve(x)?;
             }
-            *many = next;
+            run.many = next;
         }
         if let Some(Round { batch: Some(batch), .. }) = self.batch.rounds.last_mut() {
-            (batch.few, batch.solved) = (*many, solved);
+            (batch.few, batch.solved) = (run.many, solved);
         }
         Ok(())
+    }
+
+    /// `Config::threshold`: the next probability, `1 / part` of the smaller of the last one and the largest one of a model that is still open in the two plans,
+    /// and the models of the belief at the decision that are at least so likely are solved. If all in the two plans are solved by now, it stays as it is.
+    fn solve_from(&mut self, level: usize, part: f64, run: &mut Run) -> Result<(), Error> {
+        let still = |x: &&(u32, f64)| !self.items[x.0 as usize].done;
+        let left = max(run.order[run.many..].iter().find(still).map_or(0.0, |x| x.1), run.behind);
+        let last = self.batch.likely.expect("a probability from the first look on");
+        let least = if left > 0.0 { min(last, left) / part } else { last };
+        let (before, mut solved) = (run.many, 0);
+        while let Some(&(x, _)) = run.order.get(run.many).filter(|x| x.1 >= least - SAME) {
+            solved += !self.items[x as usize].done as usize;
+            #[cfg(test)]
+            self.batch.solved_for.push((self.batch.ends.len(), x, 0));
+            self.solve(x)?;
+            run.many += 1;
+        }
+        // Each probability is compared once, and the first that is too small in every round.
+        self.counts.reads[level] += (run.many - before + 1) as u64;
+        self.batch.likely = Some(least);
+        if let Some(Round { batch: Some(batch), .. }) = self.batch.rounds.last_mut() {
+            (batch.few, batch.solved) = (run.many, solved);
+        }
+        Ok(())
+    }
+
+    /// `Config::threshold`: the models that stand open with at least this probability at a history of the two plans, where nothing has gone on yet, are
+    /// solved, and what is known there is read again, also where one was solved for another history. Whether anything was.
+    fn solve_likely(&mut self, g: &mut Graph, who: (usize, usize), at: &[(u32, usize, f64)], least: f64, run: &mut Run) -> Result<bool, Error> {
+        let waits: Vec<(u32, f64)> = at.iter().filter(|x| g.stories[x.0 as usize].opened == 0).map(|x| (x.0, x.2)).collect();
+        for &(n, weight) in &waits {
+            while let Some((x, _)) = self.likeliest_at(g, who.1, n).filter(|x| weight * x.1 >= least - SAME) {
+                #[cfg(test)]
+                self.batch.solved_for.push((self.batch.ends.len(), x, n));
+                self.solve(x)?;
+                run.on_the_way += 1;
+                g.solved(x);
+            }
+        }
+        let old: Vec<u32> = waits.into_iter().map(|x| x.0).filter(|&n| g.stories[n as usize].old).collect();
+        old.iter().for_each(|&n| self.read_again(g, who, n));
+        Ok(!old.is_empty())
     }
 
     /// Solves a model completely.
@@ -420,7 +492,7 @@ impl Minds {
         // guide the pass; before anything is claimed or a batch is chosen, `charge` puts what i's lower policy returns in their place. Only then do the
         // widths of the open models and i's own part add up to the whole of what is open. In the control no open model is behind an opened action.
         // With `Config::likeliest` open mass stays at the root alone, and there is none once all models there are solved.
-        let leaves = self.meets() == Meets::Look || (self.config.likeliest && !g.stories[root as usize].cells.is_empty());
+        let leaves = matches!(self.meets(), Meets::Look | Meets::Leave) || (self.config.likeliest && !g.stories[root as usize].cells.is_empty());
         let mut charged = !leaves;
         loop {
             self.bring(g, who);
@@ -455,6 +527,12 @@ impl Minds {
                 charged = false;
                 continue;
             }
+            if let Some(least) = self.batch.likely.filter(|_| top)
+                && self.solve_likely(g, who, &places, least, run)?
+            {
+                charged = false;
+                continue;
+            }
             let mine: f64 = waits.iter().map(|w| w.2).sum();
             // The open widths have to add up to the lead of the best action, or a round could solve models that no proof needs. The whole of what is
             // open is at least gap + room, one of the two is at least that lead, and so it is enough that i's own part exceeds neither.
@@ -471,11 +549,24 @@ impl Minds {
                 charged = true;
                 continue;
             }
-            if self.config.likeliest {
-                let story = &g.stories[root as usize];
-                let models = story.open_models().collect::<BTreeSet<_>>().len();
-                self.end_round(story, 0, Some(Batch { gap, room, own: mine, open, level: 0.0, narrowest: 0.0, few: 0, solved: 0, models }));
-                return if leaves { Ok(Pass::Solve(Vec::new(), None)) } else { Err(undecided()) };
+            if self.config.likeliest || self.config.threshold.is_some() {
+                let models: BTreeSet<u32> = places.iter().map(|x| x.0).chain([root]).flat_map(|n| g.stories[n as usize].open_models()).collect();
+                if models.is_empty() {
+                    if waits.is_empty() {
+                        return Err(undecided());
+                    }
+                    self.open_all(g, who, waits)?;
+                    charged = !leaves;
+                    continue;
+                }
+                if self.config.threshold.is_some() {
+                    run.behind = places.iter().fold(0.0, |most, &(n, _, weight)| max(most, self.likeliest_at(g, level, n).map_or(0.0, |x| weight * x.1)));
+                }
+                let batch = Batch { gap, room, own: mine, open, level: 0.0, narrowest: 0.0, few: 0, solved: 0, models: models.len() };
+                self.end_round(&g.stories[root as usize], run.on_the_way, Some(batch));
+                #[cfg(test)]
+                run.pair.replace((x, b));
+                return Ok(Pass::Solve(Vec::new(), None));
             }
             let open = self.ranked(g, who, root, (x, b), &places);
             if open.is_empty() {
