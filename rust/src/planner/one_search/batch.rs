@@ -466,18 +466,28 @@ impl Minds {
     /// The settled mass of a history goes on under own action `a`.
     fn go_on_from(&mut self, g: &mut Graph, (agent, level): (usize, usize), n: u32, a: usize, meets: Meets) -> Result<(), Error> {
         self.allowed()?;
-        let (mut flat, mut reward) = (Onward::default(), 0.0);
+        let (mut flat, mut reward, mut behind) = (Onward::default(), 0.0, Vec::<(u32, f64)>::new());
         let (settled, r) = (std::mem::take(&mut g.stories[n as usize].settled), g.stories[n as usize].r);
         for &(s, item, w) in &settled {
             let law = self.items[item as usize].possible;
             let q = 1.0 / law.count_ones() as f64;
             for k in bits(law) {
                 let event = self.side[agent].event(s, a, k);
-                self.counts.rows[level] += event.both;
+                self.counts.rows[level] += 1;
                 reward += w * q * event.reward;
                 for x in event.next.iter() {
+                    // The model's observations after which it is the same count as one: their probabilities are added up first.
+                    behind.clear();
                     for &(o_other, p_other) in x.other.iter() {
                         let next = self.follow_up(item, k, o_other)?;
+                        match behind.iter_mut().find(|y| y.0 == next && x.own.len() > 1) {
+                            Some(y) => y.1 += p_other,
+                            None => behind.push((next, p_other)),
+                        }
+                    }
+                    let added = if behind.len() < x.other.len() { x.other.len() } else { 0 };
+                    self.counts.rows[level] += (added + x.own.len() * behind.len()) as u64;
+                    for &(next, p_other) in &behind {
                         x.own.iter().for_each(|&(o, p)| flat.add(o, next, x.to, w * q * x.p * p * p_other));
                     }
                 }
