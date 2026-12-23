@@ -36,12 +36,14 @@ use crate::physics::Physics;
 use crate::run::{greedy_policy, GAMMA};
 
 mod command;
+mod depths;
 mod minds;
 mod published;
 #[cfg(test)]
 mod tests;
 
 pub use command::main;
+pub use depths::{decide as decide_depths, Way};
 use minds::{bits, same, sum, After, Atom, Id, Level, Mind, Run, Scratch, Steps, Sums, MOST, NONE};
 use published::Published;
 
@@ -352,6 +354,13 @@ pub struct Engine {
     work: Vec<Work>,
     /// By level the models met and what is known about them, and first bounds and exact values by model and steps to go. Nothing of it outlives a decision.
     levels: Vec<Level>,
+    /// For a belief over all levels of the other agent (`depths.rs`): agents and levels have places of their own in `levels`, and this is by place the one
+    /// of the models inside. The last place, that of agent i's own beliefs, holds models of all levels. In every place number 0 acts at random.
+    inner: Option<Box<[usize]>>,
+    /// There: how often a model saw what it holds impossible. It acts at random from then on.
+    refuted: u64,
+    /// There: agent i's own search drops an action only when `depths.rs` says so.
+    held: bool,
     starts: Vec<FxHashMap<(u32, u32), Rc<Start>>>,
     values: Vec<FxHashMap<(u32, u32), [f64; MOST]>>,
     /// By agent the laws of the physics in lists.
@@ -406,6 +415,9 @@ impl Engine {
             reading: 0,
             work: vec![Work::default(); level + 1],
             levels: Self::levels(&physics, level),
+            inner: None,
+            refuted: 0,
+            held: false,
             starts: vec![FxHashMap::default(); level + 1],
             values: vec![FxHashMap::default(); level + 1],
             steps: Self::steps(&physics, level),
@@ -487,6 +499,25 @@ impl Engine {
         self.levels[m.level].agent
     }
 
+    /// The model of an atom in a belief of this level.
+    fn inside(&self, level: usize, other: u32) -> Id {
+        match &self.inner {
+            None => Id { level: level - 1, k: other },
+            Some(inner) if inner[level] != depths::ALL => Id { level: inner[level], k: other },
+            Some(_) => depths::unpack(other),
+        }
+    }
+
+    /// How an atom in a belief of this level names a model.
+    fn outside(&self, level: usize, m: Id) -> u32 {
+        if self.inner.as_ref().is_some_and(|inner| inner[level] == depths::ALL) { depths::pack(m) } else { m.k }
+    }
+
+    /// Whether a model is at level 0.
+    fn random(&self, m: Id) -> bool {
+        if self.inner.is_some() { m.k == 0 } else { m.level == 0 }
+    }
+
     /// The number of a model that comes from elsewhere, with all models inside, and whether it is another belief than the one given. With
     /// `Rules::merge` it is the first one met that is the same up to rounding. `done`: the numbers of those that came before.
     fn enter(&mut self, m: &Rc<Model>, done: &mut FxHashMap<u32, (u32, bool)>) -> Result<(Id, bool), Error> {
@@ -534,7 +565,9 @@ impl Engine {
     fn keep(&mut self, level: usize, x: &Scratch, _o: u32, _as_exact: bool) -> u32 {
         let k = self.levels[level].one(&x.atoms, self.rules.merge);
         #[cfg(test)]
-        self.compare(level, k, x, _o, _as_exact);
+        if self.inner.is_none() {
+            self.compare(level, k, x, _o, _as_exact);
+        }
         k
     }
 
@@ -568,12 +601,12 @@ impl Engine {
         let (me, atoms) = (self.agent(m), self.mind(m).atoms.clone());
         // First what the other agent does: finding it out may need the same room.
         for atom in atoms.iter() {
-            self.law(Id { level: m.level - 1, k: atom.other })?;
+            self.law(self.inside(m.level, atom.other))?;
         }
         self.terms.clear();
         let mut rows = 0;
         for atom in atoms.iter() {
-            let law = self.levels[m.level - 1].minds[atom.other as usize].law;
+            let law = self.mind(self.inside(m.level, atom.other)).law;
             rows += law.count_ones() as u64;
             let weight = atom.mass * share(law);
             for b in bits(law) {
@@ -597,7 +630,7 @@ impl Engine {
         x.clear(0);
         let mut rows = 0;
         for atom in atoms.iter() {
-            let law = self.law(Id { level: level - 1, k: atom.other })?;
+            let law = self.law(self.inside(level, atom.other))?;
             for b in bits(law) {
                 let weight = atom.mass * share(law);
                 for step in self.steps[me].after(atom.state, a, b).range() {
@@ -637,8 +670,8 @@ impl Engine {
         x.clear(atoms.len());
         let mut rows = 0;
         for atom in atoms.iter() {
-            let other = Id { level: level - 1, k: atom.other };
-            let law = self.law(other)?;
+            let other = self.inside(level, atom.other);
+            let (law, random) = (self.law(other)?, self.random(other));
             for b in bits(law) {
                 let weight = atom.mass * share(law);
                 let mut list = Run::NONE;
@@ -653,9 +686,9 @@ impl Engine {
                         }
                     }
                     let (from, mut most) = (x.parts(), 0.0);
-                    if level == 1 {
+                    if random {
                         most = 1.0;
-                        x.part(step.to, 0, 1.0);
+                        x.part(step.to, atom.other, 1.0);
                     } else {
                         if lists && !list.known() && step.other.len() > 0 {
                             list = self.open(other, b, MODEL)?;
@@ -664,17 +697,24 @@ impl Engine {
                         for k in step.other.range() {
                             let (seen, p) = self.steps[me].seen[k];
                             let next = if lists {
-                                self.levels[level - 1].find(list, seen, &mut near).ok_or_else(|| self.impossible(other, b, seen))?
+                                self.levels[other.level].find(list, seen, &mut near).ok_or_else(|| self.impossible(other, b, seen))
                             } else {
-                                self.successor(other, b, seen, MODEL)?
+                                self.successor(other, b, seen, MODEL)
                             };
-                            x.part(step.to, next, p);
+                            let next = match next {
+                                Err(Error::Unsupported(_)) if self.inner.is_some() => {
+                                    self.refuted += 1;
+                                    0
+                                }
+                                next => next?,
+                            };
+                            x.part(step.to, self.outside(level, Id { level: other.level, k: next }), p);
                             most = max(most, p);
                         }
                     }
                     x.unit(weight * step.p, most, from, step.own);
                     if let Some(o) = only {
-                        rows += if level == 1 { 0 } else { x.parts() - from } as u64;
+                        rows += if random { 0 } else { x.parts() - from } as u64;
                         x.follows(o, likelihood);
                     }
                 }
@@ -757,10 +797,11 @@ impl Engine {
         if m.level < 2 || std::mem::replace(&mut self.mind_mut(m).noted, true) {
             return;
         }
-        let (below, levels) = self.levels.split_at_mut(m.level);
-        for atom in levels[0].minds[m.k as usize].atoms.iter() {
-            let met = &mut below[m.level - 1].minds[atom.other as usize].met;
-            self.work[m.level - 1].met += !std::mem::replace(met, true) as u64;
+        for atom in self.mind(m).atoms.clone().iter() {
+            let other = self.inside(m.level, atom.other);
+            if self.inner.is_none() || !self.random(other) {
+                self.work[other.level].met += !std::mem::replace(&mut self.mind_mut(other).met, true) as u64;
+            }
         }
     }
 
@@ -799,12 +840,17 @@ impl Engine {
     /// For every own action the bounds that the tables give a mass with `r` steps to go: of the best sequence that begins with it, or of repeating it,
     /// and of everything that it can begin. `known`: the other agent is at level 0, so that its law is known.
     fn by_tables(&mut self, level: usize, r: usize, known: bool, mass: &[(u32, f64)]) -> Result<Bounds, Error> {
+        self.by_tables_of(level, r, known, mass, &[])
+    }
+
+    /// The same for a mass of which the part `random` belongs to level 0; no other part is there if `known` is true.
+    fn by_tables_of(&mut self, level: usize, r: usize, known: bool, mass: &[(u32, f64)], random: &[(u32, f64)]) -> Result<Bounds, Error> {
         let (agent, n, gamma) = (self.levels[level].agent, self.levels[level].n, self.gamma);
-        let alone = mass.len() == 1;
+        let alone = mass.len() + random.len() == 1;
         let mut lines = std::mem::take(&mut self.lines);
         lines.clear();
         let mut back = 0.0;
-        for &(s, w) in mass {
+        for ((s, w), known) in mass.iter().map(|&x| (x, known)).chain(random.iter().map(|&x| (x, true))) {
             let (side, published) = (&mut self.side[agent], &mut self.published[agent]);
             let (low, high) = if self.rules.habits {
                 let f = &mut self.base.frontier[agent];
@@ -884,9 +930,22 @@ impl Engine {
             return Ok(x.clone());
         }
         let (agent, level, n, atoms) = (self.agent(m), m.level, self.levels[m.level].n, self.mind(m).atoms.clone());
-        let known = level == 1;
+        let known = match self.inner {
+            None => level == 1,
+            Some(_) => atoms.iter().all(|x| self.random(self.inside(level, x.other))),
+        };
         let mut sums = std::mem::take(&mut self.sums);
-        let start = if !self.rules.modeled_step {
+        let start = if self.inner.is_some() && !known {
+            // Level 0's part and all others.
+            assert!(!self.rules.modeled_step, "a rule that is not there for a belief over all levels");
+            let mut parts = [Mass::new(), Mass::new()];
+            for (random, part) in parts.iter_mut().enumerate() {
+                sums.clear(atoms.len());
+                atoms.iter().filter(|x| self.random(self.inside(level, x.other)) == (random == 1)).for_each(|x| sums.add(x.state as u64, x.mass));
+                sums.each(|state, w| part.push((state as u32, w)));
+            }
+            Start { q: self.by_tables_of(level, r, false, &parts[0], &parts[1])?, branches: vec![] }
+        } else if !self.rules.modeled_step {
             // Tables from the first step on: j's models are not asked for anything.
             let mut mass: Mass = Vec::with_capacity(atoms.len());
             if known {
@@ -1052,11 +1111,16 @@ impl Engine {
     fn drop(&self, plan: &Plan, h: &mut History) -> Result<(f64, f64), Error> {
         let q = &h.q[..plan.n];
         let values = ends(q);
-        if self.rules.drop {
+        if self.rules.drop && !self.waits(h) {
             self.reread(h.model.level, 2 * plan.n);
             h.dropped |= every(plan.n) & !plausible(q, values, plan.rounding)?;
         }
         Ok(values)
+    }
+
+    /// Whether this is the root of agent i's own search and nothing may be dropped there by the bounds alone.
+    fn waits(&self, h: &History) -> bool {
+        self.held && h.r == self.horizon && h.model.level + 1 == self.levels.len()
     }
 
     /// The history's two values, `values` being those of its actions; it is solved once they are equal, up to the planner's epsilon.
@@ -1072,7 +1136,11 @@ impl Engine {
         if self.rules.merge {
             let root = h.r == self.horizon;
             h.end = root && self.asked(plan, h, whole_set)?;
-            if !if root { h.end } else { h.solved } {
+            if self.waits(h) {
+                // Where to go on, or nowhere if every action that is left is closed.
+                self.read(h.model.level, 2 * plan.n);
+                h.choice = depths::next(plan, h);
+            } else if !if root { h.end } else { h.solved } {
                 h.choice = self.choose(h, root)? as u8;
             }
         }

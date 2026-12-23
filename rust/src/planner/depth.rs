@@ -12,15 +12,16 @@ use rustc_hash::FxHashMap;
 use serde_json::{json, Map, Value as J};
 
 use super::made::Known;
+use super::bb;
 use super::one_search::{decide_depths, Cap, Way};
 use super::variants;
 use crate::belief::{self, Belief, Error, Model};
 use crate::domains::{pe_goals, pe_walls, PursuitEvasion, PE_BLOCKED, PE_CHASER_STARTS, PE_HEIGHT, PE_WIDTH};
-use crate::exact::{Exact, REFERENCE_BRANCHES};
+use crate::exact::{Exact, REFERENCE_BRANCHES, TIE_TOLERANCE};
 use crate::num::{fsum, max};
 use crate::physics::{Physics, Tables};
 use crate::rng::PyRandom;
-use crate::run::{Args, GAMMA};
+use crate::run::{greedy_policy, Args, GAMMA};
 
 // ---------------------------------------------------------------- how deep the other agent thinks
 
@@ -135,7 +136,8 @@ impl Nest {
         }
         let belief = (level > 0).then(|| {
             let rows: Vec<_> = self.start.belief(agent, view).into_iter().map(|(s, other, p)| (s, self.mind(1 - agent, level - 1, other), p)).collect();
-            belief::from_rows(rows).expect("a belief at the start")
+            // `Start::belief` has scaled it already.
+            belief::belief_of(rows)
         });
         let model = belief::model(&belief::frame(agent, level, &self.physics), belief);
         self.made.insert((agent, level, view), model.clone());
@@ -266,7 +268,8 @@ pub fn make(domain: &str, horizon: usize, steps: usize, seed: u64) -> Result<Opt
         let private = draw(&physics.observe(state, joint, 1));
         problem.history.push((joint[0], own));
         if other.frame.level > 0 {
-            other = belief::advance(&mut bank, &other, b, private, Some(false)).map_err(failed)?;
+            // Agent i need not act as the other agent expects it to.
+            other = belief::after(&mut bank, &other, b, private, Some(false)).map_err(failed)?;
         }
     }
     problem.played = Some(level);
@@ -283,13 +286,16 @@ pub struct Judge<'a> {
     /// By level of the other agent, as far as asked for: agent i's belief after its own steps if the other agent is at this level for sure, and the
     /// probability of what it has seen; None if this level cannot lead to it.
     after: Vec<Option<(Rc<Belief>, f64)>>,
+    /// The first one acts at random.
+    replies: Vec<Reply>,
 }
 
 impl<'a> Judge<'a> {
     pub fn new(problem: &'a Problem) -> Judge<'a> {
         let mut bank = Exact::new(problem.physics.clone(), problem.horizon, GAMMA, REFERENCE_BRANCHES, usize::MAX);
         bank.filter.refuted = true;
-        Judge { bank, problem, nest: Nest::new(&problem.physics, &problem.start), after: Vec::new() }
+        let random = Reply { atoms: Vec::new(), best: Some((0..problem.physics.n_actions(1)).map(|b| (b, 1.0 / problem.physics.n_actions(1) as f64)).collect()), next: FxHashMap::default() };
+        Judge { bank, problem, nest: Nest::new(&problem.physics, &problem.start), after: Vec::new(), replies: vec![random] }
     }
 
     fn own(&self, belief: Rc<Belief>) -> Rc<Model> {
@@ -299,7 +305,7 @@ impl<'a> Judge<'a> {
     /// Agent i's belief at the start if the other agent is at this level for sure.
     fn at_start(&mut self, level: usize) -> Rc<Belief> {
         let rows: Vec<_> = self.problem.start.belief(0, self.problem.view).into_iter().map(|(s, view, p)| (s, self.nest.mind(1, level, view), p)).collect();
-        belief::from_rows(rows).expect("a belief at the start")
+        belief::belief_of(rows)
     }
 
     pub fn after(&mut self, level: usize) -> Result<Option<(Rc<Belief>, f64)>, Error> {
@@ -391,6 +397,172 @@ impl<'a> Judge<'a> {
     }
 }
 
+// ---------------------------------------------------------------- any behavior in place of the levels that were not opened
+
+/// What stands for all the levels that were not opened.
+#[derive(Clone, Debug)]
+pub enum Filling {
+    /// The minds at this level.
+    Level(usize),
+    /// A policy drawn by this number: its action depends on what it sees at the start and on every own action and observation since.
+    Drawn(u64),
+    /// A mind that plans like all others, but takes agent i for the policy drawn by this number.
+    Reply(u64),
+}
+
+/// The other agent in a belief that is filled up: a mind, or a drawn policy with all that it knows as one number, or a mind with a belief over the states and
+/// a drawn policy, by its place in `Judge::replies`; without an entry there it acts at random.
+#[derive(Clone)]
+enum Other {
+    Mind(Rc<Model>),
+    Drawn(u64),
+    Reply(usize),
+}
+
+type Atoms = Vec<(u32, Other, f64)>;
+
+/// A mind that holds the other agent for a drawn policy: its belief, its best actions once they are known, and its places after (action, observation).
+pub struct Reply {
+    atoms: Atoms,
+    best: Option<Vec<(usize, f64)>>,
+    next: FxHashMap<usize, FxHashMap<u32, usize>>,
+}
+
+fn mixed(x: u64, y: u64) -> u64 {
+    let mut x = x.rotate_left(17) ^ y.wrapping_add(0x9e37_79b9_7f4a_7c15).wrapping_mul(0xff51_afd7_ed55_8ccd);
+    x = (x ^ (x >> 33)).wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+    x ^ (x >> 29)
+}
+
+impl Judge<'_> {
+    /// The values of agent i's moves times the probability of what it has seen, by an evaluation of its own that shares nothing with the exact solver but
+    /// the minds of the other agent: every level below `next(view)` is what it is, all deeper ones together do what `filling` says.
+    pub fn filled(&mut self, prior: &Prior, next: &dyn Fn(u32) -> Option<usize>, filling: &Filling) -> Result<Vec<f64>, Error> {
+        let mut atoms: Atoms = Vec::new();
+        for (s, view, p) in self.problem.start.belief(0, self.problem.view) {
+            let open = next(view);
+            for level in (0..open.unwrap_or(WRITTEN)).filter(|&level| prior.weight(level) > 0.0) {
+                atoms.push((s, Other::Mind(self.nest.mind(1, level, view)), p * prior.weight(level)));
+            }
+            if let Some(open) = open {
+                let rest = match *filling {
+                    Filling::Level(level) => Other::Mind(self.nest.mind(1, level, view)),
+                    Filling::Drawn(number) => Other::Drawn(mixed(number, view as u64)),
+                    Filling::Reply(number) => {
+                        let believed = self.problem.start.belief(1, view).into_iter().map(|(s, own, p)| (s, Other::Drawn(mixed(number, own as u64)), p));
+                        self.replies.push(Reply { atoms: believed.collect(), best: None, next: FxHashMap::default() });
+                        let (new, known) = (self.replies.len() - 1, atoms.iter().find(|x| matches!(x.1, Other::Reply(_)) && self.problem.start.seen[1][self.place(x.0)] == view));
+                        // One mind for each view.
+                        match known {
+                            Some((_, reply, _)) => reply.clone(),
+                            None => Other::Reply(new),
+                        }
+                    }
+                };
+                atoms.push((s, rest, p * prior.from(open)));
+            }
+        }
+        for &(a, o) in &self.problem.history {
+            atoms = self.step(0, &atoms, a, true)?.1.remove(&o).unwrap_or_default();
+        }
+        self.play(0, &atoms, self.problem.horizon)
+    }
+
+    /// The place of a state in the common belief.
+    fn place(&self, state: u32) -> usize {
+        self.problem.start.states.iter().position(|x| x.0 == state).expect("a state of the start")
+    }
+
+    /// The values of the moves of agent `me`.
+    fn play(&mut self, me: usize, atoms: &Atoms, r: usize) -> Result<Vec<f64>, Error> {
+        let mut q = Vec::new();
+        for a in 0..self.problem.physics.n_actions(me) {
+            let (reward, after) = self.step(me, atoms, a, r > 1)?;
+            let mut later = Vec::new();
+            for atoms in after.into_values() {
+                later.push(self.play(me, &atoms, r - 1)?.into_iter().fold(f64::NEG_INFINITY, max));
+            }
+            q.push(reward + GAMMA * fsum(later));
+        }
+        Ok(q)
+    }
+
+    fn best_reply(&mut self, k: usize) -> Result<Vec<(usize, f64)>, Error> {
+        if self.replies[k].best.is_none() {
+            let atoms = self.replies[k].atoms.clone();
+            let q = self.play(1, &atoms, self.problem.horizon)?;
+            // The rule for ties of the exact solver.
+            let best = greedy_policy(&q.into_iter().enumerate().collect::<Vec<_>>(), TIE_TOLERANCE);
+            self.replies[k].best = Some(best);
+        }
+        Ok(self.replies[k].best.clone().unwrap())
+    }
+
+    /// The same mind after its own action and observation; at random if it holds the observation impossible.
+    fn replied(&mut self, k: usize, b: usize, z: u32) -> Result<usize, Error> {
+        if k == 0 {
+            return Ok(0);
+        }
+        if !self.replies[k].next.contains_key(&b) {
+            let atoms = self.replies[k].atoms.clone();
+            let mut after = FxHashMap::default();
+            for (z, mut atoms) in self.step(1, &atoms, b, true)?.1 {
+                let total = fsum(atoms.iter().map(|x| x.2));
+                atoms.iter_mut().for_each(|x| x.2 /= total);
+                self.replies.push(Reply { atoms, best: None, next: FxHashMap::default() });
+                after.insert(z, self.replies.len() - 1);
+            }
+            self.replies[k].next.insert(b, after);
+        }
+        Ok(self.replies[k].next[&b].get(&z).copied().unwrap_or(0))
+    }
+
+    /// The expected reward of `a` for agent `me`, and by its observation what may then be.
+    fn step(&mut self, me: usize, atoms: &Atoms, a: usize, on: bool) -> Result<(f64, std::collections::BTreeMap<u32, Atoms>), Error> {
+        let physics = self.problem.physics.clone();
+        let joint = |a: usize, b: usize| if me == 0 { [a, b] } else { [b, a] };
+        let (mut rewards, mut after) = (Vec::new(), std::collections::BTreeMap::<u32, (FxHashMap<(u32, u8, u64), usize>, Atoms)>::new());
+        for (s, other, w) in atoms {
+            let law = match other {
+                Other::Mind(mind) => belief::action_distribution(&mut self.bank, mind)?.to_vec(),
+                Other::Drawn(knows) => vec![(mixed(*knows, 1) as usize % physics.n_actions(1 - me), 1.0)],
+                Other::Reply(k) => self.best_reply(*k)?,
+            };
+            for (b, p) in law {
+                for t in physics.transition(*s, joint(a, b)).iter().filter(|t| t.p > 0.0) {
+                    rewards.push(w * p * t.p * t.r[me]);
+                    if !on || physics.terminal(t.to) {
+                        continue;
+                    }
+                    for &(z, q) in physics.observe(t.to, joint(a, b), 1 - me).iter().filter(|x| x.1 > 0.0) {
+                        let next = match other {
+                            Other::Mind(mind) if mind.frame.level == 0 => other.clone(),
+                            Other::Mind(mind) => Other::Mind(belief::after(&mut self.bank, mind, b, z, Some(false))?),
+                            Other::Drawn(knows) => Other::Drawn(mixed(mixed(*knows, 2 + b as u64), z as u64)),
+                            Other::Reply(k) => Other::Reply(self.replied(*k, b, z)?),
+                        };
+                        let key = match &next {
+                            Other::Mind(mind) => (t.to, 0, mind.cid as u64),
+                            Other::Drawn(knows) => (t.to, 1, *knows),
+                            Other::Reply(k) => (t.to, 2, *k as u64),
+                        };
+                        for &(o, l) in physics.observe(t.to, joint(a, b), me).iter().filter(|x| x.1 > 0.0) {
+                            let (places, atoms) = after.entry(o).or_default();
+                            let new = atoms.len();
+                            let place = *places.entry(key).or_insert(new);
+                            if place == new {
+                                atoms.push((t.to, next.clone(), 0.0));
+                            }
+                            atoms[place].2 += w * p * t.p * q * l;
+                        }
+                    }
+                }
+            }
+        }
+        Ok((fsum(rewards), after.into_iter().map(|(o, x)| (o, x.1)).collect()))
+    }
+}
+
 /// The behaviors met so far.
 #[derive(Default)]
 pub struct Behaviors {
@@ -455,9 +627,6 @@ fn exact_row(problem: &Problem, priors: &[Prior], deepest: usize) -> Result<Map<
     }
     row.insert("seen_by_level".into(), J::from(seen.iter().map(|x| J::from(*x)).collect::<Vec<_>>()));
     row.insert("values_by_level".into(), J::from(alone.into_iter().map(J::from).collect::<Vec<_>>()));
-    row.insert("most_likely".into(), J::from(most_likely(problem)));
-    let (low, high) = physics.reward_bounds(0);
-    row.insert("range_of_returns".into(), J::from((0..problem.horizon).fold(0.0, |x, _| 1.0 + GAMMA * x) * (high - low)));
     let mut mixed = Map::new();
     for prior in priors {
         let mut by_level = Vec::new();
@@ -507,7 +676,9 @@ pub fn main(argv: &[String]) -> Result<(), String> {
         let seeds = args.get("seeds").ok_or("--seeds is required")?;
         let (first, last) = seeds.split_once('-').and_then(|x| Some((x.0.parse::<u64>().ok()?, x.1.parse::<u64>().ok()?))).ok_or("--seeds is FIRST-LAST")?;
         let priors = args.str_or("priors", "poisson-1.5").split(',').map(Prior::named).collect::<Result<Vec<_>, _>>()?;
-        let ways = args.get("ways").map_or(Ok(Vec::new()), |text| text.split(',').map(|name| Way::named(name).map(|way| (name, way))).collect::<Result<Vec<_>, _>>())?;
+        // A way of our search, else one of the search of 2017 or of enumeration.
+        let ways = args.str_or("ways", "").split(',').filter(|name| !name.is_empty());
+        let ways = ways.map(|name| bb::Way::named(name).map_or_else(|| Way::named(name).map(Ok), |way| Ok(Err(way))).map(|way| (name, way))).collect::<Result<Vec<_>, _>>()?;
         let limit = |flag: &str| if args.has(flag) { number(flag) } else { Ok(u64::MAX) };
         let cap = Cap { products: limit("limit")?, memory_kib: limit("memory-kib")? };
         for seed in first..=last {
@@ -528,7 +699,11 @@ pub fn main(argv: &[String]) -> Result<(), String> {
             let physics = &problem.physics;
             let history: Vec<J> = problem.history.iter().map(|&(a, o)| json!([physics.action_name(0, a), physics.obs_value(o).to_json()])).collect();
             let states: Vec<J> = problem.start.states.iter().map(|&(s, p)| json!([physics.state_value(s).to_json(), p])).collect();
-            write("problem", json!({"states": states, "history": history, "played_against_level": problem.played}), Ok(Map::new()))?;
+            // For the bound that needs no search: the most that the returns can differ, and the most likely that what agent i has seen can be made.
+            let (low, high) = physics.reward_bounds(0);
+            let range = (0..horizon).fold(0.0, |x, _| 1.0 + GAMMA * x) * (high - low);
+            let more = json!({"states": states, "history": history, "played_against_level": problem.played, "range_of_returns": range, "most_likely": most_likely(&problem)});
+            write("problem", more, Ok(Map::new()))?;
             if args.has("exact") {
                 write("exact", json!({}), exact_row(&problem, &priors, number("exact")? as usize))?;
             }
@@ -537,7 +712,11 @@ pub fn main(argv: &[String]) -> Result<(), String> {
             }
             for prior in &priors {
                 for (name, way) in &ways {
-                    write("search", json!({"prior": prior.name, "way": name}), decide_depths(&problem, prior, way, cap))?;
+                    let row = match way {
+                        Ok(way) => decide_depths(&problem, prior, way, cap),
+                        Err(way) => bb::decide_depths(&problem, prior, *way, cap.products, cap.memory_kib),
+                    };
+                    write("search", json!({"prior": prior.name, "way": name}), row)?;
                 }
             }
         }
@@ -557,4 +736,56 @@ fn refuse(problem: &Problem, known: &Known) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Problems for the checks of all engines.
+#[cfg(test)]
+pub mod problems {
+    use super::*;
+    use crate::planner::one_search::tests::physics_of;
+
+    /// A problem of a domain of the study as the table has it, or of a small domain made at random, where both agents see something at the start.
+    pub fn problem(domain: &str, horizon: usize, steps: usize, seed: u64) -> Option<Problem> {
+        if domain != "small" {
+            return make(domain, horizon, steps, seed).unwrap();
+        }
+        let physics = physics_of("small", seed);
+        let mut rng = PyRandom::from_text(&format!("depth/small/{seed}/{horizon}/{steps}"));
+        let drawn: Vec<(u32, f64)> = physics.initial().iter().map(|x| (x.0, -(1.0 - rng.random()).ln())).collect();
+        let total = fsum(drawn.iter().map(|x| x.1));
+        let states: Vec<(u32, f64)> = drawn.iter().map(|x| (x.0, x.1 / total)).collect();
+        let seen = [0, 1].map(|_| (0..states.len()).map(|_| rng.choice(2) as u32).collect::<Vec<u32>>());
+        let mut problem = Problem { domain: "small".into(), horizon, seed, physics: physics.clone(), view: seen[0][0], start: Start { states, seen }, history: Vec::new(), played: None };
+        // What agent i sees: drawn from a play against moves at random.
+        let mut state = problem.start.belief(0, problem.view)[0].0;
+        for _ in 0..steps {
+            let joint = [rng.choice(physics.n_actions(0)), rng.choice(physics.n_actions(1))];
+            let next: Vec<(u32, f64)> = physics.transition(state, joint).iter().filter(|t| !physics.terminal(t.to)).map(|t| (t.to, t.p)).collect();
+            if next.is_empty() {
+                return None;
+            }
+            state = next[rng.choices(&next.iter().map(|x| x.1).collect::<Vec<_>>(), 1)[0]].0;
+            let law = physics.observe(state, joint, 0);
+            problem.history.push((joint[0], law[rng.choices(&law.iter().map(|x| x.1).collect::<Vec<_>>(), 1)[0]].0));
+        }
+        Some(problem)
+    }
+
+    /// (domain, horizon, own steps before, seeds)
+    pub const PROBLEMS: [(&str, usize, usize, std::ops::Range<u64>); 14] = [
+        ("small", 2, 0, 0..60),
+        ("small", 3, 0, 60..80),
+        ("small", 2, 1, 80..120),
+        ("small", 2, 2, 120..150),
+        ("small", 3, 1, 150..160),
+        ("tiger-joint-v1", 2, 0, 0..6),
+        ("tiger-joint-v2", 3, 0, 0..6),
+        ("tiger-joint-v3", 2, 1, 0..6),
+        ("tiger-joint-v4", 2, 3, 0..6),
+        ("uav-v1", 2, 0, 0..3),
+        ("uav-v2", 2, 1, 0..3),
+        ("pe-r2-v1", 2, 0, 0..4),
+        ("pe-r23-v2", 2, 1, 0..4),
+        ("pe-r54-v2", 2, 2, 0..4),
+    ];
 }

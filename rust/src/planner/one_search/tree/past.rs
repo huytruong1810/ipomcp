@@ -422,11 +422,18 @@ impl Minds {
         let n = self.side[t.agent].n;
         // The pair is up to date: these are the two ends of the difference of its values.
         let (least, most) = (t.latest[x * n + b], -t.latest[b * n + x]);
-        let (k, width) = t.past.widths.first()?;
+        let (k, width) = if self.restarts(t) { self.widest_late(t)? } else { t.past.widths.first()? };
         (t.past.sums[3] - t.past.sums[2] > max(most, -least) && width > narrow).then(|| {
             let late = t.past.late(k as u32).expect("mass that waits");
             Work::Item(late.item, self.worst_late(t, late, x))
         })
+    }
+
+    /// The widest part of the past that work can still narrow.
+    fn widest_late(&mut self, t: &Tree) -> Option<(usize, f64)> {
+        self.counts.reads[t.level] += t.past.waiting.len() as u64;
+        let open = t.past.waiting.iter().filter_map(|w| t.past.late(w.1).map(|late| (w.1 as usize, late))).filter(|w| !self.items[w.1.item as usize].still);
+        open.map(|(k, late)| (k, late.ends[3] - late.ends[2])).reduce(|x, y| if y.1 > x.1 { y } else { x })
     }
 
     /// The action of the item that is worst for `x`, one of the two own actions compared last.

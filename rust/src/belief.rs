@@ -145,7 +145,7 @@ fn content_hash(key: &[(u32, u32, u64)]) -> u128 {
     ((first.finish() as u128) << 64) | second.finish() as u128
 }
 
-fn belief_of(mass: Vec<(u32, Rc<Model>, f64)>) -> Rc<Belief> {
+pub fn belief_of(mass: Vec<(u32, Rc<Model>, f64)>) -> Rc<Belief> {
     let mut key: Vec<(u32, u32, u64)> = mass.iter().map(|(s, m, w)| (*s, m.cid, w.to_bits())).collect();
     key.sort_unstable();
     STORE.with(|store| {

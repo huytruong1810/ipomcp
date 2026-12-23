@@ -23,7 +23,7 @@ mod proof;
 mod replay;
 mod sum;
 #[cfg(test)]
-mod tests;
+pub mod tests;
 mod tree;
 
 pub use command::{decide, main};
@@ -240,6 +240,8 @@ pub struct Item {
     worked: bool,
     /// How many steps of work it got.
     pub steps: u32,
+    /// No work can tell more about it, though it is not settled: strangers, and what stands for all levels that plan (`tree/tail.rs`).
+    still: bool,
     /// The model before the last step and that step, for a model whose search has a past.
     pub after: Option<(u32, usize, u32)>,
     kind: Kind,
@@ -303,6 +305,9 @@ pub struct Minds {
     /// ends are moved up and upper ends down. After as many changes as there are parts the sums are right again.
     #[cfg(test)]
     pub skew: f64,
+    /// For the checks: a mistake in the way in which levels are opened.
+    #[cfg(test)]
+    pub fault: Option<tree::Fault>,
     /// For the checks: how many atoms of nested beliefs were read.
     #[cfg(test)]
     pub atoms_read: usize,
@@ -346,6 +351,8 @@ impl Minds {
             #[cfg(test)]
             skew: 0.0,
             #[cfg(test)]
+            fault: None,
+            #[cfg(test)]
             atoms_read: 0,
             rounding,
             narrow: rounding.map(|x| max(TIE_TOLERANCE * 1e-3, x)),
@@ -387,7 +394,7 @@ impl Minds {
         self.counts.looked[level] += !matches!(kind, Kind::Met(_)) as u64;
         self.counts.by_tables[level] += done as u64;
         let certain = if self.config.proven { v.certain } else { 0 };
-        self.items.push(Item { agent, level, possible: v.possible, certain, done, version: 0, worked: false, steps: 0, after: None, kind, next: FxHashMap::default() });
+        self.items.push(Item { agent, level, possible: v.possible, certain, done, version: 0, worked: false, steps: 0, still: false, after: None, kind, next: FxHashMap::default() });
         self.items.len() as u32 - 1
     }
 
@@ -489,8 +496,11 @@ impl Minds {
             Kind::Met(Met::Mass { steps, mass }) => {
                 // If the cap ends this, the model is as it was.
                 let (steps, mass) = (steps.clone(), mass.clone());
+                if level == tree::PLANNING {
+                    return self.look_at_planner(x, steps, mass).map(|_| true);
+                }
                 let tree = self.plant_at(agent, level, steps, mass)?;
-                (tree.verdict, Kind::Tree(Some(Box::new(tree))))
+                (tree.verdict, self.kind_of(tree))
             }
             _ => return Ok(false),
         };
@@ -500,6 +510,15 @@ impl Minds {
         self.counts.by_tables[level] += self.items[x as usize].done as u64;
         self.ask(x);
         Ok(true)
+    }
+
+    /// A model whose search has found out that it holds impossible what it has seen acts at random from then on (`Config::refuted`).
+    fn kind_of(&mut self, tree: Tree) -> Kind {
+        if self.is_refuted(&tree) {
+            self.refuted += 1;
+            return Kind::Random;
+        }
+        Kind::Tree(Some(Box::new(tree)))
     }
 
     fn plant_at(&mut self, agent: usize, level: usize, steps: Vec<(usize, u32)>, mass: Vec<Waiting>) -> Result<Tree, Error> {
@@ -541,7 +560,8 @@ impl Minds {
             return Ok(self.only_met(agent, level, Met::Mass { steps, mass }));
         }
         let tree = self.plant_at(agent, level, steps, mass)?;
-        Ok(self.add(agent, level, tree.verdict, Kind::Tree(Some(Box::new(tree)))))
+        let (v, kind) = (tree.verdict, self.kind_of(tree));
+        Ok(self.add(agent, level, v, kind))
     }
 
     /// The model after the last of `steps`, (its action, its observation), of model `x`, whose search still has a past.
@@ -579,7 +599,7 @@ impl Minds {
                 let mut tree = tree.take().expect("a model does not occur inside itself");
                 let result = self.step(&mut tree, false, false, threat);
                 let v = tree.verdict;
-                self.items[x as usize].kind = Kind::Tree(Some(tree));
+                self.items[x as usize].kind = if result.is_ok() { self.kind_of(*tree) } else { Kind::Tree(Some(tree)) };
                 result?;
                 v
             }
@@ -633,7 +653,7 @@ impl Minds {
 
     /// Work on an item until its set is final.
     pub fn close(&mut self, x: u32) -> Result<(), Error> {
-        while !self.items[x as usize].done {
+        while !self.items[x as usize].done && !self.items[x as usize].still {
             self.narrow(x, None)?;
         }
         Ok(())
@@ -641,7 +661,7 @@ impl Minds {
 
     /// The mass of an item comes to a history.
     fn meet(&mut self, x: u32) -> Result<(), Error> {
-        if self.config.settle_first && !self.is_stranger(x) { self.close(x) } else { Ok(()) }
+        if self.config.settle_first { self.close(x) } else { Ok(()) }
     }
 
     /// The item after its own action and private observation.

@@ -31,6 +31,9 @@ use joint::Flow;
 use past::Past;
 use plans::{News, Plans};
 pub use tail::Depths;
+#[cfg(test)]
+pub use tail::Fault;
+pub use tail::{is_next, Form, DEEPEST, PLANNING};
 
 /// The mass of one item at one history.
 #[derive(Clone)]
@@ -262,6 +265,8 @@ pub enum Work {
     Item(u32, usize),
     /// The mass of the entry of a history is carried one step on under an own action, for each possible action of its item.
     Flow(u32, usize, usize),
+    /// None: the levels opened so far cannot decide, the search has to begin anew with one level more (`tree/tail.rs`).
+    Next,
 }
 
 /// (smallest, largest) mean of `row` over the sets of actions that an item can play, which draws uniformly from its set: every set within
@@ -797,8 +802,19 @@ impl Minds {
         while self.go_on(t)? {
             self.hear_changes(t);
         }
+        if self.is_refuted(t) {
+            let all = (1 << self.side[t.agent].n) - 1;
+            t.verdict = Verdict { possible: all, certain: all };
+            return Ok(());
+        }
         self.bring_up(t);
         Ok(())
+    }
+
+    /// With `Config::refuted`: nothing waits in the past any more, and what the agent has seen has turned out to be impossible for it. Nothing was ruled
+    /// out before, for every difference of two actions carries the probability of the past.
+    pub fn is_refuted(&self, t: &Tree) -> bool {
+        self.config.refuted && t.arrived == 0.0 && !t.past.steps.is_empty() && !Self::waits(t)
     }
 
     /// The same without the mass of the past that can go on by now. Nothing in it can fail, so it also ends a search that was given up.
@@ -1256,6 +1272,7 @@ impl Minds {
             match part {
                 Work::Flow(n, e, a) => self.flow(t, n, e, a),
                 Work::Own(n, a) => self.push(t, n, a)?,
+                Work::Next => return Err(tail::next()),
                 Work::Item(x, _) if self.is_stranger(x) => self.open_level(t, x)?,
                 // One of them may have settled another.
                 Work::Item(x, threat) if !self.items[x as usize].done => self.narrow(x, Some(threat))?,
@@ -1320,6 +1337,9 @@ impl Minds {
                 self.counts.rounds[t.level] += 1;
                 return self.work(t, work, &plans[..1], one);
             }
+        }
+        if self.restarts(t) {
+            return Err(tail::next());
         }
         // Nothing has a width any more. What waits in the past still moves the probability of the past, by which ties are told from small
         // differences.

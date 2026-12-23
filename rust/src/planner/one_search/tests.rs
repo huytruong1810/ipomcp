@@ -106,7 +106,7 @@ impl Native for Small {
 
 /// A variant of `variants::physics`; "small", a domain made at random; or "any-..." for a domain of the study with sensors, rewards or starts
 /// drawn by the seed.
-fn physics_of(domain: &str, seed: u64) -> Rc<dyn Physics> {
+pub fn physics_of(domain: &str, seed: u64) -> Rc<dyn Physics> {
     let mut rng = PyRandom::from_text(&format!("one-search/{domain}/{seed}"));
     let mut between = |lo: f64, hi: f64| lo + (hi - lo) * rng.random();
     let name = format!("{domain}-{seed}");
@@ -459,6 +459,8 @@ fn settings() -> Vec<Config> {
                 proven: (k + j) % 3 == 1,
                 joint: (2 * k + j) % 3 == 1,
                 open_past: (k + j) % 2 == 0,
+                needed: false,
+                refuted: false,
             });
         }
     }
