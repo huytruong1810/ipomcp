@@ -779,7 +779,7 @@ pub mod problems {
         ("small", 2, 2, 120..150),
         ("small", 3, 1, 150..160),
         ("tiger-joint-v1", 2, 0, 0..6),
-        ("tiger-joint-v2", 3, 0, 0..6),
+        ("tiger-joint-v2", 3, 0, 0..2),
         ("tiger-joint-v3", 2, 1, 0..6),
         ("tiger-joint-v4", 2, 3, 0..6),
         ("uav-v1", 2, 0, 0..3),
