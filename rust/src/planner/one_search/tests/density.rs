@@ -563,6 +563,34 @@ fn an_unknown_agent_beside_a_density() {
     ]);
 }
 
+/// The unknown agent gets its part of the belief, the given models the rest, and no state gets more than before.
+#[test]
+fn the_belief_is_shared_with_an_unknown_agent() {
+    for name in ["tiger-joint-v1", "tiger-joint-v1+gain+fear", "uav-v4+own,post00x10+own,post22x10", "pe-r2-v2-exits+fear,cost+cost"] {
+        let mut problem = problem_of(name, 2, 3, 0, 0).unwrap();
+        let states = |problem: &Problem| {
+            let mut minds = Minds::new(&problem.physics, problem.horizon, GAMMA, config(false));
+            let tree = begin(&mut minds, problem, None).unwrap();
+            let (mut unknown, mut by_state) = (0.0, std::collections::BTreeMap::new());
+            for entry in &tree.nodes[0].entries {
+                for &(s, w) in &entry.mass {
+                    unknown += if matches!(minds.items[entry.item as usize].kind, Kind::Set) { w } else { 0.0 };
+                    *by_state.entry(s).or_insert(0.0) += w;
+                }
+            }
+            (unknown, by_state)
+        };
+        let (none, before) = states(&problem);
+        assert!(none == 0.0 && (before.values().sum::<f64>() - 1.0).abs() < 1e-12, "{name}: {before:?}");
+        for share in [0.05, 0.3] {
+            problem.unknown = share;
+            let (unknown, now) = states(&problem);
+            assert!((unknown - share).abs() < 1e-12, "{name}: the unknown agent has {unknown} in the place of {share}");
+            assert!(now.len() == before.len() && now.iter().zip(&before).all(|(x, y)| x.0 == y.0 && (x.1 - y.1).abs() < 1e-12), "{name}: {now:?} is not {before:?}");
+        }
+    }
+}
+
 #[test]
 fn single_models_in_the_place_of_a_density() {
     run_densities(&[
