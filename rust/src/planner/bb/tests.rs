@@ -1973,15 +1973,19 @@ fn outcomes(e: &Engine, m: Id, a: usize) -> usize {
 }
 
 /// The same where the tables begin after the first step: for one round of the search that opens every child, of the one that follows the widest, and of
-/// the one that solves the last two steps at once. Above level 1 every observation is taken by itself, as in the forms without the repairs.
+/// the one that solves the last two steps at once. Above level 1 every observation is taken by itself, as in the forms without the repairs. With two steps
+/// to go the children have their last one: its rewards are exact, and the best of them is read.
 #[test]
 fn numbers_read_in_one_round_after_the_modeled_step() {
-    let mut last_steps = 0;
+    let (mut last_steps, mut sharp) = (0, FxHashMap::default());
+    // (At level 1 the tables are exact for one step, so that `s3` goes to no last step there.)
+    let two = [(1, "s1r", 2), (2, "s1r-plain", 2), (2, "s3-plain", 2)];
+    let three = [(1, "s1r", 3), (1, "s3", 3), (2, "s1r-plain", 3), (2, "s3-plain", 3), (2, "s4-plain", 3)];
     for name in ["tiger-joint-v1", "uav-v1", "pe-r2-v1"] {
-        for (level, method) in [(1, "s1r"), (1, "s3"), (2, "s1r-plain"), (2, "s3-plain"), (2, "s4-plain")] {
+        for &(level, method, horizon) in two.iter().chain(&three) {
             let physics = variants::physics(name).unwrap();
-            let mut e = Engine::new(physics.clone(), level, 3, Rules::named(method).unwrap(), u64::MAX);
-            let (n, one, told) = (e.plans[0].n, e.rules.one_branch, format!("{name}, level {level}, {method}"));
+            let mut e = Engine::new(physics.clone(), level, horizon, Rules::named(method).unwrap(), u64::MAX);
+            let (n, one, told) = (e.plans[0].n, e.rules.one_branch, format!("{name}, level {level}, horizon {horizon}, {method}"));
             let mut t = planted(&mut e, &build(&physics, level), false);
             // For every action its reward, and for every observation the best of the n values below and of those above, each a part of a sum. Then one reading.
             let first = |e: &Engine, m: Id| (0..n).map(|a| 1 + (2 * n + 2) * outcomes(e, m, a)).sum::<usize>() + 2 * n;
@@ -1992,22 +1996,26 @@ fn numbers_read_in_one_round_after_the_modeled_step() {
             let (root, children) = (&t.nodes[0], outcomes(&e, t.nodes[0].model, a));
             assert_eq!(root.branches[a].len(), children);
             // Which child is the widest; for every child that is made what its parent says about it, below and above, divided by its probability.
-            let made = if one { 1 } else { children };
+            let made = root.branches[a].range().filter(|&x| t.branches[x].child != NONE).count();
+            assert!(if one { made <= 1 } else { made == children }, "{told}: {made} of {children} children");
             let mut want = if one { 2 * children } else { 0 } + 2 * made;
             for h in &t.nodes[1..] {
-                want += first(&e, h.model);
+                want += if horizon > 2 { first(&e, h.model) } else { n };
                 // The last two steps: for every action that is left the best reward behind every observation, a part of the sum, and its own reward.
                 let steps = if e.rules.two_steps { h.opened } else { 0 };
                 want += bits(steps).map(|a| 1 + (n + 1) * outcomes(&e, h.model, a)).sum::<usize>();
                 last_steps += steps.count_ones();
             }
-            // The action is brought up to date, and if it has moved, its history is read once more.
-            want += 1 + 2 * children + if root.q[a] != old[a] { 2 * n } else { 0 };
+            // The action is brought up to date, and if it has moved or is solved now, its history is read once more.
+            want += 1 + 2 * children + if root.q[a] != old[a] || root.complete >> a & 1 == 1 { 2 * n } else { 0 };
             // Where a child is a history that is there already, what its parent says can move it: then the one way that leads there is told.
             let (read, there) = (e.work[level].bookkeeping.get() as usize - before, made - (t.nodes.len() - 1));
             assert!(want <= read && read <= want + there, "{told}: a round reads {read} numbers, by hand {want}; {there} of the children were there");
+            *sharp.entry((level, method, horizon)).or_insert(false) |= there < n * (t.nodes.len() - 1);
         }
     }
+    // For every form somewhere more numbers are read for the new children than those that were there can hide.
+    assert!(sharp.values().all(|&x| x), "{sharp:?}");
     assert!(last_steps >= 6, "{last_steps} actions with their last two steps solved");
 }
 

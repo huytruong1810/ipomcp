@@ -1451,7 +1451,8 @@ impl Engine {
         self.work[m.level].histories += 1;
         let mut h = History::new(m, r, within, q);
         if self.rules.modeled_step && r == 1 {
-            // The last step's rewards are exact.
+            // The last step's rewards are exact, and the best of them is read.
+            self.read(m.level, n);
             let best = largest(h.q[..n].iter().map(|x| x.0));
             (h.lo, h.hi) = tighten(within, (best, best), plan.gap)?;
             h.solved = true;
