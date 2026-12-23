@@ -131,6 +131,8 @@ pub struct Standing {
 pub struct Mark {
     pub mark: u64,
     pub counts: Counts,
+    /// `Minds::made`.
+    pub made: u64,
     pub standing: Option<Standing>,
     pub clock: Option<f64>,
 }
@@ -138,6 +140,7 @@ pub struct Mark {
 /// The end of a round.
 pub struct Round {
     pub counts: Counts,
+    pub made: u64,
     pub standing: Standing,
     pub clock: Option<f64>,
     /// By own action, the interval of its value in this pass.
@@ -257,7 +260,7 @@ impl Minds {
     fn note_marks(&mut self) {
         let work = self.counts.work();
         while let Some(&mark) = self.batch.marks.get(self.batch.marked.len()).filter(|&&mark| work >= mark) {
-            let note = Mark { mark, counts: self.counts.clone(), standing: self.batch.standing, clock: self.batch.clock.map(|read| read()) };
+            let note = Mark { mark, counts: self.counts.clone(), made: self.made(), standing: self.batch.standing, clock: self.batch.clock.map(|read| read()) };
             self.batch.marked.push(note);
         }
     }
@@ -277,7 +280,7 @@ impl Minds {
         if self.config.record {
             let values = story.lo.iter().copied().zip(story.up.iter().copied()).collect();
             let standing = self.batch.standing.expect("a pass has told something");
-            self.batch.rounds.push(Round { counts: self.counts.clone(), standing, clock: self.batch.clock.map(|read| read()), values, batch });
+            self.batch.rounds.push(Round { counts: self.counts.clone(), made: self.made(), standing, clock: self.batch.clock.map(|read| read()), values, batch });
         }
     }
 
@@ -319,16 +322,14 @@ impl Minds {
         }
     }
 
-    /// The one place where the bounds of a model of level 1 are read when it is met: what they say about its actions is held from then on. Whatever
-    /// takes its belief and gives a lower and an upper value of each action can stand in here for the first look of `Floor`.
+    /// The one place where the bounds of a model of level 1 are read when it is met: what they say about its actions is held from then on.
     fn look_at_level_1(&mut self, x: u32) -> Result<(), Error> {
-        self.see(x).map(|_| ())
+        if self.config.last.is_some() { self.look_up(x) } else { self.see(x).map(|_| ()) }
     }
 
-    /// The one place where a model of level 1 is solved. Whatever takes its belief and the steps to go and gives its set of best actions can stand in
-    /// here for the search of `Floor`.
+    /// The one place where a model of level 1 is solved.
     fn solve_level_1(&mut self, x: u32) -> Result<(), Error> {
-        self.close(x)
+        if self.config.last.is_some() { self.solve_up(x) } else { self.close(x) }
     }
 
     /// The history with this mass, and the mass.

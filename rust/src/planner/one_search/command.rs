@@ -18,7 +18,8 @@
 //!   the row. Without a proven decision there is no file, and a line on the error stream says so.
 //! - `--sizes`: what the searches hold at the end, and the memory of the process then and at its largest.
 //! - `--batch`: the decision by whole models, in rounds (`batch.rs`). With it go `--settle`, `--settle-late`, `--every-level`, `--set`, `--no-share` and
-//!   `--shared`, and of the switches above all but `--sizes`; `--proof` not with `--every-level`. The search is given up as soon as its work reaches the
+//!   `--shared`, and of the switches above all but `--sizes`; `--proof` not with `--every-level`. `--last N`: models of level 1 are looked up and solved by
+//!   `LevelOne`, which works out the last N of their steps once for all of them (not with `--no-share` and `--shared`). The search is given up as soon as its work reaches the
 //!   budget or a cap, anywhere inside a round, and what it returns then is the answer of the last pass. `--trace`: one line for the end of every round,
 //!   with the interval of each action's value and how the batch was chosen. `--widths`: the largest width of every model that was open in a round.
 //! - `--known FILE`: the beliefs that must not be run; the command refuses them. Only `--registered` lifts this.
@@ -38,6 +39,7 @@ use super::{bits, replayed, Cap, Config, Counts, Minds, Order, Tree, Verdict, LE
 use crate::belief::{self, Error, Model};
 use crate::exact::{self, Exact};
 use crate::physics::Physics;
+use crate::planner::level_one;
 use crate::run::{cpu_seconds, loss, row_head, Args, Problem, GAMMA};
 
 fn is_digest(text: &str) -> bool {
@@ -104,6 +106,7 @@ fn config(args: &Args) -> Result<Config, String> {
     (c.joint, c.open_past, c.shared) = (args.has("joint"), args.has("open-past"), args.has("shared"));
     (c.batch, c.every_level, c.settle_late) = (args.has("batch"), args.has("every-level"), args.has("settle-late"));
     c.record = c.batch && (args.has("trace") || args.has("widths"));
+    c.last = numbers(args, "last")?.pop().map(|last| last as usize);
     if c.shared && !c.share {
         return Err("--shared needs the shared graph of level-1 beliefs".into());
     }
@@ -111,8 +114,11 @@ fn config(args: &Args) -> Result<Config, String> {
     if let Some(flag) = others.iter().find(|flag| c.batch && args.has(flag)) {
         return Err(format!("--{flag} does not go with --batch"));
     }
-    if !c.batch && (c.every_level || c.settle_late || args.has("widths")) {
-        return Err("--every-level, --settle-late and --widths need --batch".into());
+    if !c.batch && (c.every_level || c.settle_late || c.last.is_some() || args.has("widths")) {
+        return Err("--every-level, --settle-late, --last and --widths need --batch".into());
+    }
+    if c.last.is_some() && (c.shared || !c.share) {
+        return Err("--last goes with none of --shared and --no-share".into());
     }
     if c.every_level && args.has("proof") {
         return Err("--proof does not go with --every-level".into());
@@ -310,7 +316,7 @@ fn search(problem: &Problem, start: &Start, args: &Args) -> Result<Map<String, J
     if config.batch {
         row.insert(
             "options".into(),
-            json!({"batch": true, "settle": config.settle_first, "settle_late": config.settle_late, "every_level": config.every_level, "share": config.share, "shared": config.shared, "set": config.set}),
+            json!({"batch": true, "settle": config.settle_first, "settle_late": config.settle_late, "every_level": config.every_level, "last": config.last, "share": config.share, "shared": config.shared, "set": config.set}),
         );
     }
     row.insert("replay".into(), J::from(start.replay.as_str()));
@@ -320,8 +326,9 @@ fn search(problem: &Problem, start: &Start, args: &Args) -> Result<Map<String, J
     let first = decision(&mut minds, problem, &start.model, args, budget)?;
     if args.has("again") {
         let again = decision(&mut minds.later(&problem.physics), problem, &start.model, args, budget)?;
-        let own = |row: &Map<String, J>| row.iter().filter(|x| !matches!(x.0.as_str(), "table_products" | "cpu_seconds" | "marks" | "trace")).map(|x| x.1.clone()).collect::<Vec<J>>();
-        if own(&again) != own(&first) || again["table_products"] != json!([0, 0]) {
+        let made = |key: &str| matches!(key, "table_products" | "made" | "everything" | "level_one" | "cpu_seconds" | "marks" | "trace");
+        let own = |row: &Map<String, J>| row.iter().filter(|x| !made(x.0)).map(|x| x.1.clone()).collect::<Vec<J>>();
+        if own(&again) != own(&first) || again["table_products"] != json!([0, 0]) || again.get("made").is_some_and(|made| *made != 0) {
             return Err("the same decision came out in another way with the tables of the first".into());
         }
         row.insert("again".into(), J::Object(again));
@@ -344,17 +351,20 @@ fn in_batches(minds: &mut Minds, problem: &Problem, model: &Model, args: &Args, 
     let clock: Option<fn() -> f64> = if args.has("clock") { Some(cpu_seconds) } else { None };
     let now = || clock.map(|read| read());
     let started = now();
-    let tables = minds.table_products();
+    let (tables, made, looked_up) = (minds.table_products(), minds.made(), minds.looked_up());
     (minds.batch.marks, minds.batch.clock) = (marks.clone(), clock);
     minds.batch.budget = if budget == u64::MAX { None } else { Some(budget) };
     let decided = if from_start { minds.decide_in_batches(&exact::build(physics, problem.level), &problem.history) } else { minds.decide_in_batches(model, &[]) };
     let ended = now();
     let names = |set: u32| J::from(bits(set).map(|a| physics.action_name(0, a)).collect::<Vec<_>>());
-    let state = |counted: &Counts, standing: Option<Standing>, read: Option<f64>| {
+    let state = |counted: &Counts, made_now: u64, standing: Option<Standing>, read: Option<f64>| {
         let mut line = Map::new();
         line.insert("returned_action".into(), standing.map_or(J::Null, |s| J::from(physics.action_name(0, s.leader))));
         line.insert("regret".into(), standing.map_or(J::Null, |s| J::from(s.loss)));
         line.extend(counts(counted, problem.level));
+        // What was made from the physics alone, which a later decision finds; with it, everything that is counted.
+        line.insert("made".into(), J::from(made_now - made));
+        line.insert("everything".into(), J::from(counted.work() + counted.reads.iter().sum::<u64>() + made_now - made));
         if let (Some(read), Some(started)) = (read, started) {
             line.insert("cpu_seconds".into(), J::from(read - started));
         }
@@ -368,15 +378,18 @@ fn in_batches(minds: &mut Minds, problem: &Problem, model: &Model, args: &Args, 
         Err(Error::Budget(what)) => format!("unfinished: {what}"),
         Err(e) => return Err(e.to_string()),
     };
-    let mut row = state(&minds.counts, standing, ended);
-    let made = minds.table_products();
+    let mut row = state(&minds.counts, minds.made(), standing, ended);
+    let now = minds.table_products();
     let verdict = standing.map_or(Verdict { possible: (1 << physics.n_actions(0)) - 1, certain: 0 }, |s| s.verdict);
     row.insert("proven".into(), J::Bool(!end.starts_with("unfinished")));
     row.insert("end".into(), J::from(end));
     row.insert("best_actions".into(), names(verdict.certain));
     row.insert("possible_actions".into(), names(verdict.possible));
     row.insert("loss".into(), standing.map_or(J::Null, |s| loss(&**physics, &[(s.leader, 1.0)], &problem.q)));
-    row.insert("table_products".into(), J::from([0, 1].map(|k| made[k] - tables[k]).to_vec()));
+    row.insert("table_products".into(), J::from([0, 1].map(|k| now[k] - tables[k]).to_vec()));
+    if minds.config.last.is_some() {
+        row.insert("level_one".into(), looked_up_since(&looked_up, &minds.looked_up()));
+    }
     let open = minds.items.iter().filter(|x| x.level + 1 == problem.level && !x.done).count();
     row.insert("open_at_the_end".into(), if row["proven"] == true { json!({"models": open}) } else { J::Null });
     if from_start {
@@ -385,7 +398,7 @@ fn in_batches(minds: &mut Minds, problem: &Problem, model: &Model, args: &Args, 
     }
     if args.has("trace") {
         let rounds = minds.batch.rounds.iter().map(|round| {
-            let mut line = state(&round.counts, Some(round.standing), round.clock);
+            let mut line = state(&round.counts, round.made, Some(round.standing), round.clock);
             line.insert("values".into(), J::Object(round.values.iter().enumerate().map(|(a, v)| (physics.action_name(0, a).to_string(), json!([v.0, v.1]))).collect()));
             if let Some(b) = &round.batch {
                 let batch = json!({"gap": b.gap, "room": b.room, "own": b.own, "open": b.open, "level": b.level, "narrowest": b.narrowest, "solved": b.solved, "models": b.models});
@@ -402,7 +415,7 @@ fn in_batches(minds: &mut Minds, problem: &Problem, model: &Model, args: &Args, 
     }
     if !marks.is_empty() {
         let marked = minds.batch.marked.iter().map(|m| {
-            let mut line = state(&m.counts, m.standing, m.clock);
+            let mut line = state(&m.counts, m.made, m.standing, m.clock);
             line.insert("mark".into(), J::from(m.mark));
             J::Object(line)
         });
@@ -412,6 +425,15 @@ fn in_batches(minds: &mut Minds, problem: &Problem, model: &Model, args: &Args, 
         write_proof(minds, Own::Pass, problem, standing.filter(|_| row["proven"] == true).map(|s| s.leader), path)?;
     }
     Ok(row)
+}
+
+/// What `LevelOne` has counted between two moments: what it made once, the reading, which is part of the counts of level 1 as well, and some numbers.
+fn looked_up_since(before: &[(level_one::Counts, u64); 2], now: &[(level_one::Counts, u64); 2]) -> J {
+    let of = |number: fn(&level_one::Counts) -> u64| [0, 1].map(|k| number(&now[k].0) - number(&before[k].0)).iter().sum::<u64>();
+    json!({"made": of(|c| c.making()), "same": of(|c| c.same), "law": of(|c| c.law), "upper": of(|c| c.upper), "lower": of(|c| c.lower), "vectors": of(|c| c.vectors),
+           "compared": of(|c| c.compared), "products": of(|c| c.products), "lookups": of(|c| c.lookups), "reads": of(|c| c.reads), "looked_at": of(|c| c.looked),
+           "solved": of(|c| c.solved), "solved_apart": now[0].1 + now[1].1 - before[0].1 - before[1].1, "beliefs": of(|c| c.beliefs), "nodes": of(|c| c.nodes),
+           "followed": of(|c| c.followed), "told": of(|c| c.told), "vectors_kept": of(|c| c.kept)})
 }
 
 /// `--proof`, when the row is complete: what follows is in none of its counts.

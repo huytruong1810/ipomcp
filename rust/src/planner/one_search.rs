@@ -19,6 +19,7 @@ use crate::physics::Physics;
 mod batch;
 mod command;
 mod floor;
+mod look_up;
 mod proof;
 mod replay;
 mod sum;
@@ -29,6 +30,7 @@ mod tree;
 pub use command::{decide, main};
 pub use replay::replayed;
 use floor::Floor;
+use look_up::One;
 use tree::{Tree, NOW};
 
 /// Levels 0 to 4.
@@ -113,6 +115,9 @@ pub struct Config {
     /// With `batch`, the control in a second form: agent i's own search as well solves a model as soon as its mass has to go on. With `settle_first`
     /// it solves every model that it meets.
     pub settle_late: bool,
+    /// With `batch`: models of level 1 are looked up and solved by `LevelOne`, which works out so many of their last steps once for all of them. Else each has
+    /// a search in the graph of `floor.rs`.
+    pub last: Option<usize>,
     /// With `batch`: what every round found and chose is kept.
     pub record: bool,
     /// Models of level 1 share one graph of beliefs.
@@ -150,6 +155,7 @@ impl Default for Config {
             batch: false,
             every_level: false,
             settle_late: false,
+            last: None,
             record: false,
             share: true,
             shared: false,
@@ -255,6 +261,8 @@ enum Kind {
     Random,
     /// A level-1 model: a point of the shared graph.
     Point { belief: u32, point: u32 },
+    /// A level-1 model with `Config::last`: its number in `LevelOne`, and whether it was looked at.
+    Mind { mind: u32, seen: bool },
     /// A model of level 2 and above: a search of its own over its histories. None while that search runs.
     Tree(Option<Box<Tree>>),
     /// A model that nobody has looked at.
@@ -281,7 +289,7 @@ pub struct Minds {
     pub horizon: usize,
     pub gamma: f64,
     pub items: Vec<Item>,
-    /// Items by content: level 1 by belief of the graph, above by (agent, level, atoms).
+    /// Items by content: level 1 by belief of the graph or number in `LevelOne`, above by (agent, level, atoms).
     points: [FxHashMap<u32, u32>; 2],
     trees: FxHashMap<(usize, usize, Box<[(u32, u32, u64)]>), Vec<(u32, Rc<[Atom]>)>>,
     random: [u32; 2],
@@ -290,6 +298,8 @@ pub struct Minds {
     read: FxHashMap<u32, u32>,
     side: [Side; 2],
     floor: [Floor; 2],
+    /// With `Config::last`.
+    one: [Option<Box<One>>; 2],
     pub counts: Counts,
     pub cap: Cap,
     /// Steps since the start, for the looks at the memory and at the tables, which cost something themselves.
@@ -335,6 +345,7 @@ impl Minds {
             read: FxHashMap::default(),
             side: [Side::new(physics, 0, gamma, horizon), Side::new(physics, 1, gamma, horizon)],
             floor: [Floor::new(&config), Floor::new(&config)],
+            one: [0, 1].map(|agent| config.last.map(|last| Box::new(One::new(physics, agent, gamma, horizon, last)))),
             config,
             counts: Counts::default(),
             cap: Cap::NONE,
@@ -356,9 +367,11 @@ impl Minds {
         minds
     }
 
-    /// What a later decision begins with: the physics and the tables over physical states. Everything else is forgotten.
+    /// What a later decision begins with: the physics and what was made from it alone. Everything else is forgotten.
     pub fn later(self, physics: &Rc<dyn Physics>) -> Minds {
-        Minds { side: self.side, cap: self.cap, ..Minds::new(physics, self.horizon, self.gamma, self.config) }
+        let mut one = self.one;
+        one.iter_mut().flatten().for_each(|one| one.table.forget());
+        Minds { side: self.side, one, cap: self.cap, ..Minds::new(physics, self.horizon, self.gamma, self.config) }
     }
 
     /// By agent: the products behind the tables over physical states that have been made.
@@ -371,7 +384,7 @@ impl Minds {
         self.steps += 1;
         self.notice()?;
         let look = self.steps % 256 == 1;
-        if self.cap.products < u64::MAX && self.counts.work() + if look { self.table_products().iter().sum() } else { 0 } >= self.cap.products {
+        if self.cap.products < u64::MAX && self.counts.work() + if look { self.made() } else { 0 } >= self.cap.products {
             return Err(Error::Budget(format!("products, {}", self.cap.products)));
         }
         if look && self.cap.memory_kib < u64::MAX && resident_kib() >= self.cap.memory_kib {
@@ -383,7 +396,7 @@ impl Minds {
     fn add(&mut self, agent: usize, level: usize, v: Verdict, kind: Kind) -> u32 {
         let done = v.possible == v.certain;
         self.counts.met[level] += 1;
-        self.counts.looked[level] += !matches!(kind, Kind::Met(_)) as u64;
+        self.counts.looked[level] += !matches!(kind, Kind::Met(_) | Kind::Mind { .. }) as u64;
         self.counts.by_tables[level] += done as u64;
         let certain = if self.config.proven { v.certain } else { 0 };
         self.items.push(Item { agent, level, possible: v.possible, certain, done, version: 0, worked: false, after: None, kind, next: FxHashMap::default() });
@@ -445,6 +458,9 @@ impl Minds {
 
     /// The level-1 model with this belief (sorted by state, of total 1).
     fn point_item(&mut self, agent: usize, support: Vec<(u32, f64)>) -> u32 {
+        if self.one[agent].is_some() {
+            return self.mind_item(agent, &support);
+        }
         let belief = self.floor[agent].model(support, self.side[agent].n);
         self.point_item_at(agent, belief)
     }
@@ -565,6 +581,7 @@ impl Minds {
         let v = match &mut item.kind {
             Kind::Random => unreachable!("a level-0 model is settled"),
             Kind::Met(_) => unreachable!("this model was looked at a moment ago"),
+            Kind::Mind { .. } => unreachable!("a model that is solved at once"),
             Kind::Point { point, .. } => {
                 let point = *point;
                 let (side, counts) = (&mut self.side[agent], &mut self.counts);
@@ -654,6 +671,7 @@ impl Minds {
                 let after = self.floor[agent].after(&mut self.side[agent], &mut self.counts, self.config.share, belief, action, observation);
                 after.into_iter().map(|(o, belief)| (o, self.point_item_at(agent, belief))).collect()
             }
+            &Kind::Mind { mind, .. } => self.minds_after(agent, mind, action)?,
             Kind::Tree(_) => self.kids_of(x, action)?,
             Kind::Met(_) => unreachable!("a model that acts is settled"),
         };

@@ -64,6 +64,7 @@ impl Minds {
     pub fn proof(&mut self, mut own: Own, prior: &Model, steps: &[(usize, u32)], action: usize, physics: &dyn Physics, domain: &str) -> Result<String, Error> {
         (self.cap.products, self.batch.budget) = (u64::MAX, None);
         self.batch.marks.clear();
+        self.move_to_floor();
         let who = (prior.frame.agent, prior.frame.level);
         let (may, cast) = loop {
             let changes = self.changes.len();
@@ -238,7 +239,7 @@ impl Minds {
         let (may, sure) = (self.items[x as usize].possible, self.sure(x));
         let agent = self.items[x as usize].agent;
         match &mut self.items[x as usize].kind {
-            Kind::Random | Kind::Met(Met::Belief(_)) => unreachable!("nothing is told about this model"),
+            Kind::Random | Kind::Mind { .. } | Kind::Met(Met::Belief(_)) => unreachable!("nothing is told about this model"),
             Kind::Met(Met::Mass { .. }) => self.stand_above(x),
             &mut Kind::Point { point, .. } => loop {
                 // The intervals in the shared graph only shrink. More has to be opened only where another model's solution has settled this one.
@@ -291,7 +292,7 @@ impl Minds {
     fn plan_of(&self, w: &mut Writer, x: u32) -> u32 {
         let item = &self.items[x as usize];
         match &item.kind {
-            Kind::Random | Kind::Met(Met::Belief(_)) => unreachable!("nothing is told about this model"),
+            Kind::Random | Kind::Mind { .. } | Kind::Met(Met::Belief(_)) => unreachable!("nothing is told about this model"),
             Kind::Met(Met::Mass { .. }) => self.pieces_behind(w, (item.agent, item.level), &self.batch.graphs[item.level], self.batch.roots[&x]),
             Kind::Point { point, .. } => self.pieces_below(w, item.agent, *point),
             Kind::Tree(tree) => self.pieces_of(w, tree.as_ref().expect("a model does not occur inside itself")),

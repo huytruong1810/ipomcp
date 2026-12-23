@@ -210,10 +210,9 @@ impl Judge {
             let item = &minds.items[x as usize];
             let model = match &item.kind {
                 Kind::Random => belief::model(&belief::frame(item.agent, 0, &self.physics), None),
-                Kind::Point { belief, .. } | Kind::Met(Met::Belief(belief)) => {
+                Kind::Point { .. } | Kind::Met(Met::Belief(_)) | Kind::Mind { .. } => {
                     let random = self.items[minds.random[1 - item.agent] as usize].0.clone();
-                    let support = minds.floor[item.agent].support(*belief);
-                    self.model(item.agent, 1, support.iter().map(|&(s, p)| (s, random.clone(), p)))
+                    self.model(item.agent, 1, states(minds, x).into_iter().map(|(s, p)| (s, random.clone(), p)))
                 }
                 Kind::Tree(_) | Kind::Met(_) if item.after.is_some() => {
                     let (before, action, observation) = item.after.unwrap();
@@ -292,7 +291,7 @@ impl Judge {
         for (k, x) in minds.items.iter().enumerate() {
             match &x.kind {
                 Kind::Tree(Some(inner)) if minds.skew == 0.0 => self.check_tree(inner)?,
-                Kind::Random | Kind::Tree(_) | Kind::Met(_) => {}
+                Kind::Random | Kind::Tree(_) | Kind::Met(_) | Kind::Mind { .. } => {}
                 Kind::Point { point, .. } => {
                     let q = self.exact.q_values(&self.items[k].0, minds.horizon).map_err(|e| e.to_string())?;
                     let (lo, up) = minds.floor[x.agent].interval(*point);
@@ -439,6 +438,16 @@ fn examine_with(physics: &Rc<dyn Physics>, horizon: usize, case: &Case, config: 
     Ok((judge.checks, false_claims))
 }
 
+/// The belief over states of a model of level 1.
+fn states(minds: &Minds, x: u32) -> Vec<(u32, f64)> {
+    let agent = minds.items[x as usize].agent;
+    match minds.items[x as usize].kind {
+        Kind::Point { belief, .. } | Kind::Met(Met::Belief(belief)) => minds.floor[agent].support(belief).to_vec(),
+        Kind::Mind { mind, .. } => minds.one[agent].as_ref().unwrap().table.belief(mind),
+        _ => panic!("not of level 1"),
+    }
+}
+
 /// The sum of the absolute differences between two beliefs. Equal models may be two items, if a probability lies where its rounded digits change.
 fn apart(minds: &Minds, one: &[Atom], other: &[Atom]) -> f64 {
     let mut groups: Vec<Atom> = Vec::new();
@@ -459,8 +468,8 @@ fn apart(minds: &Minds, one: &[Atom], other: &[Atom]) -> f64 {
 
 fn alike(minds: &Minds, x: u32, y: u32) -> bool {
     let place = |x: u32| (minds.items[x as usize].agent, minds.items[x as usize].level);
-    let belief = |x: u32| match minds.items[x as usize].kind {
-        Kind::Point { belief, .. } | Kind::Met(Met::Belief(belief)) => minds.floor[minds.items[x as usize].agent].support(belief).iter().map(|&(s, p)| (s, 0, p)).collect(),
+    let belief = |x: u32| match minds.items[x as usize].level {
+        1 => states(minds, x).into_iter().map(|(s, p)| (s, 0, p)).collect(),
         _ => minds.trees.values().flatten().find(|found| found.0 == x).map_or(Vec::new(), |found| found.1.to_vec()),
     };
     x == y || (place(x) == place(y) && apart(minds, &belief(x), &belief(y)) <= 1e-11)
@@ -629,8 +638,10 @@ fn examine_all(domain: &str, level: usize, horizon: usize, steps: usize, seeds: 
         let eager = Config { eager: true, ..Config::default() };
         let other_look = Config { eager: !open.eager, ..open.clone() };
         let both = [(other, seed % 2 == 0), (&other_way, seed % 2 == 0), (&open, true), (&other_look, true)];
-        // The form in rounds, from i's belief and from the start of the game; its two controls; with open models at every level; and a mixture.
+        // The form in rounds, from i's belief and from the start of the game; its two controls; with open models at every level; and a mixture. The same
+        // with models of level 1 that are looked up.
         let batch = Config { batch: true, record: true, ..Config::default() };
+        let up = Config { last: Some(seed as usize % 4), ..batch.clone() };
         let batches = [
             (batch.clone(), false),
             (batch.clone(), true),
@@ -638,6 +649,11 @@ fn examine_all(domain: &str, level: usize, horizon: usize, steps: usize, seeds: 
             (Config { settle_late: true, set: seed % 3 == 1, ..batch.clone() }, seed % 2 == 1),
             (Config { every_level: true, set: seed % 2 == 0, ..batch.clone() }, false),
             (Config { set: seed % 2 == 1, share: seed % 5 != 0, shared: seed % 4 == 0, every_level: seed % 3 == 1, ..batch }, seed % 3 == 0),
+            (up.clone(), false),
+            (Config { last: Some((seed as usize + 1) % 4), ..up.clone() }, true),
+            (Config { settle_first: true, set: seed % 3 == 1, last: Some((seed as usize + 2) % 4), ..up.clone() }, seed % 2 == 1),
+            (Config { settle_late: true, set: seed % 3 == 0, last: Some((seed as usize + 3) % 4), ..up.clone() }, seed % 2 == 0),
+            (Config { every_level: true, set: seed % 2 == 1, ..up }, seed % 3 == 1),
         ];
         let first = [(&settings[0], false), (&control, false), (&eager, seed % 3 == 0)];
         let only = std::env::var("ONE_SEARCH_ONLY").is_ok();
@@ -831,7 +847,8 @@ fn a_proof_of_every_decision() {
         {
             let batch = Config { batch: true, ..Config::default() };
             let control = [Config { settle_first: true, ..batch.clone() }, Config { settle_late: true, ..batch.clone() }];
-            let batches = [batch.clone(), batch.clone(), batch.clone(), Config { set: true, ..batch }].into_iter().chain(control);
+            let up = (0..4).map(|last| Config { last: Some(last), settle_late: last == 3, ..batch.clone() }).collect::<Vec<_>>();
+            let batches = [batch.clone(), batch.clone(), batch.clone(), Config { set: true, ..batch }].into_iter().chain(control).chain(up);
             for (seed, config) in (0..).zip(settings().into_iter().filter(|config| !config.joint)).chain((0..).zip(batches)) {
                 belief::reset();
                 let physics = physics_of(domain, seed);
@@ -856,7 +873,7 @@ fn a_proof_of_every_decision() {
                 files += 1;
             }
         }
-        assert!(files > 80, "{files} files");
+        assert!(files > 100, "{files} files");
     };
     std::thread::Builder::new().stack_size(256 << 20).spawn(run).unwrap().join().unwrap();
 }
@@ -1100,16 +1117,17 @@ fn a_cap_leaves_what_is_proven() {
                     Err(Error::Budget(_)) => false,
                     Err(e) => panic!("{e}"),
                 };
-                Some((finished, minds.standing(&tree), tree.verdict, minds.counts.work() + minds.table_products().iter().sum::<u64>()))
+                Some((finished, minds.standing(&tree), tree.verdict, minds.counts.work() + minds.made()))
             };
             // The form in rounds and its controls, from i's belief and from the start of the game.
             let in_rounds = |cap: Cap, settle: usize, from_start: bool| {
-                let config = Config { batch: true, record: true, settle_first: settle == 1, settle_late: settle == 2, set: seed % 2 == 0, ..Config::default() };
+                let last = if from_start == (seed % 2 == 0) { Some(settle) } else { None };
+                let config = Config { batch: true, record: true, settle_first: settle == 1, settle_late: settle == 2, last, set: seed % 2 == 0, ..Config::default() };
                 let mut minds = Minds::new(&physics, horizon, GAMMA, config);
                 minds.cap = cap;
                 let result = if from_start { minds.decide_in_batches(&build(&physics, level), &case.history) } else { minds.decide_in_batches(&case.model, &[]) };
                 assert!(!matches!(result, Err(Error::Unsupported(_))), "{domain} seed {seed}: {result:?}");
-                (result.is_ok(), minds.batch.standing, minds.counts.work() + minds.table_products().iter().sum::<u64>())
+                (result.is_ok(), minds.batch.standing, minds.counts.work() + minds.made())
             };
             for (settle, from_start) in (0..3).flat_map(|settle| [(settle, false), (settle, true)]) {
                 let whole = in_rounds(Cap::NONE, settle, from_start);
@@ -1173,7 +1191,7 @@ fn marks_and_a_later_decision() {
             let json = serde_json::json!({"domain": domain, "level": 2, "horizon": horizon, "steps": steps, "seed": seed, "history": history, "digest": digest});
             let json = json.as_object().unwrap();
             // The belief is made here, so no list of known ones is needed.
-            for form in ["", "--batch", "--batch --from-start", "--batch --settle", "--batch --settle-late --set"] {
+            for form in ["", "--batch", "--batch --from-start", "--batch --settle", "--batch --settle-late --set", "--batch --last 1", "--batch --last 2 --from-start", "--batch --last 0 --settle-late"] {
                 let whole = run(json, &format!("--registered --again --trace --marks 0,50,1000,5000,20000,1000000000000 {form}"));
                 assert_eq!(whole["again"]["returned_action"], whole["returned_action"]);
                 assert_eq!(whole["again"]["table_products"], serde_json::json!([0, 0]));
@@ -1192,7 +1210,7 @@ fn marks_and_a_later_decision() {
                 }
             }
             // A run that was given up has the counts reached and tells nothing that is read off a search in the middle of a step.
-            for flags in ["", "--settle", "--settle --shared", "--from-start", "--batch", "--batch --settle", "--batch --settle-late", "--batch --from-start"] {
+            for flags in ["", "--settle", "--settle --shared", "--from-start", "--batch", "--batch --settle", "--batch --settle-late", "--batch --from-start", "--batch --last 1", "--batch --last 0 --settle"] {
                 let row = run(json, &format!("--registered --replay exact --limit 40 {flags}"));
                 let end = row["end"].as_str().unwrap();
                 assert!(row["proven"] == !end.starts_with("unfinished") && row["work"].is_u64() && row["models_met"].is_array());
