@@ -4,7 +4,7 @@
 //! never change, and nothing that anybody sees depends on them. An aim is one of these, or the sum of several (`own,post7x10`):
 //! - `own`: what the domain pays;
 //! - `post<place>x<pay>`: so much for each step after which j stands at this place (`post7x10`; in the UAV game row and column, `post02x10`);
-//! - `rest<pay>`: so much less for each step on which j moves;
+//! - `rest<pay>`: so much less for each step that takes j to another place;
 //! - `friend` and `foe`: what i gets, and its loss.
 //!
 //! What a plan returns is linear in the weights, as it is in a belief. So a mind with the weights g plans like one that believes with
@@ -49,6 +49,9 @@ pub fn physics(name: &str) -> Result<Rc<dyn Physics>, String> {
     if aims.is_empty() {
         return Ok(inner);
     }
+    if aims.iter().flat_map(|x| &x.1).any(|x| matches!(x, Part::Rest(_) | Part::Post(..))) && stands(&inner.state_value(inner.initial()[0].0)).is_none() {
+        return Err(format!("{name}: j has no place"));
+    }
     let end = |x: &String| format!("{x}, {name:?}");
     let identity = (end(&inner.identity().0), end(&inner.identity().1));
     Ok(Rc::new(Aims { inner, name: name.into(), aims, identity, laws: Default::default(), texts: Default::default() }))
@@ -72,12 +75,20 @@ fn part(text: &str) -> Result<Part, String> {
     })
 }
 
-/// A place in a file name: its numbers one after the other.
-fn place(value: &V) -> String {
-    match value {
-        V::Int(x) => x.to_string(),
-        V::Seq(items) => items.iter().map(place).collect(),
-        _ => String::new(),
+/// Where j stands in this state, as in a name: the numbers of its place one after the other. A state is (i's place, j's place), in Pursuit-Evasion
+/// (j's place, i's place, two directions, j's goal). None where nobody has a place.
+fn stands(state: &V) -> Option<String> {
+    fn text(value: &V) -> Option<String> {
+        match value {
+            V::Int(x) => Some(x.to_string()),
+            V::Seq(items) => items.iter().map(text).collect(),
+            _ => None,
+        }
+    }
+    match state {
+        V::Seq(items) if items.len() == 2 => text(&items[1]),
+        V::Seq(items) if items.len() == 5 => text(&items[0]),
+        _ => None,
     }
 }
 
@@ -104,15 +115,13 @@ impl Aims {
         (state / self.aims.len() as u32, state as usize % self.aims.len())
     }
 
-    fn pays(&self, part: &Part, joint: Joint, next: &Trans) -> f64 {
+    fn pays(&self, part: &Part, from: u32, next: &Trans) -> f64 {
+        let place = |state: u32| stands(&self.inner.state_value(state));
         match part {
             Part::Own => next.r[1],
             Part::Of(sign) => sign * next.r[0],
-            Part::Rest(pay) => if self.inner.action_name(1, joint[1]) == "listen" { 0.0 } else { -pay },
-            Part::Post(at, pay) => {
-                let there = matches!(self.inner.state_value(next.to), V::Seq(items) if items.len() == 2 && place(&items[1]) == *at);
-                if there && !self.inner.terminal(next.to) { *pay } else { 0.0 }
-            }
+            Part::Rest(pay) => if place(from) == place(next.to) { 0.0 } else { -pay },
+            Part::Post(at, pay) => if place(next.to).as_ref() == Some(at) && !self.inner.terminal(next.to) { *pay } else { 0.0 },
         }
     }
 }
@@ -135,7 +144,7 @@ impl Physics for Aims {
             return law.clone();
         }
         let (at, k) = self.of(state);
-        let pays = |next: &Trans| self.aims[k].1.iter().map(|part| self.pays(part, joint, next)).sum();
+        let pays = |next: &Trans| self.aims[k].1.iter().map(|part| self.pays(part, at, next)).sum();
         let law: Rc<[Trans]> = self.inner.transition(at, joint).iter().map(|next| Trans { to: self.id(next.to, k), p: next.p, r: [next.r[0], pays(next)] }).collect();
         self.laws.borrow_mut().insert((state, joint), law.clone());
         law

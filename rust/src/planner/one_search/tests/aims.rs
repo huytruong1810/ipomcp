@@ -1,7 +1,7 @@
 //! Domains with several aims of the other agent (`aims.rs`).
 
 use super::super::aims;
-use super::super::density::{evenly, mixture};
+use super::super::density::{evenly, grid, mixture};
 use super::*;
 
 /// A mind that weighs its aims plans like one whose reward is their weighted sum: j's exact values in both domains, from every start.
@@ -12,6 +12,7 @@ fn weights_on_aims_are_a_belief_over_them() {
         ("uav-v4", 3, "rest5", "post11x8"),
         ("rc-cap4-v2", 5, "post0x10", "post7x30"),
         ("rc-cap7-v3", 5, "post20x10", "rest2"),
+        ("pe-r2-v1", 4, "post1x3", "rest4"),
     ] {
         for g in [0.0, 0.3, 0.5, 0.85, 1.0] {
             let weighted = |part: &str, w: f64| {
@@ -48,5 +49,8 @@ fn even_places() {
             assert!(places.windows(2).all(|x| (x[1][0] - x[0][0] - 1.0 / 500.0).abs() < 1e-12));
         }
     }
+    // The grids of Pynadath and Marsella (2007): 6, 66 and 5,151 weights on three aims.
+    assert_eq!([2, 10, 100].map(|steps| grid(3, steps).len()), [6, 66, 5151]);
+    assert!(grid(4, 5).iter().all(|x| x.len() == 4 && x.iter().all(|&p| p >= 0.0) && (x.iter().sum::<f64>() - 1.0).abs() < 1e-12));
     assert_eq!(mixture(&[vec![(0, 1.0)], vec![(1, 1.0)]], &[0.25, 0.75]), vec![(0, 0.25), (1, 0.75)]);
 }

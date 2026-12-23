@@ -8,7 +8,7 @@
 //! - `ipomcp density FILE.json ... [--out FILE.jsonl]` decides them from the start of the game with models of the past left open.
 //!   An action is returned once its loss is proven to be at most 1e-6 of the largest return that i can have. `--settle`: the control, every cell is cut and solved until no part
 //!   above 1e-7 of the prior is open. `--points N`: the density is replaced by N single models for each of its parts, drawn anew for each of
-//!   the numbers `--draw FIRST-LAST`; `--even`: they lie evenly, all moved by one draw. `--limit N`: a decision is given up at N products. `--values`: how much worse the other actions are, up to `--width` (1e-4) of
+//!   the numbers `--draw FIRST-LAST`; `--even`: they lie evenly, all moved by one draw. `--grid M`: they are the points of a grid with M steps. `--limit N`: a decision is given up at N products. `--values`: how much worse the other actions are, up to `--width` (1e-4) of
 //!   the largest return.
 //!
 //! "Solved" counts the beliefs at which the other agent's problem was solved, for every first action. No clock is read.
@@ -82,9 +82,11 @@ fn aims_of(physics: &dyn Physics) -> Option<&Aims> {
     physics.as_any().downcast_ref()
 }
 
+/// The horizon of the study's decisions in this domain.
 fn horizon(name: &str) -> usize {
     match name.split('-').next() {
         Some("rc") => 9,
+        Some("pe") => 6,
         _ => 3,
     }
 }
@@ -275,12 +277,25 @@ pub fn evenly(rng: &mut PyRandom, k: usize, points: usize) -> Vec<Vec<f64>> {
     (0..points).map(place).collect()
 }
 
-/// Single models instead of a density: so many for each family, the number of the draw, and whether they lie evenly.
+/// All places in a simplex with K corners whose parts are multiples of 1 / STEPS.
+pub fn grid(k: usize, steps: usize) -> Vec<Vec<f64>> {
+    let mut out = vec![Vec::new()];
+    for _ in 1..k {
+        out = out.into_iter().flat_map(|x: Vec<usize>| (0..=steps - x.iter().sum::<usize>()).map(move |n| [&x[..], &[n]].concat())).collect();
+    }
+    let part = |n: usize| n as f64 / steps as f64;
+    out.iter().map(|x| x.iter().map(|&n| part(n)).chain([part(steps - x.iter().sum::<usize>())]).collect()).collect()
+}
+
+/// Single models instead of a density, the same number for each family.
 #[derive(Clone, Copy)]
-pub struct Points {
-    pub count: usize,
-    pub draw: usize,
-    pub even: bool,
+pub enum Points {
+    /// So many, in this draw.
+    Drawn(usize, usize),
+    /// The same, lying evenly.
+    Even(usize, usize),
+    /// Those of a grid with so many steps from corner to corner.
+    Grid(usize),
 }
 
 /// The search for this problem, before its first round.
@@ -290,12 +305,19 @@ pub fn begin(minds: &mut Minds, problem: &Problem, points: Option<Points>) -> Re
     for (f, family) in problem.families.iter().enumerate() {
         let k = family.corners.len();
         match points {
-            Some(Points { count, draw, even }) => {
-                let mut rng = PyRandom::from_text(&format!("points/{f}/{count}{}", if draw == 0 { String::new() } else { format!("/{draw}") }));
-                let places = if even { evenly(&mut rng, k, count) } else { (0..count).map(|_| anywhere(&mut rng, k)).collect() };
-                for x in places {
-                    let item = minds.point_item(1, mixture(&family.corners, &x));
-                    atoms.extend(family.prior.iter().map(|&(s, w)| (s, item, w / count as f64)));
+            Some(points) => {
+                let rng = |count, draw| PyRandom::from_text(&format!("points/{f}/{count}{}", if draw == 0 { String::new() } else { format!("/{draw}") }));
+                let places = match points {
+                    Points::Drawn(count, draw) => {
+                        let mut rng = rng(count, draw);
+                        (0..count).map(|_| anywhere(&mut rng, k)).collect()
+                    }
+                    Points::Even(count, draw) => evenly(&mut rng(count, draw), k, count),
+                    Points::Grid(steps) => grid(k, steps),
+                };
+                for x in &places {
+                    let item = minds.point_item(1, mixture(&family.corners, x));
+                    atoms.extend(family.prior.iter().map(|&(s, w)| (s, item, w / places.len() as f64)));
                 }
             }
             None => {
@@ -346,7 +368,12 @@ fn loss(minds: &Minds, t: &Tree, margin: &[f64], x: usize) -> f64 {
 
 /// One decision and its counts.
 fn row(problem: &Problem, args: &Args, draw: usize) -> Result<Map<String, J>, String> {
-    let points = args.get("points").map(|x| x.parse().map_err(|_| format!("bad --points {x}"))).transpose()?.map(|count| Points { count, draw, even: args.has("even") });
+    let points = match (args.int("points", 0) as usize, args.int("grid", 0) as usize) {
+        (0, 0) => None,
+        (0, steps) => Some(Points::Grid(steps)),
+        (count, _) if args.has("even") => Some(Points::Even(count, draw)),
+        (count, _) => Some(Points::Drawn(count, draw)),
+    };
     let mut minds = Minds::new(&problem.physics, problem.horizon, GAMMA, config(args.has("settle")));
     if let Some(limit) = args.get("limit") {
         minds.cap = Cap { products: limit.parse().map_err(|_| format!("bad --limit {limit}"))?, ..Cap::NONE };
@@ -425,6 +452,7 @@ pub fn main(argv: &[String]) -> Result<(), String> {
             found.insert("problem".into(), J::from(Path::new(path).file_stem().map(|x| x.to_string_lossy().into_owned())));
             found.insert("setting".into(), J::from(if args.has("settle") { "settle" } else { "" }));
             found.insert("points".into(), J::from(args.get("points")));
+            found.insert("grid".into(), J::from(args.get("grid")));
             found.insert("draw".into(), J::from(args.get("points").map(|_| draw)));
             writeln!(out, "{}", J::Object(found)).and_then(|_| out.flush()).map_err(|e| e.to_string())?;
         }
