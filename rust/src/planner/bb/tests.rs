@@ -2690,6 +2690,56 @@ fn a_later_decision_makes_no_tables() {
     assert!(fewer > 10, "{fewer} later decisions with less work");
 }
 
+/// What the later timing asks of the commands of all methods: the first decision finds nothing of the replay, a later one the laws of the physics and the
+/// tables over physical states, each with a clock of its own, and the row is the one without the second decision.
+#[test]
+fn every_command_makes_a_later_decision() {
+    use crate::run::{Args, Problem};
+    let words = |text: String| Args::parse(&text.split(' ').map(str::to_string).collect::<Vec<_>>());
+    let without_clocks = |mut row: Map<String, J>| {
+        let later = row.remove("again").map_or(0.0, |x| x["cpu_seconds"].as_f64().unwrap());
+        row.retain(|key, _| !key.ends_with("cpu_seconds"));
+        (row, later)
+    };
+    // Problems that belong to no study (`tests::MADE`).
+    for (domain, horizon, seed, steps) in [("uav", 3, 993000, 5), ("wumpus3", 2, 993201, 3)] {
+        belief::reset();
+        let solve = |more: &str| crate::exact::reference_command(&words(format!("--domain {domain} --level 2 --horizon {horizon} --seed {seed} --steps {steps} --cold{more}"))).unwrap();
+        let (plain, twice) = (solve(""), solve(" --again"));
+        let ((row, _), (same, later)) = (without_clocks(plain.clone()), without_clocks(twice));
+        assert!(row == same && later > 0.0, "{domain}: the exact solver");
+        let problem = Problem::from_json(plain.clone()).unwrap();
+        let plan = |more: &str| crate::planner::decide(&problem, &words(format!("--planner mcts --budget 25000 --modeled 70000 --particles 64 --profile certified --seed 5 --cold{more}"))).unwrap();
+        let ((row, _), (same, later)) = (without_clocks(plan("")), without_clocks(plan(" --again")));
+        assert!(row == same && later > 0.0, "{domain}: our planner with solved models");
+        // The check of the belief after the replay reads the texts of its states; the decision itself reads none.
+        let one = |replay: &str| {
+            let row = crate::planner::one_search::decide(&problem, &words(format!("--registered --clock --again --replay {replay}"))).unwrap();
+            assert!(row["cpu_seconds"].as_f64().unwrap() > 0.0 && row["again"]["cpu_seconds"].as_f64().unwrap() > 0.0);
+            problem.physics.laws_stored()
+        };
+        let read = one("search");
+        assert!(read[0] > 0 && read[1] > 0 && read[2] == 0 && one("exact") == read, "{domain}: the new search finds what its replay has read");
+        let known = made::Known::read(&words("--known none".into())).unwrap();
+        for method in ["bb", "bb-early", "hsvi-early"] {
+            let bb = |shared: bool| {
+                let how = command::How { limit: u64::MAX, memory: u64::MAX, trace: false, again: true, from_start: false, game: false, shared, clock: true };
+                let row = command::decision(&problem, method, Rules::named(method).unwrap(), how, &known).unwrap();
+                assert!(row["cpu_seconds"].as_f64().unwrap() > 0.0 && row["again"]["cpu_seconds"].as_f64().unwrap() > 0.0);
+                problem.physics.laws_stored()
+            };
+            let (after_one, after_own) = (bb(true), bb(false));
+            let mut e = Engine::new(problem.physics.clone(), problem.level, problem.horizon, Rules::named(method).unwrap(), u64::MAX);
+            let m = e.replayed(&build(&problem.physics, problem.level), &problem.history);
+            problem.physics.forget_laws();
+            e.restart(Forget::Everything);
+            assert!(e.decide(&m, None).0.is_ok());
+            let alone = problem.physics.laws_stored();
+            assert!(after_one == alone && after_own == alone, "{domain} {method}: a decision finds laws that its replay has read");
+        }
+    }
+}
+
 // ---------------------------------------------------------------- the made problems
 
 /// A listed belief is refused before i's decision: by the digest in the file, by the digest after the replay, and by the maker of problems.

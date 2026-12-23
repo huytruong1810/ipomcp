@@ -2255,6 +2255,9 @@ impl Engine {
                 f.qbar.clear();
                 f.alpha.clear();
             }
+            // As the timed program's cold decision (`Bank::forget`).
+            self.physics.forget_laws();
+            belief::forget_digests();
         }
         self.lists.forget_beliefs();
         self.tables_before = self.tables();

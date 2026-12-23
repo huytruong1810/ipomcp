@@ -29,7 +29,8 @@
 //!   all of them. `everything` adds up `rows`, `vector_rows`, `lookups`, `table_making`, `bookkeeping`, `scaled` and `equal`. The limits hold for the whole
 //!   game, which ends with the first decision that reaches one. Every belief on the way is looked up in LIST, and a game with one of them is refused.
 //! - `--clock`: `cpu_seconds`, the processor time from the first step of the decision to the action that it takes, the making of the tables over
-//!   physical states included; the later decision has a clock of its own. Without the flag no clock is read.
+//!   physical states included; the later decision has a clock of its own. Without the flag no clock is read. A decision finds nothing of the replay, not
+//!   even the laws of the physics (`Physics::forget_laws`); a later one finds these and the tables.
 
 use std::io::Write;
 use std::path::Path;

@@ -390,6 +390,9 @@ fn search(problem: &Problem, start: &Start, args: &Args) -> Result<Map<String, J
     row.insert("replay_work".into(), J::from(start.work));
     let mut minds = Minds::new(&problem.physics, problem.horizon, GAMMA, config);
     minds.cap = cap(args)?;
+    // The decision finds nothing of the replay, not even the laws of the physics, as the timed program's cold decision (`Bank::forget`).
+    problem.physics.forget_laws();
+    belief::forget_digests();
     if args.has("game") {
         row.extend(game(&mut minds, problem, args.has("clock"))?);
         return Ok(row);
