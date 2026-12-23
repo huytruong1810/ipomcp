@@ -97,15 +97,38 @@ fn blind(seed: u64) -> Small {
     small
 }
 
+/// A small domain in which agent i's last observation tells that the other agent has just played its last action, so what an open model does can be seen
+/// that no solved one can cause; and in which most of what agent i gets is above 0, so what follows is worth something.
+fn telling(seed: u64) -> Small {
+    let mut small = Small::new(seed);
+    small.seed += 1 << 41;
+    let (last, others) = (small.observations - 1, small.actions[1]);
+    for row in 0..small.rewards.len() {
+        small.rewards[row][0] += 4.0;
+        let law = &mut small.seen[2 * row];
+        law[last] = if row % others + 1 == others { max(law[last], 0.5) } else { 0.0 };
+        if law.iter().sum::<f64>() <= 0.0 {
+            law[0] = 1.0;
+        }
+        let total: f64 = law.iter().sum();
+        law.iter_mut().for_each(|p| *p /= total);
+    }
+    small
+}
+
 fn problem_of(domain: &str, corners: usize, horizon: usize, steps: usize, seed: u64) -> Option<Problem> {
-    let physics = if domain == "blind" { Rc::new(crate::physics::Tables::new(blind(seed), &format!("blind-{seed}"))) } else { physics_of(domain, seed) };
+    let physics: Rc<dyn Physics> = match domain {
+        "blind" => Rc::new(crate::physics::Tables::new(blind(seed), &format!("blind-{seed}"))),
+        "telling" => Rc::new(crate::physics::Tables::new(telling(seed), &format!("telling-{seed}"))),
+        _ => physics_of(domain, seed),
+    };
     for attempt in 0..20 {
         let mut rng = PyRandom::from_text(&format!("density-test/{domain}/{corners}/{horizon}/{steps}/{seed}/{attempt}"));
         let starts: Vec<u32> = physics.initial().iter().map(|x| x.0).collect();
         let families = if domain == "blind" && starts.len() == corners {
             // Each corner is sure of one state. Whatever the agent sees, it stays so, and the cells after all histories share their tiles.
             vec![Family { prior: physics.initial().to_vec(), corners: starts.iter().map(|&s| vec![(s, 1.0)]).collect() }]
-        } else if ["small", "blind"].contains(&domain) || !domain.contains('+') && rng.choice(2) == 0 && domain.starts_with("tiger") {
+        } else if ["small", "blind", "telling"].contains(&domain) || !domain.contains('+') && rng.choice(2) == 0 && domain.starts_with("tiger") {
             random_families(&*physics, corners, &mut rng)
         } else {
             families(&*physics, domain, corners).ok()?
@@ -658,6 +681,11 @@ fn densities_where_two_actions_are_equally_good() {
 }
 
 #[test]
+fn densities_where_an_observation_tells_what_the_other_agent_did() {
+    run_densities(&["telling 2 2 1 0-39", "telling 2 3 0 0-9", "telling 2 2 1 0-19 0 all 4", "telling 2 2 1 0-19 0 all 1e300 every"]);
+}
+
+#[test]
 fn densities_between_aims() {
     run_densities(&["tiger-joint-v1+own+friend 2 2 1 0-1", "uav-v4+own,post00x10+own,post22x10 2 2 1 0-1", "rc-cap4-v2+own,post0x10+own,post7x10 2 4 1 0-1", "rc-cap4-v1+own+post0x10+post7x10 3 3 1 0-0", "pe-r5-v1-exits+fear,cost,exit56x200+fear,cost,exit59x200 2 3 1 0-0"]);
 }
@@ -764,6 +792,8 @@ fn joined_models() {
         "small 3 2 1 0-9",
         "blind 2 2 0 0-19",
         "blind 2 3 1 0-14",
+        "telling 2 2 1 0-39",
+        "telling 2 3 0 0-14",
         "tiger-joint-v1 2 3 0 0-1",
         "tiger-joint-v3 2 2 2 0-3",
         "tiger-joint-v1+own+friend 2 2 1 0-1",
