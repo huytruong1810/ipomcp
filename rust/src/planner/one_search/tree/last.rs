@@ -138,13 +138,13 @@ impl Minds {
             let x = if done { self.stand_in(1 - t.agent, None, possible) } else { x };
             found.entry(x).or_default().extend(mass);
         }
-        Ok(found.into_iter().map(|(x, mass)| (x, merged(mass, Vec::new()))).collect())
+        Ok(found.into_iter().map(|(x, mass)| (x, merged(mass, Vec::new(), &mut self.counts.added[t.level]))).collect())
     }
 
     /// All mass that has come to a history, by the items that hold it now.
     pub(super) fn all_there(&mut self, t: &Tree, n: u32) -> Result<Vec<Atom>, Error> {
         let Some(whole) = &t.nodes[n as usize].whole else { return Ok(Vec::new()) };
-        self.counts.reads[t.level] += whole.1.len() as u64;
+        (self.counts.reads[t.level], self.counts.added[t.level]) = (self.counts.reads[t.level] + whole.1.len() as u64, self.counts.added[t.level] + whole.1.len() as u64);
         let mass = whole.1.chunk_by(|x, y| x.1 == y.1).map(|group| (group[0].1, group.iter().map(|x| (x.0, x.2 * whole.2)).collect())).collect();
         Ok(self.by_actions(t, mass)?.into_iter().flat_map(|(x, mass)| mass.into_iter().map(move |(s, w)| (s, x, w))).collect())
     }
@@ -204,7 +204,7 @@ impl Minds {
         // The tables of the last step are the rewards, below and above.
         let table = self.side[t.agent].pair(1, s).lo;
         let row: Box<[f64]> = (0..own * others).map(|k| if possible >> (k % others) & 1 == 1 { weight * table[k] } else { 0.0 }).collect();
-        self.counts.lookups[t.level] += (own * possible.count_ones() as usize) as u64;
+        self.counts.lookups[t.level] += (0..own * others).filter(|&k| possible >> (k % others) & 1 == 1 && table[k] != 0.0).count() as u64;
         let node = &mut t.nodes[n as usize];
         match node.at.get(&x) {
             Some(&e) => {

@@ -150,10 +150,12 @@ impl Minds {
     pub(super) fn arrive_late(&mut self, t: &mut Tree, since: usize, item: u32, mass: Vec<(u32, f64)>) -> Result<(), Error> {
         self.meet(item)?;
         if let Some(parts) = self.items[item as usize].parts.clone() {
+            self.counts.added[t.level] += (parts.len() * mass.len()) as u64;
             return parts.iter().try_for_each(|&(part, share)| self.arrive_late(t, since, part, scaled(&mass, share)));
         }
         if since == NOW {
             t.arrived += mass.iter().map(|x| x.1).sum::<f64>();
+            self.counts.added[t.level] += mass.len() as u64;
             return self.arrive(t, 0, item, mass);
         }
         let others = self.side[t.agent].others;
@@ -188,7 +190,7 @@ impl Minds {
                 }
             }
         }
-        late.mass = merged(std::mem::take(&mut late.mass), mass);
+        late.mass = merged(std::mem::take(&mut late.mass), mass, &mut self.counts.added[t.level]);
         t.past.late[k as usize] = Some(late);
         t.past.new.iter_mut().for_each(|new| new.push(k));
         self.measure(t, k);
@@ -253,7 +255,8 @@ impl Minds {
         // From here on nothing can fail.
         self.pass(t, k);
         for (next, mass) in after {
-            self.arrive_late(t, since - 1, next, merged(mass, Vec::new()))?;
+            let mass = merged(mass, Vec::new(), &mut self.counts.added[t.level]);
+            self.arrive_late(t, since - 1, next, mass)?;
         }
         Ok(true)
     }

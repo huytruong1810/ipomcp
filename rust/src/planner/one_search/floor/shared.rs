@@ -138,6 +138,7 @@ impl Floor {
             Some(open) => open.0,
             // The others had settled it.
             None => self.beliefs[p.belief as usize].support.iter().fold(vec![0.0; side.n], |sum, &(s, w)| {
+                counts.added[1] += side.n as u64;
                 let known = side.known(p.r, s);
                 sum.iter().enumerate().map(|(a, v)| v + w * known.1[a]).collect()
             }).into(),
@@ -242,6 +243,7 @@ impl Floor {
             };
         }
         let value = average.reward + side.gamma * later;
+        counts.added[1] += (average.reward != 0.0) as u64;
         shared.returns.insert((point, a as u8, s), value);
         value
     }

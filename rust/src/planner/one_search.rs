@@ -184,6 +184,13 @@ pub struct Counts {
     /// The bookkeeping, no work: numbers read from what a search keeps (masses, bounds, sums, lists, plans) to choose, to add up, to compare and to
     /// bring its plans up to date, as far as they are no part of a product.
     pub reads: [u64; LEVELS],
+    /// In no other counter, and printed by `density` alone. `scaled`: two for every mass of a belief, a history or a corner that has been put
+    /// together, for the whole that it is added to and divided by. `equal`: one for every mass that is compared with that of an equal one. `added`:
+    /// masses and numbers that are added up without a product of their own, all of them if there are two or more; the mass that is handed to the
+    /// parts of a cell; and products with a reward that is not 0.
+    pub scaled: [u64; LEVELS],
+    pub equal: [u64; LEVELS],
+    pub added: [u64; LEVELS],
     /// Actions opened at a history, histories with mass, rounds.
     pub opened: [u64; LEVELS],
     pub nodes: [u64; LEVELS],
@@ -207,6 +214,17 @@ impl Counts {
     /// The products and the look-ups: the measure of the work, which `--budget` limits.
     pub fn work(&self) -> u64 {
         self.products() + self.lookups.iter().chain(&self.asked).sum::<u64>()
+    }
+
+    /// The work, the bookkeeping, and what no other counter holds.
+    pub fn all(&self) -> u64 {
+        self.work() + self.reads.iter().chain(&self.scaled).chain(&self.equal).chain(&self.added).sum::<u64>()
+    }
+
+    /// A belief or a history with so many masses has been put together, and an equal one was looked for.
+    fn finished(&mut self, level: usize, masses: usize) {
+        self.scaled[level] += 2 * masses as u64;
+        self.equal[level] += masses as u64;
     }
 }
 
@@ -428,14 +446,15 @@ impl Minds {
     /// The search of agent i's own decision from its nested belief.
     pub fn root_of(&mut self, model: &Model) -> Result<Tree, Error> {
         let atoms = self.atoms_of(model)?;
-        self.plant(model.frame.agent, model.frame.level, by_item(atoms).1)
+        let mass = self.gathered(model.frame.level, atoms).1;
+        self.plant(model.frame.agent, model.frame.level, mass)
     }
 
     /// The same from the belief before `history`, (own action, own observation) for each step so far. Without `Config::open_past` the
     /// models met at those steps are settled first, the earliest ones first.
     pub fn root_since(&mut self, model: &Model, history: &[(usize, u32)]) -> Result<Tree, Error> {
         let atoms = self.atoms_of(model)?;
-        let mass = by_item(atoms).1.into_iter().map(|(item, mass)| (history.len(), item, mass)).collect();
+        let mass = self.gathered(model.frame.level, atoms).1.into_iter().map(|(item, mass)| (history.len(), item, mass)).collect();
         let mut t = self.plant_later(model.frame.agent, model.frame.level, history.to_vec(), mass)?;
         while !self.config.open_past
             && let Some(first) = t.past.first()
@@ -448,6 +467,7 @@ impl Minds {
 
     /// The level-1 model with this belief (sorted by state, of total 1).
     fn point_item(&mut self, agent: usize, support: Vec<(u32, f64)>) -> u32 {
+        self.counts.finished(1, support.len());
         let belief = self.floor[agent].model(support, self.side[agent].n);
         self.point_item_at(agent, belief)
     }
@@ -524,7 +544,7 @@ impl Minds {
 
     /// The model of level 2 or above with these atoms, in any order and scale.
     fn tree_item(&mut self, agent: usize, level: usize, atoms: Vec<Atom>) -> Result<u32, Error> {
-        let (flat, mass) = by_item(atoms);
+        let (flat, mass) = self.gathered(level, atoms);
         let key: Box<[(u32, u32, u64)]> = flat.iter().map(|&(s, m, w)| (s, m, quantized(w))).collect();
         if let Some(found) = self.trees.get(&(agent, level, key.clone())) {
             for (item, atoms) in found {
@@ -536,6 +556,14 @@ impl Minds {
         let item = self.new_tree_item(agent, level, Vec::new(), mass.into_iter().map(|(item, mass)| (NOW, item, mass)).collect())?;
         self.trees.entry((agent, level, key)).or_default().push((item, flat.into()));
         Ok(item)
+    }
+
+    /// `by_item`, counted.
+    fn gathered(&mut self, level: usize, atoms: Vec<Atom>) -> (Vec<Atom>, Vec<(u32, Vec<(u32, f64)>)>) {
+        let (flat, mass, joined) = by_item(atoms);
+        self.counts.added[level] += joined;
+        self.counts.finished(level, flat.len());
+        (flat, mass)
     }
 
     fn new_tree_item(&mut self, agent: usize, level: usize, steps: Vec<(usize, u32)>, mass: Vec<Waiting>) -> Result<u32, Error> {
@@ -683,9 +711,10 @@ fn same(x: &[Atom], y: &[Atom]) -> bool {
     x.len() == y.len() && x.iter().zip(y).all(|(x, y)| (x.0, x.1) == (y.0, y.1)) && x.iter().zip(y).map(|(x, y)| (x.2 - y.2).abs()).sum::<f64>() <= SAME
 }
 
-/// Atoms merged, scaled to total 1 and sorted by (item, state); the same as one mass over states for each item.
-fn by_item(mut atoms: Vec<Atom>) -> (Vec<Atom>, Vec<(u32, Vec<(u32, f64)>)>) {
+/// Atoms merged, scaled to total 1 and sorted by (item, state); the same as one mass over states for each item; and how many were added up.
+fn by_item(mut atoms: Vec<Atom>) -> (Vec<Atom>, Vec<(u32, Vec<(u32, f64)>)>, u64) {
     atoms.sort_by_key(|x| (x.1, x.0));
+    let joined = atoms.chunk_by(|x, y| (x.0, x.1) == (y.0, y.1)).map(in_a_sum).sum();
     let mut flat: Vec<Atom> = Vec::with_capacity(atoms.len());
     for (s, m, w) in atoms {
         match flat.last_mut() {
@@ -696,7 +725,12 @@ fn by_item(mut atoms: Vec<Atom>) -> (Vec<Atom>, Vec<(u32, Vec<(u32, f64)>)>) {
     let total: f64 = flat.iter().map(|x| x.2).sum();
     flat.iter_mut().for_each(|x| x.2 /= total);
     let mass = flat.chunk_by(|x, y| x.1 == y.1).map(|group| (group[0].1, group.iter().map(|x| (x.0, x.2)).collect())).collect();
-    (flat, mass)
+    (flat, mass, joined)
+}
+
+/// How many numbers are added up in a sum of these: none if there is one.
+fn in_a_sum<T>(parts: &[T]) -> u64 {
+    if parts.len() > 1 { parts.len() as u64 } else { 0 }
 }
 
 impl Minds {

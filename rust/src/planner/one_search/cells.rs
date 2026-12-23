@@ -457,7 +457,7 @@ impl Minds {
             return Ok(self.point_item_at(agent, first));
         }
         let exact: Vec<f64> = given.iter().map(|g| g.1).chain(simplices.iter().flat_map(|x| x.0.iter().flat_map(|c| c.iter().copied()))).collect();
-        self.counts.reads[1] += exact.len() as u64;
+        self.counts.equal[1] += exact.len() as u64;
         let key: Box<[u64]> = given.iter().map(|g| g.0 as u64).chain(exact.iter().map(|&x| quantized(x))).collect();
         if let Some(found) = self.cells[agent].index.get(&key)
             && let Some(at) = found.iter().find(|x| x.0.iter().zip(&exact).map(|(x, y)| (x - y).abs()).sum::<f64>() <= SAME)
@@ -481,7 +481,8 @@ impl Minds {
     fn corner(&mut self, agent: usize, given: &Given, place: Place) -> Rc<Corner> {
         let parts: Vec<f64> = given.iter().zip(place.iter()).map(|(g, x)| g.1 * x).collect();
         let weight: f64 = parts.iter().sum();
-        self.counts.asked[1] += 2 * parts.len() as u64;
+        self.counts.asked[1] += parts.len() as u64;
+        self.counts.scaled[1] += 2 * parts.len() as u64;
         let position: Place = parts.iter().map(|x| if weight > 0.0 { x / weight } else { 0.0 }).collect();
         // The corners of the first tile are the given beliefs that are possible.
         let parts = given.iter().zip(position.iter()).filter(|x| x.0.1 > 0.0).map(|x| *x.1).collect();
@@ -621,6 +622,7 @@ impl Minds {
         let todo = std::mem::take(&mut self.cells[agent].cells[id].simplices);
         assert!(!todo.is_empty(), "This cell has been cut before");
         let whole: f64 = todo.iter().map(|s| s.volume).sum();
+        self.counts.added[1] += todo.len() as u64;
         let mut found: Vec<(bool, Simplex)> = Vec::new();
         todo.into_iter().for_each(|simplex| self.sort_out(agent, id, simplex, latest, &mut found));
         let mut groups: Vec<(bool, u32, Vec<Simplex>)> = Vec::new();
@@ -648,6 +650,8 @@ impl Minds {
             return;
         }
         let given = self.cells[agent].cells[id].given.clone();
+        // Their volumes are added up, by part, and each sum is divided by the whole.
+        self.counts.scaled[1] += groups.iter().map(|x| x.2.len() + 1).sum::<usize>() as u64;
         let part = |(done, possible, simplices): (bool, u32, Vec<Simplex>)| {
             let share = simplices.iter().map(|s| s.volume).sum::<f64>() / whole;
             (self.cell_item(agent, simplices, given.clone(), chart, Verdict { possible, certain: if done { possible } else { 0 } }), share)
@@ -793,6 +797,7 @@ impl Minds {
             piece.corners[k] = corner.clone();
             piece
         };
+        self.counts.asked[1] += pieces.len() as u64;
         (corner.clone(), pieces.into_iter().map(piece).collect())
     }
 
@@ -843,7 +848,9 @@ impl Minds {
         }
         self.counts.updates[1] += mass.len() as u64;
         mass.sort_unstable_by_key(|x| x.0);
-        let belief = self.floor[agent].model(normalized(mass.into_iter()).1, self.side[agent].n);
+        let support = normalized(mass.into_iter()).1;
+        self.counts.finished(1, support.len());
+        let belief = self.floor[agent].model(support, self.side[agent].n);
         self.know_at(agent, belief);
         belief
     }
@@ -1041,6 +1048,7 @@ impl Minds {
         self.counts.asked[1] += (at.len() * (at.len() + 2)) as u64;
         let given = self.cells[agent].charts[chart][0].corners.iter().map(|c| (c.0, c.1.iter().zip(place.iter()).map(|(x, y)| x * y).sum()));
         let given: Vec<(u32, f64)> = given.filter(|x| x.1 > 0.0).collect();
+        self.counts.asked[1] += (at.len() * at.len()) as u64;
         let belief = self.mixture(agent, &given);
         // The value of an action is convex: here it lies below the mixture of the values at the corners.
         let total: f64 = at.iter().sum();
@@ -1058,6 +1066,7 @@ impl Minds {
         let new: Vec<f64> = old.iter().map(|p| self.plan_at(agent, p.name, belief)).collect();
         let wide = self.near(agent);
         let mut next = vec![usize::MAX; corners.len()];
+        self.counts.asked[1] += pieces.len() as u64;
         for (k, share) in pieces {
             let mut corners = corners.clone();
             corners[k] = (belief, place.clone());
@@ -1092,6 +1101,8 @@ impl Minds {
                 let found = |after: &Option<After>| after.as_ref().and_then(|a| a.binary_search_by_key(&o, |x| x.0).ok().map(|at| a[at]));
                 let next: Vec<(u32, f64)> = given.iter().zip(&after).map(|(g, after)| found(after).map_or((NONE, 0.0), |(_, p, belief)| (belief, g.1 * p))).collect();
                 let top = next.iter().fold(0.0, |m, g| max(m, g.1));
+                // The part of each given belief times the probability of the observation there, divided by the largest.
+                (self.counts.asked[1], self.counts.scaled[1]) = (self.counts.asked[1] + next.len() as u64, self.counts.scaled[1] + next.len() as u64);
                 Ok((o, self.region(agent, next.into_iter().map(|g| (g.0, g.1 / top)).collect(), simplices.clone())?))
             })
             .collect()
@@ -1112,6 +1123,7 @@ impl Minds {
             .chunk_by(|x, y| x.0 == y.0)
             .map(|group| {
                 let (p, support) = normalized(group.iter().map(|x| (x.1, x.2)));
+                self.counts.finished(1, support.len());
                 (group[0].0, p, self.floor[agent].model(support, self.side[agent].n))
             })
             .collect();

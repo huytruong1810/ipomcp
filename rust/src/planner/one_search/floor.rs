@@ -164,8 +164,9 @@ impl Floor {
         self.beliefs[belief as usize].support.clone()
     }
 
-    /// One pass over the belief: the reward of action `a` and the following belief after every observation.
-    fn open(&mut self, side: &mut Side, share: bool, belief: u32, a: usize, rows: &mut u64) -> Rc<Opening> {
+    /// One pass over the belief: the reward of action `a` and the following belief after every observation. `search`: the products are those of an
+    /// opening, not of an update.
+    fn open(&mut self, side: &mut Side, share: bool, belief: u32, a: usize, counts: &mut Counts, search: bool) -> Rc<Opening> {
         if let Some(o) = &self.beliefs[belief as usize].opened[a] {
             return o.clone();
         }
@@ -175,13 +176,15 @@ impl Floor {
         for &(s, p) in support.iter() {
             let average = side.average(s, a);
             reward += p * average.reward;
-            *rows += average.own;
+            *if search { &mut counts.rows[1] } else { &mut counts.updates[1] } += average.own;
+            counts.added[1] += (average.reward != 0.0) as u64;
             flat.extend(average.rows.iter().map(|&(o, t, w)| (o, t, p * w)));
         }
         flat.sort_unstable_by_key(|x| (x.0, x.1));
         let (mut following, mut by_observation): (Vec<(u32, f64)>, Vec<(u32, u32)>) = (Vec::new(), Vec::new());
         for group in flat.chunk_by(|x, y| x.0 == y.0) {
             let (total, support) = normalized(group.iter().map(|x| (x.1, x.2)));
+            counts.finished(1, support.len());
             // Without the shared graph every model has a tree of its own, as in the prototypes.
             let next = if share { self.model(support, side.n) } else { self.fresh(support, side.n) };
             by_observation.push((group[0].0, next));
@@ -190,6 +193,9 @@ impl Floor {
                 None => following.push((next, total)),
             }
         }
+        // Observations after which it believes the same are added up.
+        let alike = |next: u32| by_observation.iter().filter(|x| x.1 == next).count();
+        counts.added[1] += following.iter().map(|x| alike(x.0)).filter(|&n| n > 1).sum::<usize>() as u64;
         let opening = Rc::new(Opening { reward, following: following.into(), by_observation: by_observation.into() });
         self.beliefs[belief as usize].opened[a] = Some(opening.clone());
         opening
@@ -198,7 +204,7 @@ impl Floor {
     /// (observation, following belief) after action `a`: with the shared graph for every observation, else only for the one that is asked.
     pub fn after(&mut self, side: &mut Side, counts: &mut Counts, share: bool, belief: u32, a: usize, observation: u32) -> Vec<(u32, u32)> {
         if share {
-            let after = self.open(side, true, belief, a, &mut counts.updates[1]).by_observation.to_vec();
+            let after = self.open(side, true, belief, a, counts, false).by_observation.to_vec();
             self.spread(side, counts, belief, a);
             return after;
         }
@@ -216,7 +222,9 @@ impl Floor {
             return Vec::new();
         }
         mass.sort_unstable_by_key(|x| x.0);
-        vec![(observation, self.model(normalized(mass.into_iter()).1, side.n))]
+        let after = normalized(mass.into_iter()).1;
+        counts.finished(1, after.len());
+        vec![(observation, self.model(after, side.n))]
     }
 
     /// The belief with r steps to go; at first every action has the interval that the tables give.
@@ -445,7 +453,7 @@ impl Floor {
         if r == 1 || weight * (self.points[point as usize].up[a] - self.points[point as usize].lo[a]) <= narrow {
             return false;
         }
-        self.open(side, config.share, belief, a, &mut counts.rows[1]);
+        self.open(side, config.share, belief, a, counts, true);
         counts.opened[1] += 1;
         // Opening it here may have made this point itself anew below; it is not joined yet, since a belief never follows itself with r steps.
         self.link(side, counts, point, a);

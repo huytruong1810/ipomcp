@@ -30,7 +30,7 @@ use serde_json::{json, Map, Value as J};
 
 use super::aims::{self, Aims};
 use super::cells::{vertex, Given};
-use super::{bits, by_item, undecided, Atom, Cap, Config, Item, Kind, Minds, Tree};
+use super::{bits, undecided, Atom, Cap, Config, Item, Kind, Minds, Tree};
 use crate::belief::Error;
 use crate::num::{argmin, max};
 use crate::physics::Physics;
@@ -327,6 +327,7 @@ impl Points {
 /// The item of all models of a family.
 fn whole(minds: &mut Minds, family: &Family) -> Result<u32, Error> {
     let (n, k) = (minds.side[1].n, family.corners.len());
+    family.corners.iter().for_each(|belief| minds.counts.finished(1, belief.len()));
     let given: Given = family.corners.iter().map(|belief| (minds.floor[1].model(belief.clone(), n), 1.0)).collect();
     minds.region(1, given, vec![((0..k).map(|c| vertex(k, c)).collect(), 1.0)])
 }
@@ -346,6 +347,7 @@ pub fn begin(minds: &mut Minds, problem: &Problem, points: Option<Points>) -> Re
             Some(points) => {
                 let places = points.places(f, family.corners.len());
                 for x in &places {
+                    minds.counts.updates[1] += family.corners.iter().map(|belief| belief.len()).sum::<usize>() as u64;
                     let item = minds.point_item(1, mixture(&family.corners, x));
                     atoms.extend(family.prior.iter().map(|&(s, w)| (s, item, w / places.len() as f64)));
                 }
@@ -361,7 +363,8 @@ pub fn begin(minds: &mut Minds, problem: &Problem, points: Option<Points>) -> Re
         let item = anybody(minds, 1);
         atoms.extend(problem.families.iter().flat_map(|f| f.prior.iter()).map(|&(s, w)| (s, item, w * problem.unknown)));
     }
-    let mass = by_item(atoms).1.into_iter().map(|(item, mass)| (problem.history.len(), item, mass)).collect();
+    minds.counts.updates[2] += if points.is_some() || problem.unknown > 0.0 { atoms.len() as u64 } else { 0 };
+    let mass = minds.gathered(2, atoms).1.into_iter().map(|(item, mass)| (problem.history.len(), item, mass)).collect();
     minds.plant_later(0, 2, problem.history.clone(), mass)
 }
 
@@ -452,9 +455,12 @@ fn row(problem: &Problem, args: &Args, draw: usize) -> Result<Map<String, J>, St
     out.insert("products".into(), J::from(c.products()));
     out.insert("work".into(), J::from(c.work()));
     out.insert("reads".into(), J::from(c.reads.iter().sum::<u64>()));
+    // The rule of counting of the comparisons: the work, the bookkeeping, what neither holds, and the making of the tables over physical states.
+    out.insert("everything".into(), J::from(c.all() + minds.table_products().iter().sum::<u64>()));
+    out.insert("table_products".into(), J::from(minds.table_products().to_vec()));
     out.insert("histories".into(), J::from(tree.nodes.len()));
     // Every counter by itself, by level of the agent whose problem it is.
-    let kinds = [("rows", c.rows), ("updates", c.updates), ("vectors", c.vectors), ("plans", c.plans), ("lookups", c.lookups), ("asked", c.asked), ("reads", c.reads), ("rounds", c.rounds)];
+    let kinds = [("rows", c.rows), ("updates", c.updates), ("vectors", c.vectors), ("plans", c.plans), ("lookups", c.lookups), ("asked", c.asked), ("reads", c.reads), ("scaled", c.scaled), ("equal", c.equal), ("added", c.added), ("rounds", c.rounds)];
     out.insert("counted".into(), J::Object(kinds.iter().map(|(name, by_level)| (name.to_string(), J::from(by_level.to_vec()))).collect()));
     if args.has("map") {
         // By family: where it stands, and what is known about the first actions of the other agent over its mixtures.

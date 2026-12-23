@@ -360,9 +360,14 @@ fn somebody(problem: &Problem, others: &Others, which: usize) -> Rc<Model> {
     others.model(&raw.into_iter().map(|(s, w)| (s, w / total)).collect::<Vec<_>>())
 }
 
+/// How the message begins if a decision has no exact values: a model has met an observation that it holds impossible, or what the agent has seen
+/// is impossible with these models. With single models in the place of a density this may happen, since each belief stands for itself alone.
+const NO_VALUES: &str = "no exact values: ";
+
 /// The exact values of the own actions at the decision and the probability of what the agent has seen, from one model for each piece, by family,
 /// and from `somebody` in the place of an unknown agent.
 fn exact_values(problem: &Problem, pieces: &[Pieces], which: usize) -> Result<(Vec<f64>, f64), String> {
+    let none = |e: Error| if matches!(e, Error::Unsupported(_)) { format!("{NO_VALUES}{e}") } else { e.to_string() };
     let mut others = Others::new(&problem.physics, problem.horizon);
     let mut rows = Vec::new();
     if problem.unknown > 0.0 {
@@ -378,11 +383,11 @@ fn exact_values(problem: &Problem, pieces: &[Pieces], which: usize) -> Result<(V
     let mut own = belief::model(&belief::frame(0, 2, &problem.physics), Some(belief::from_rows(rows).unwrap()));
     let mut probability = 1.0;
     for &(a, o) in &problem.history {
-        let branches = others.exact.branches(&own, a).map_err(|e| e.to_string())?;
-        let next = branches.successors.iter().find(|x| x.0 == o).ok_or("the history is impossible")?;
+        let branches = others.exact.branches(&own, a).map_err(none)?;
+        let next = branches.successors.iter().find(|x| x.0 == o).ok_or_else(|| format!("{NO_VALUES}the history is impossible"))?;
         (own, probability) = (next.2.clone(), probability * next.1);
     }
-    let q = others.exact.q_values(&own, problem.horizon).map_err(|e| e.to_string())?;
+    let q = others.exact.q_values(&own, problem.horizon).map_err(none)?;
     Ok((q.to_vec(), probability))
 }
 
@@ -497,7 +502,7 @@ fn run_densities(lines: &[&str]) {
                     _ => Points::Mean,
                 }
             });
-            let (mut here, mut seen, mut rounds, mut proven) = (0, 0, 0, 0);
+            let (mut here, mut seen, mut rounds, mut proven, mut none) = (0, 0, 0, 0, 0);
             for seed in first.parse::<u64>().unwrap()..=last.parse::<u64>().unwrap() {
                 belief::reset();
                 let Some(mut problem) = problem_of(words[0], number(1), number(2), number(3), seed) else { continue };
@@ -505,11 +510,12 @@ fn run_densities(lines: &[&str]) {
                 here += 1;
                 match examine_density(&problem, points, seed) {
                     Ok((s, r, p)) => (seen, rounds, proven) = (seen + s, rounds + r, proven + p),
+                    Err(text) if points.is_some() && text.starts_with(NO_VALUES) => none += 1,
                     Err(text) => wrong.push(format!("{line}, seed {seed}: {text}")),
                 }
             }
-            println!("{line}: {here} problems, models seen in {seen} cells, {rounds} rounds, {proven} proofs, {} wrong so far", wrong.len());
-            problems += here;
+            println!("{line}: {here} problems, models seen in {seen} cells, {rounds} rounds, {proven} proofs, {none} without exact values, {} wrong so far", wrong.len());
+            problems += here - none;
         }
         for text in wrong.iter().take(8) {
             println!("  WRONG {}", text.chars().take(700).collect::<String>());

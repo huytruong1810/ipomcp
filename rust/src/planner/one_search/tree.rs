@@ -15,7 +15,7 @@ use std::rc::Rc;
 use rustc_hash::FxHashMap;
 
 use super::sum::Sum;
-use super::{bits, by_item, quantized, same, undecided, verdict, Atom, Item, Kind, Minds, Order, Verdict, SAME};
+use super::{bits, in_a_sum, quantized, same, undecided, verdict, Atom, Item, Kind, Minds, Order, Verdict, SAME};
 use crate::belief::Error;
 use crate::exact::TIE_TOLERANCE;
 use crate::num::{argmax, argmin, max};
@@ -302,11 +302,12 @@ fn scaled(mass: &[(u32, f64)], share: f64) -> Vec<(u32, f64)> {
     mass.iter().map(|&(s, w)| (s, w * share)).collect()
 }
 
-/// The sum of two masses, each sorted by state.
-fn merged(x: Vec<(u32, f64)>, y: Vec<(u32, f64)>) -> Vec<(u32, f64)> {
+/// The sum of two masses, each sorted by state. `added` counts.
+fn merged(x: Vec<(u32, f64)>, y: Vec<(u32, f64)>, added: &mut u64) -> Vec<(u32, f64)> {
     let mut all = x;
     all.extend(y);
     all.sort_by_key(|v| v.0);
+    *added += all.chunk_by(|x, y| x.0 == y.0).map(in_a_sum).sum::<u64>();
     let mut out: Vec<(u32, f64)> = Vec::with_capacity(all.len());
     for (s, w) in all {
         match out.last_mut() {
@@ -394,6 +395,7 @@ impl Minds {
     fn arrive(&mut self, t: &mut Tree, n: u32, item: u32, mass: Vec<(u32, f64)>) -> Result<(), Error> {
         self.meet(item)?;
         if let Some(parts) = self.items[item as usize].parts.clone() {
+            self.counts.added[t.level] += (parts.len() * mass.len()) as u64;
             return parts.iter().try_for_each(|&(part, share)| self.arrive(t, n, part, scaled(&mass, share)));
         }
         let Item { done, version, level, .. } = self.items[item as usize];
@@ -401,6 +403,8 @@ impl Minds {
         let (own, others) = (side.n, side.others);
         let node = &mut t.nodes[n as usize];
         let (mut up, mut lo) = (vec![0.0; own * others], vec![0.0; own * others]);
+        // With `Config::last`: a reward of 0 is not multiplied.
+        let (mut zeros, only_paying) = (0, node.r == 1 && self.config.last);
         for &(s, w) in &mass {
             if level == 0 {
                 // Its later actions are drawn from the same law, so the tables of that law hold.
@@ -409,6 +413,7 @@ impl Minds {
                     up[k] += w * known.1[k / others];
                     lo[k] += w * known.0[k / others];
                 }
+                zeros += if only_paying { known.0.iter().filter(|&&v| v == 0.0).count() * others } else { 0 };
                 continue;
             }
             let pair = side.pair(node.r, s);
@@ -416,8 +421,9 @@ impl Minds {
                 up[k] += w * pair.up[k];
                 lo[k] += w * pair.lo[k];
             }
+            zeros += if only_paying { pair.lo.iter().filter(|&&v| v == 0.0).count() } else { 0 };
         }
-        self.counts.lookups[t.level] += (mass.len() * own * others * if node.r == 1 { 1 } else { 2 }) as u64;
+        self.counts.lookups[t.level] += (mass.len() * own * others * if node.r == 1 { 1 } else { 2 } - zeros) as u64;
         let there = node.at.get(&item).copied().filter(|&e| node.entries[e as usize].passed == 0);
         let opened = (0..own).filter(|&a| node.acts[a].opened).fold(0, |m, a| m | 1 << a);
         if opened != 0 {
@@ -434,7 +440,7 @@ impl Minds {
             Some(e) => {
                 let entry = &mut node.entries[e as usize];
                 self.counts.reads[t.level] += entry.mass.len() as u64;
-                entry.mass = merged(std::mem::take(&mut entry.mass), mass);
+                entry.mass = merged(std::mem::take(&mut entry.mass), mass, &mut self.counts.added[t.level]);
                 if !entry.flows.is_empty() {
                     // The mass is another one now.
                     entry.up = std::mem::take(&mut entry.alone);
@@ -549,6 +555,7 @@ impl Minds {
                     let event = self.side[t.agent].event(s, a, b);
                     self.counts.rows[t.level] += if level == 0 { event.own } else { event.both };
                     reward += w * q * event.reward;
+                    self.counts.added[t.level] += (event.reward != 0.0) as u64;
                     for x in event.next.iter() {
                         let x_w = w * q * x.p;
                         if level == 0 {
@@ -634,6 +641,7 @@ impl Minds {
         for (k, (observations, mass)) in alike.iter().enumerate() {
             let Some(there) = way(observations[0].0).filter(|there| there.1 == old).map(|there| atoms(mass, there.2)) else { continue };
             self.counts.reads[t.level] += here.len() as u64;
+            self.counts.scaled[t.level] += (here.len() + there.len()) as u64;
             let total: f64 = there.iter().map(|x| x.2).sum();
             let far: f64 = here.iter().zip(&there).map(|(x, y)| (x.2 - y.2).abs()).sum();
             if here.len() == there.len() && here.iter().zip(&there).all(|(x, y)| (x.0, x.1) == (y.0, y.1)) && far <= 0.5 * SAME * total {
@@ -651,6 +659,7 @@ impl Minds {
         let way = t.nodes[n as usize].acts[a].kids.iter().position(|k| k.0 == o);
         let (old, factor) = way.map_or((None, 1.0), |k| (Some(t.nodes[n as usize].acts[a].kids[k].1), t.nodes[n as usize].acts[a].kids[k].2));
         arriving.iter_mut().flat_map(|x| x.1.iter_mut()).for_each(|x| x.1 /= factor);
+        self.counts.scaled[t.level] += if factor != 1.0 { arriving.iter().map(|x| x.1.len()).sum::<usize>() as u64 } else { 0 };
         let place = |t: &Tree, o: u32| t.nodes[n as usize].acts[a].kids.iter().position(|k| k.0 == o).expect("a way");
         let mut whole = None;
         let last = self.config.last && t.nodes[n as usize].r == 2;
@@ -667,7 +676,7 @@ impl Minds {
                 atoms.extend(old.iter().flat_map(|&kid| t.nodes[kid as usize].entries.iter()).flat_map(|e| e.mass.iter().map(|&(s, w)| (s, e.item, w))));
             }
             let total: f64 = atoms.iter().map(|x| x.2).sum();
-            let flat = by_item(atoms).0;
+            let flat = self.gathered(t.level, atoms).0;
             let key: Key = (t.nodes[n as usize].r - 1, flat.iter().map(|&(s, m, w)| (m, s, quantized(w))).collect());
             if let Some(&known) = t.index.get(&key) {
                 let there = t.nodes[known as usize].whole.as_ref().expect("a history in the index");
@@ -844,6 +853,7 @@ impl Minds {
             (part.1, part.2) = (policy, value);
         }
         let value = event.reward + self.gamma * parts.iter().map(|p| p.2).sum::<f64>();
+        self.counts.added[t.level] += (event.reward != 0.0) as u64;
         // A history that only waiting mass can reach may just have been made.
         let since = before.filter(|before| before.0 == value.to_bits()).map_or(changed, |before| before.1);
         t.nodes[n as usize].acts[a].returns.insert(key, Return { value, at: changed, since, parts });
