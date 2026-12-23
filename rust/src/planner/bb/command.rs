@@ -44,10 +44,16 @@ use crate::exact::{build, TIE_TOLERANCE};
 use crate::num::max;
 use crate::run::{cpu_seconds, Args, Problem};
 
+/// The options of the command. Any other one is refused: passed over in silence it would leave the row of another run than the one that was asked for.
+const OPTIONS: [&str; 10] = ["again", "clock", "from-start", "game", "known", "limit", "memory", "method", "out", "trace"];
+
 pub fn main(argv: &[String]) -> Result<(), String> {
     let args = Args::parse(argv);
     if args.has("make") {
         return made::main(&args);
+    }
+    if let Some(name) = args.names().find(|name| !OPTIONS.contains(name)) {
+        return Err(format!("unknown option --{name}"));
     }
     let known = made::Known::read(&args)?;
     let how = How {

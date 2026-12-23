@@ -2757,6 +2757,8 @@ fn listed_beliefs_are_refused() {
     let renamed = write("renamed.json", &text.replace(&digest, &"1".repeat(64)));
     assert!(run(&renamed, &listed).unwrap_err().contains("KNOWN"));
     assert!(run(&renamed, &free).unwrap_err().contains("not in the one of the file"));
+    // An option of another command, or of a later program.
+    assert!(run(&file, &format!("{free} --last 1")).unwrap_err().contains("unknown option --last"));
     assert_eq!(std::fs::read_to_string(folder.join("rows")).unwrap(), rows, "a refused belief left a row");
     assert!(make(&listed, "b").iter().all(|f| f.file_name() != files[0].file_name()), "the maker wrote a listed belief");
     // A list of another form is no list.
