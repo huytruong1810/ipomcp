@@ -130,7 +130,8 @@ impl Engine {
 
     /// The probability of an observation, the belief after it, and the list of states of that belief.
     pub(super) fn follows(&mut self, x: &mut Scratch, o: u32, (next, p, atoms): (Id, f64, &[Atom])) {
-        let right = x.belief(o, false).unwrap();
+        x.belief(o, false).unwrap();
+        let right = x.probability(o);
         assert!(p.to_bits() == right.to_bits() && atoms.len() == x.atoms.len(), "another probability, or other states behind an observation");
         assert!(atoms.iter().zip(&x.atoms).all(|(x, y)| (x.state, x.other, x.mass.to_bits()) == (y.state, y.other, y.mass.to_bits())), "another belief than that of the atoms");
         self.compare(next.level, next.k, x, o, false);
@@ -195,9 +196,17 @@ impl Engine {
         self.mind(m).model.clone().unwrap()
     }
 
+    /// Something that only a test asks for: it does not count.
+    fn aside<T>(&mut self, ask: impl FnOnce(&mut Engine) -> T) -> T {
+        let before = (self.work.clone(), self.spent, self.looks);
+        let answer = ask(self);
+        (self.work, self.spent, self.looks) = before;
+        answer
+    }
+
     /// The number of a model from elsewhere.
     fn number(&mut self, m: &Rc<Model>) -> Id {
-        self.enter(m, &mut FxHashMap::default()).unwrap().0
+        self.aside(|e| e.enter(m, &mut FxHashMap::default()).unwrap().0)
     }
 
     fn all(&self) -> Vec<Id> {
@@ -311,7 +320,7 @@ fn search(e: &mut Engine, m: &Rc<Model>, look: impl FnMut(&Tree)) -> Tree {
 }
 
 fn planted(e: &mut Engine, m: &Rc<Model>, whole_set: bool) -> Tree {
-    let m = e.number(m);
+    let (m, _) = e.enter(m, &mut FxHashMap::default()).unwrap();
     e.plant(m, whole_set).unwrap()
 }
 
@@ -1218,9 +1227,10 @@ fn products_counted_twice() {
             for method in LADDER.iter().chain(&OTHERS).chain(PLAIN.iter().filter(|x| !x.contains("-last"))) {
                 let (mut e, m) = engine(&case, method);
                 e.decide(&m, None).0.unwrap();
+                assert_eq!(count_again(&mut e, &m), e.spent, "{} {method}: products", case.name);
+                assert_eq!(finished_again(&mut e, &m), e.work.iter().map(|w| [w.scaled, w.equal]).collect::<Vec<_>>(), "{} {method}: what it takes to finish beliefs", case.name);
                 let m = e.number(&m);
                 let m = e.object(m);
-                assert_eq!(count_again(&e, &m), e.spent, "{} {method}: products", case.name);
                 let read = e.work.iter().map(|w| w.bookkeeping.get()).sum::<u64>();
                 assert!(read > 0, "{} {method}: numbers read", case.name);
                 if *method == "exact" {
@@ -1310,7 +1320,8 @@ fn decisions_since_the_start_of_the_game() {
                 assert!(end.is_ok() && other.is_ok());
                 agree(&x, &y, &what);
                 if since.one.is_none() {
-                    assert_eq!(count_again(&since, &start), since.spent, "{what}: products");
+                    assert_eq!(count_again(&mut since, &start), since.spent, "{what}: products");
+                    assert_eq!(finished_again(&mut since, &start), since.work.iter().map(|w| [w.scaled, w.equal]).collect::<Vec<_>>(), "{what}: what it takes to finish beliefs");
                 }
                 let near = x.iter().zip(&y).all(|(x, y)| (x.0 - y.0).abs() < 1e-9 && (x.1 - y.1).abs() < 1e-9);
                 let same = near && rounds == its_rounds;
@@ -1365,7 +1376,9 @@ fn a_belief_holds_one_state_of_each_kind() {
                 let near = x.iter().zip(&y).all(|(x, y)| (x.0 - y.0).abs() < 1e-9 && (x.1 - y.1).abs() < 1e-9);
                 let same = near && rounds == its_rounds && e.work.iter().zip(&apart.work).all(|(x, y)| x.rounds == y.rounds);
                 searches[!same as usize] += 1;
-                let of = |e: &Engine| -> Vec<[u64; 7]> { e.work[2..].iter().map(|w| [w.met, w.histories, w.openings, w.beliefs, w.rows.iter().sum(), w.lookups, w.bookkeeping.get()]).collect() };
+                let of = |e: &Engine| -> Vec<[u64; 9]> {
+                    e.work[2..].iter().map(|w| [w.met, w.histories, w.openings, w.beliefs, w.rows.iter().sum(), w.lookups, w.bookkeeping.get(), w.scaled, w.equal]).collect()
+                };
                 let (with, without) = (of(&e), of(&apart));
                 if !name.starts_with("pe") {
                     assert_eq!(with, without, "{what}: other work");
@@ -1374,7 +1387,7 @@ fn a_belief_holds_one_state_of_each_kind() {
                     assert!(with.iter().flatten().zip(without.iter().flatten()).all(|(x, y)| x <= y), "{what}: more work: {with:?}, before {without:?}");
                 }
                 let sums = work.entry(name.split('-').next().unwrap()).or_default();
-                let all = |x: &[[u64; 7]]| x.iter().map(|x| x[4] + x[5] + x[6]).sum::<u64>();
+                let all = |x: &[[u64; 9]]| x.iter().map(|x| x[4..].iter().sum::<u64>()).sum::<u64>();
                 (sums[0], sums[1]) = (sums[0] + all(&with), sums[1] + all(&without));
                 joined += (with != without) as usize;
             }
@@ -1407,7 +1420,7 @@ fn own_observations_that_tell_the_same_are_one() {
                 searches[!same as usize] += 1;
                 // All work above level 1, with what it takes to find the observations.
                 let above = |e: &Engine| {
-                    let of = |w: &Work| w.rows.iter().sum::<u64>() + w.lookups + w.bookkeeping.get();
+                    let of = |w: &Work| w.rows.iter().sum::<u64>() + w.lookups + w.bookkeeping.get() + w.scaled + w.equal;
                     e.work[2..].iter().map(of).sum::<u64>() + e.alike.iter().map(|x| x.made).sum::<u64>()
                 };
                 assert!(!same || above(&e) <= above(&apart) + e.alike.iter().map(|x| x.made).sum::<u64>(), "{what}: more work than before");
@@ -1440,12 +1453,13 @@ fn masses_are_added_up_once() {
                 let same = rounds == its_rounds && e.work.iter().zip(&apart.work).all(|(x, y)| x.rounds == y.rounds && x.histories == y.histories);
                 steps[!same as usize] += 1;
                 let rows = |e: &Engine, kinds: &[usize]| e.work[2..].iter().flat_map(|w| kinds.iter().map(|&k| w.rows[k])).sum::<u64>();
-                let (with, without) = (rows(&e, &[REWARD, OUTLOOK, PAIR]), rows(&apart, &[REWARD, OUTLOOK]));
-                assert_eq!(rows(&apart, &[PAIR]), 0);
+                // The tables after the first step ask for these masses too, those of `apart` for each number of steps.
+                let [with, without] = [&e, &apart].map(|e| rows(e, &[REWARD, OUTLOOK, PAIR]));
+                assert!(rules.modeled_step || rows(&apart, &[PAIR]) == 0);
                 if same {
                     // At worst a belief asks for the reward of one action alone: then the masses cost at most as many products as they save.
                     assert!(with <= 2 * without, "{what}: {with} products behind the rewards and observations, {without} before");
-                    assert_eq!(rows(&e, &[HISTORY, MODEL]), rows(&apart, &[HISTORY, MODEL]), "{what}: other products");
+                    assert_eq!(rows(&e, &[HISTORY, MODEL, STATE]), rows(&apart, &[HISTORY, MODEL, STATE]), "{what}: other products");
                     if rules.late_beliefs {
                         assert!(with <= without, "{what}: {with} products behind the rewards and observations, {without} before");
                     }
@@ -1476,8 +1490,13 @@ fn rewards_take_only_what_pays() {
                 assert!(x.0.is_ok() && y.0.is_ok());
                 let bits = |q: &[(f64, f64)]| q.iter().map(|x| [x.0.to_bits(), x.1.to_bits()]).collect::<Vec<_>>();
                 assert_eq!((bits(&x.1), x.2), (bits(&y.1), y.2), "{what}: another search");
-                let rest = |e: &Engine| e.work.iter().map(|w| (w.rows[REWARD + 1..].to_vec(), w.lookups, w.bookkeeping.get(), w.histories, w.openings)).collect::<Vec<_>>();
+                let rest = |e: &Engine| e.work.iter().map(|w| (w.rows[REWARD + 1..].to_vec(), w.lookups, w.bookkeeping.get(), w.scaled, w.histories, w.openings)).collect::<Vec<_>>();
                 assert_eq!(rest(&e), rest(&whole), "{what}: other work");
+                // The lists of physical states and actions of the other agent that were looked for, once for each belief.
+                let listed = |e: &Engine, level: usize| e.all().into_iter().filter(|&m| m.level == level && e.mind(m).possible != NONE).map(|m| e.mind(m).pairs.len() as u64).sum::<u64>();
+                for at in 1..=level {
+                    assert_eq!(e.work[at].equal - listed(&e, at), whole.work[at].equal - listed(&whole, at), "{what}: other beliefs at level {at}");
+                }
                 assert_eq!(e.work[1].rows, whole.work[1].rows, "{what}: other work at level 1");
                 let (laws, models): (_, FxHashMap<u32, Rc<Model>>) = (e.laws(), e.known(|m, cid, out| {
                     out.insert(cid, e.object(m));
@@ -1518,6 +1537,7 @@ fn models_of_level_1_by_their_module() {
                 let (mut plain, m) = engine(&case, method);
                 let (end, bounds, rounds) = plain.decide(&m, None);
                 end.unwrap();
+                let entered = entered_again(&mut plain, &m);
                 for last in 0..4 {
                     let what = format!("{} {method}-last{last}", case.name);
                     let (mut e, m) = engine(&case, &format!("{method}-last{last}"));
@@ -1530,13 +1550,14 @@ fn models_of_level_1_by_their_module() {
                         others += 1;
                         continue;
                     }
-                    let work = |w: &Work| [w.met, w.rounds, w.histories, w.openings, w.beliefs, w.rows.iter().sum(), w.lookups, w.bookkeeping.get()];
+                    let work = |w: &Work| [w.met, w.rounds, w.histories, w.openings, w.beliefs, w.rows.iter().sum(), w.lookups, w.bookkeeping.get(), w.scaled, w.equal];
                     for above in 2..=level {
                         let (with, without) = (work(&e.work[above]), work(&plain.work[above]));
-                        // The last number is that of the bookkeeping: whether a bound has moved can hang on rounding.
-                        let least = |k: usize| if k == 7 { without[k] + without[k] / 100 } else { without[k] };
-                        assert!((0..8).all(|k| with[k] <= least(k)), "{what}: more work at level {above}: {with:?}, without the module {without:?}");
-                        same[(with != without) as usize] += 1;
+                        // Whether a bound has moved can hang on rounding: a little more bookkeeping. A belief that holds models of the module is always
+                        // put together again when it is entered.
+                        let more = |k: usize| [without[7] / 100, 2 * (entered[above][2] - entered[above][1])].get(k.wrapping_sub(7)).copied().unwrap_or(0);
+                        assert!((0..with.len()).all(|k| with[k] <= without[k] + more(k)), "{what}: more work at level {above}: {with:?}, without the module {without:?}");
+                        same[(0..with.len()).any(|k| k != 8 && with[k] != without[k]) as usize] += 1;
                     }
                     assert!(e.work[1].met <= plain.work[1].met);
                     fewer += (e.work[1].met < plain.work[1].met) as usize;
@@ -1544,7 +1565,8 @@ fn models_of_level_1_by_their_module() {
                     let products = |e: &Engine| e.work[1].rows.iter().sum::<u64>();
                     assert!(products(&e) <= products(&plain), "{what}: more products behind the beliefs of level 1");
                     let (one, w) = (e.one.as_ref().unwrap(), &e.work[1]);
-                    let (counted, booked) = ([one.counts.products, one.counts.lookups, one.counts.reads], [w.rows.iter().sum::<u64>(), w.lookups, w.bookkeeping.get()]);
+                    let counted = [one.counts.products, one.counts.lookups, one.counts.reads, one.counts.scaled, one.counts.equal];
+                    let booked = [w.rows.iter().sum::<u64>(), w.lookups, w.bookkeeping.get(), w.scaled, w.equal];
                     let here = w.by_tables + w.searched;
                     if here == 0 {
                         assert_eq!(counted, booked, "{what}: the work of level 1");
@@ -1567,6 +1589,11 @@ fn models_of_level_1_by_their_module() {
     assert!(same[0] > 100 && fewer > 0 && 10 * others < same[0] + same[1]);
     // Not for the methods that solve models by a program of their own.
     assert!(["exact-last1", "planner-last1", "bb-apart-last1", "bb-last4", "bb-last"].iter().all(|name| Rules::named(name).is_none()));
+    // The name says how many steps come from the vectors, and nothing else is different.
+    for (name, k) in ["bb", "bb-early", "s3-early", "hsvi-early"].iter().flat_map(|name| (0..4).map(move |k| (name, k))) {
+        let rules = Rules::named(&format!("{name}-last{k}")).unwrap();
+        assert!(rules.last == Some(k) && Rules { last: None, ..rules } == Rules::named(name).unwrap(), "{name}-last{k}: {rules:?}");
+    }
 }
 
 /// The own observations after `a` at `m` by their definition, each with the first one of those whose probabilities have the same ratio to its own
@@ -1652,7 +1679,53 @@ fn looks_for_the_same(e: &mut Engine, agent: usize) -> u64 {
     n
 }
 
-fn count_again(e: &Engine, start: &Rc<Model>) -> u64 {
+/// What it takes to enter `start` with all models inside, each once, counted a second time: by level the masses that are added up because models or states
+/// have become one, those of the beliefs that are put together again for this, and those of all beliefs.
+fn entered_again(e: &mut Engine, start: &Rc<Model>) -> Vec<[u64; 3]> {
+    let (mut out, mut open, mut met) = (vec![[0; 3]; e.levels.len()], vec![start.clone()], FxHashSet::default());
+    while let Some(m) = open.pop() {
+        let level = m.frame.level;
+        if level == 0 || !met.insert(m.cid) {
+            continue;
+        }
+        let (mut together, mut moved, all) = (FxHashMap::<(u32, u32), u64>::default(), false, &m.belief.as_ref().unwrap().mass);
+        for (state, other, _) in all {
+            let (first, k) = (e.first(level, *state), e.number(other));
+            moved |= first != *state || k.level > 0 && e.object(k).cid != other.cid;
+            *together.entry((first, k.k)).or_default() += 1;
+            open.push(other.clone());
+        }
+        let n = together.len() as u64;
+        assert!(moved || n == all.len() as u64);
+        let joined: u64 = together.into_values().filter(|&n| n > 1).sum();
+        out[level] = [out[level][0] + joined, out[level][1] + if moved { n } else { 0 }, out[level][2] + n];
+    }
+    out
+}
+
+/// What it takes to finish beliefs, counted a second time by level: two for each mass of a belief that was put together, as all are added up and divided by
+/// their sum; one for each mass of every belief that was looked for among the known ones, and one for each physical state with an action of the other agent
+/// of every belief whose list of these was looked for.
+fn finished_again(e: &mut Engine, start: &Rc<Model>) -> Vec<[u64; 2]> {
+    let mut out: Vec<[u64; 2]> = entered_again(e, start).into_iter().map(|[_, again, all]| [2 * again, all]).collect();
+    let (opened, successors) = (e.opened(), e.successors());
+    let single = successors.into_iter().filter(|((cid, a, _), _)| e.rules.enumerate || !opened.contains_key(&(*cid, *a))).map(|x| x.1);
+    let all: Vec<Rc<Model>> = opened.values().flat_map(|x| x.iter().map(|y| y.2.clone())).collect();
+    for next in all.into_iter().chain(single) {
+        let (level, n) = (next.frame.level, next.belief.as_ref().unwrap().mass.len() as u64);
+        out[level] = [out[level][0] + 2 * n, out[level][1] + n];
+    }
+    let laws = e.laws();
+    for m in e.all().into_iter().filter(|&m| e.mind(m).possible != NONE) {
+        out[m.level][1] += held(&e.object(m), &laws).len() as u64;
+    }
+    out
+}
+
+fn count_again(e: &mut Engine, start: &Rc<Model>) -> u64 {
+    let entered: u64 = entered_again(e, start).iter().map(|x| x[0]).sum();
+    let start = e.number(start);
+    let (e, start) = (&*e, e.object(start));
     let mut models: FxHashMap<u32, Rc<Model>> = FxHashMap::default();
     let mut open = vec![start.clone()];
     open.extend(e.successors().into_values());
@@ -1727,10 +1800,27 @@ fn count_again(e: &Engine, start: &Rc<Model>) -> u64 {
         asked.extend(first.keys().map(|x| x.0).filter(|cid| pooled(cid)));
     }
     assert_eq!(asked, e.paired(), "beliefs whose masses were added up");
-    masses + rewards + outlooks + whole + single.sum::<u64>()
+    // With a whole opening above level 1 the probability of every observation, from the same transitions as those of `outlooks`.
+    let deep = |cid: &u32| models[cid].frame.level > 1;
+    let after = opened.keys().filter(|x| deep(&x.0) && !e.rules.enumerate).map(|(cid, a)| sum(cid, *a, false, &|to, j, me, _| seen((*cid, *a), to, j, me).len())).sum::<u64>();
+    // For the first bounds of a history above level 1 the masses that lie at the same physical state, those of the other agent's action apart if the
+    // tables begin after the first step.
+    let at_state = |cid: &u32| -> u64 {
+        let mut out = FxHashMap::<u32, u64>::default();
+        models[cid].belief.as_ref().unwrap().mass.iter().for_each(|x| *out.entry(x.0).or_default() += 1);
+        out.into_values().filter(|&n| n > 1).sum()
+    };
+    let bounds = e.first_bounds();
+    let bounds = bounds.keys().filter(|x| deep(&x.0)).map(|(cid, r)| match e.rules.modeled_step {
+        false => at_state(cid),
+        true if *r > 1 && !pooled(cid) => pairs(cid).values().filter(|&&n| n > 1).sum(),
+        true => 0,
+    });
+    entered + masses + rewards + outlooks + whole + single.sum::<u64>() + after + bounds.sum::<u64>()
 }
 
-/// The numbers that an enumeration reads beside its products: the values of all actions of every child, and those of every model at its best actions.
+/// The numbers that an enumeration reads beside its products: the values of all actions of every child and the best of them for the sum, the reward in
+/// that sum, and the values of every model at its best actions.
 fn read_by_enumeration(e: &Engine) -> u64 {
     let (values, opened, laws) = (e.exact_values(), e.opened(), e.laws());
     let agents: FxHashMap<u32, usize> = e.known(|m, cid, out| {
@@ -1738,9 +1828,9 @@ fn read_by_enumeration(e: &Engine) -> u64 {
     });
     let n = |cid: u32, r: usize| if values.contains_key(&(cid, r)) { e.physics.n_actions(agents[&cid]) } else { panic!("a value that was read and is not known") };
     let children = |cid: u32, r: usize| -> usize {
-        opened.iter().filter(|x| x.0.0 == cid).flat_map(|x| x.1.iter()).map(|x| n(x.2.cid, r - 1)).sum()
+        opened.iter().filter(|x| x.0.0 == cid).flat_map(|x| x.1.iter()).map(|x| n(x.2.cid, r - 1) + 1).sum()
     };
-    let inner = values.keys().filter(|x| x.1 > 1).map(|&(cid, r)| children(cid, r)).sum::<usize>();
+    let inner = values.keys().filter(|x| x.1 > 1).map(|&(cid, r)| children(cid, r) + n(cid, r)).sum::<usize>();
     (inner + laws.keys().map(|&cid| n(cid, e.horizon)).sum::<usize>()) as u64
 }
 
@@ -1765,10 +1855,10 @@ fn numbers_read_in_one_round() {
         // Equal children are one history if they are not kept apart.
         let (children, histories) = (t.branches.len(), t.nodes.len() - 1);
         assert!(histories > 1 && if e.rules.merge { histories < children } else { histories == children });
-        // The root's choice, if it is not known from the reading before; the new histories; the action's interval from its children; what may be dropped at
-        // the root, and its value. The root is not read once more at the end, since no other way has led to its children.
+        // The root's choice, if it is not known from the reading before; the new histories; the action's interval from its reward and its children; what may
+        // be dropped at the root, and its value. The root is not read once more at the end, since no other way has led to its children.
         let choice = if e.rules.merge { 0 } else { 4 * n };
-        let round = choice + histories * read + sums(&e, &t, 1..=histories) + 2 * children + read;
+        let round = choice + histories * read + sums(&e, &t, 1..=histories) + 1 + 2 * children + read;
         assert_eq!(e.work[1].bookkeeping.get() as usize - before, round, "{method}: a round with {children} new histories");
     }
 }
@@ -2030,6 +2120,9 @@ fn a_later_decision_makes_no_tables() {
                 let again = decide(&mut e);
                 assert_eq!(first, again, "{} {method}: a later decision", case.name);
                 assert_eq!((made == 0, e.table_making()), (method == "exact", 0), "{} {method}: tables made", case.name);
+                // Nor does the module tell the making of the first decision again.
+                let of_the_module = e.one.as_ref().map(|one| one.counts.json(&e.one_before)[0].clone());
+                assert!(of_the_module.iter().flat_map(|x| x.as_object().unwrap().values()).all(|x| x == 0), "{} {method}: {of_the_module:?}", case.name);
                 e.restart(Forget::Everything);
                 assert_eq!(decide(&mut e), first);
                 assert_eq!(e.table_making(), made, "{} {method}: a cold decision makes all of them", case.name);

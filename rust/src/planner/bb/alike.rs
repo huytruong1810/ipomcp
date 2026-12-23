@@ -39,9 +39,10 @@ struct Found {
 }
 
 impl Alike {
-    /// The number of the list of physical states and actions of the other agent in `pairs`; `known` keeps it.
-    pub fn list(&mut self, known: &mut u32, pairs: &[(u32, u32, f64)]) -> u32 {
+    /// The number of the list of physical states and actions of the other agent in `pairs`; `known` keeps it. For every pair `compared` takes one.
+    pub fn list(&mut self, known: &mut u32, pairs: &[(u32, u32, f64)], compared: &mut u64) -> u32 {
         if *known == NONE {
+            *compared += pairs.len() as u64;
             let new = self.after.len() as u32;
             *known = *self.lists.entry(pairs.iter().map(|x| (x.0, x.1)).collect()).or_insert(new);
             if *known == new {

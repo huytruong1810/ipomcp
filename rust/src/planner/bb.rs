@@ -197,13 +197,15 @@ impl Rules {
 // ---------------------------------------------------------------- the work
 
 /// What a product belongs to: the expected reward of an action, the probabilities of its observations, the nested belief of a history, the
-/// update of a model inside such a belief, the masses of physical state and other agent's action that are added up over the models.
+/// update of a model inside such a belief, the masses of physical state and other agent's action that are added up over the models, and the masses of
+/// physical state.
 const REWARD: usize = 0;
 const OUTLOOK: usize = 1;
 const HISTORY: usize = 2;
 const MODEL: usize = 3;
 const PAIR: usize = 4;
-const KINDS: [&str; 5] = ["rewards", "observation_probabilities", "beliefs_of_histories", "updates_of_models", "masses_of_state_and_action"];
+const STATE: usize = 5;
+const KINDS: [&str; 6] = ["rewards", "observation_probabilities", "beliefs_of_histories", "updates_of_models", "masses_of_state_and_action", "masses_of_state"];
 
 /// The work of the searches of one level.
 #[derive(Clone, Default)]
@@ -212,7 +214,7 @@ struct Work {
     /// the reward of (atom, other's action) under an own action, one for each (next state, own observation, other's observation) after it. With
     /// `Rules::pooled` rewards and probabilities of observations take one for each (physical state, other's action) in place of (atom, other's action),
     /// and every mass that is added to another one before counts one; with `Rules::paying` a reward takes none where it is zero.
-    rows: [u64; 5],
+    rows: [u64; KINDS.len()],
     /// Look-ups: products of a history's mass at one physical state with one entry of a table over physical states (of returns, or of the next
     /// state and observation). They do not grow with the nested belief.
     lookups: u64,
@@ -221,6 +223,11 @@ struct Work {
     /// product nor a look-up counts them. Where equal histories are one, numbers are read again only after one of them has moved, and one reading does for
     /// all that is asked of them; our planner reads them anew for each question.
     bookkeeping: Cell<u64>,
+    /// For every mass of a nested belief that is formed two: all of them are added up, and each is divided by their sum.
+    scaled: u64,
+    /// For every mass of a nested belief one, when it is compared with that of an equal belief or kept, and for every pair of physical state and other
+    /// agent's action that a belief holds possible one, when their list is looked for.
+    equal: u64,
     /// Different models of this level in the beliefs formed one level up.
     met: u64,
     /// Models whose actions were needed: those whose best actions the tables at their own belief already tell, and the others, in which the search
@@ -245,7 +252,8 @@ impl Work {
         let rows: Map<String, J> = KINDS.iter().zip(self.rows).map(|(k, n)| (k.to_string(), J::from(n))).collect();
         let mut out = json!({"level": level, "models_met": self.met, "models_by_tables": self.by_tables, "models_searched": self.searched, "rounds": self.rounds,
                "longest_search": self.longest, "histories": self.histories, "openings": self.openings, "beliefs": self.beliefs, "updates": self.updates,
-               "rows": self.rows.iter().sum::<u64>(), "rows_by_kind": rows, "lookups": self.lookups, "bookkeeping": self.bookkeeping.get()});
+               "rows": self.rows.iter().sum::<u64>(), "rows_by_kind": rows, "lookups": self.lookups, "bookkeeping": self.bookkeeping.get(), "scaled": self.scaled,
+               "equal": self.equal});
         if module && level == 1 {
             out["models_by_module"] = J::from(self.by_module);
         }
@@ -592,7 +600,6 @@ impl Engine {
             changed |= differs || first != *state;
             atoms.push(Atom { state: first, other: other.k, mass: *mass });
         }
-        let merge = self.rules.merge;
         let k = if changed {
             // Models inside or states have become one, and perhaps atoms with them.
             let mut x = std::mem::take(&mut self.scratch[level]);
@@ -603,11 +610,12 @@ impl Engine {
                 x.follows(0, 1.0);
             }
             x.belief(0, false)?;
+            self.count(level, if level + 1 == self.levels.len() { HISTORY } else { MODEL }, x.joined())?;
             let k = self.keep(level, &x, 0, false);
             self.scratch[level] = x;
             k
         } else {
-            let k = self.levels[level].one(&atoms, merge);
+            let k = self.find_or_keep(level, &atoms);
             changed = !same(&self.levels[level].minds[k as usize].atoms, &atoms, false);
             #[cfg(test)]
             self.levels[level].minds[k as usize].model.get_or_insert_with(|| m.clone());
@@ -617,9 +625,21 @@ impl Engine {
         Ok((Id { level, k }, changed))
     }
 
+    /// The number of a belief: every mass is compared with that of an equal one, or kept.
+    fn find_or_keep(&mut self, level: usize, atoms: &[Atom]) -> u32 {
+        self.work[level].equal += atoms.len() as u64;
+        self.levels[level].one(atoms, self.rules.merge)
+    }
+
+    /// The same for one that has just been formed: its masses were added up and divided by their sum.
+    fn finished(&mut self, level: usize, atoms: &[Atom]) -> u32 {
+        self.work[level].scaled += 2 * atoms.len() as u64;
+        self.find_or_keep(level, atoms)
+    }
+
     /// The number of the belief that `x` holds after the observation `o`.
     fn keep(&mut self, level: usize, x: &Scratch, _o: u32, _as_exact: bool) -> u32 {
-        let k = self.levels[level].one(&x.atoms, self.rules.merge);
+        let k = self.finished(level, &x.atoms);
         #[cfg(test)]
         self.compare(level, k, x, _o, _as_exact);
         k
@@ -663,6 +683,8 @@ impl Engine {
         self.work[1].lookups += now.lookups - before.lookups;
         self.looks += now.lookups - before.lookups;
         self.read(1, (now.reads - before.reads) as usize);
+        self.work[1].scaled += now.scaled - before.scaled;
+        self.work[1].equal += now.equal - before.equal;
         self.count(1, kind, now.products - before.products)?;
         answer
     }
@@ -697,7 +719,7 @@ impl Engine {
             self.work[1].by_module += 1;
             return Ok(x.possible as u8);
         }
-        let k = self.levels[1].one(&atoms, self.rules.merge);
+        let k = self.find_or_keep(1, &atoms);
         #[cfg(test)]
         self.copy(k);
         self.found(Id { level: 1, k })
@@ -825,7 +847,7 @@ impl Engine {
             });
         }
         if steps.unpaid {
-            let list = alike.list(&mut mind.possible, pairs);
+            let list = alike.list(&mut mind.possible, pairs, &mut self.work[m.level].equal);
             let paying = alike.paying(list, a, pairs, steps);
             paying.iter().enumerate().for_each(|(to, &from)| pairs[to] = pairs[from as usize]);
             pairs.truncate(paying.len());
@@ -868,7 +890,7 @@ impl Engine {
         }
         mind.told[a] = 0;
         if steps.several {
-            let list = alike.list(&mut mind.possible, pairs);
+            let list = alike.list(&mut mind.possible, pairs, &mut self.work[m.level].equal);
             mind.told[a] = alike.after(list, a, pairs, steps, *observations);
         }
         Ok(mind.told[a])
@@ -1064,7 +1086,10 @@ impl Engine {
         let from = self.levels[level].afters.len();
         for k in 0..x.seen.len() {
             let seen = x.seen[k];
-            let p = x.belief(seen, as_exact)?;
+            x.belief(seen, as_exact)?;
+            // At level 1 these are the products of the belief itself, and the exact solver adds up the belief's own.
+            self.count(level, OUTLOOK, if level > 1 && !as_exact { x.behind(seen) } else { 0 })?;
+            let p = if as_exact { x.whole(seen) } else { x.probability(seen) };
             let next = self.keep(level, &x, seen, as_exact);
             self.formed(Id { level, k: next }, kind);
             self.levels[level].afters.push(After { seen, next, p });
@@ -1077,7 +1102,7 @@ impl Engine {
 
     /// The same at the lowest level by what is laid out for the list of states of `m`.
     fn open_listed(&mut self, m: Id, a: usize, kind: usize, laid: &Move) -> Result<Run, Error> {
-        let (level, merge) = (m.level, self.rules.merge);
+        let level = m.level;
         self.count(level, kind, laid.products)?;
         let mut room = std::mem::take(&mut self.room);
         laid.weigh(&self.mind(m).atoms, self.at_random(), &mut room);
@@ -1087,7 +1112,7 @@ impl Engine {
         for after in &laid.afters {
             let (next, p) = if let Some(p) = laid.belief(after, self.lists.states(after.list), &mut room) {
                 let new = self.levels[level].minds.len();
-                let next = self.levels[level].one(&room.atoms, merge);
+                let next = self.finished(level, &room.atoms);
                 if next as usize == new {
                     self.levels[level].minds[new].list = after.list;
                     self.lists.one_more(after.list);
@@ -1099,7 +1124,8 @@ impl Engine {
                 let mut x = std::mem::take(&mut self.scratch[level]);
                 self.pour(&mut x, m, a, None)?;
                 x.split(&self.steps[self.agent(m)].seen, self.levels[level].observations);
-                let p = x.belief(after.seen, false)?;
+                x.belief(after.seen, false)?;
+                let p = x.probability(after.seen);
                 let next = self.keep(level, &x, after.seen, false);
                 self.scratch[level] = x;
                 (next, p)
@@ -1153,9 +1179,12 @@ impl Engine {
                 for k in list.range() {
                     let After { next, p, .. } = self.levels[level].afters[k];
                     let q = self.values(Id { level, k: next }, r - 1)?;
-                    self.read(level, n);
+                    // The best of n, and its part in the sum over the observations.
+                    self.read(level, n + 1);
                     terms.push(p * max_first(&q[..n]));
                 }
+                // The reward in that sum.
+                self.read(level, 1);
             }
             self.work[level].openings += 1;
             q[a] = self.reward(m, a)? + self.gamma * sum(&terms);
@@ -1264,7 +1293,8 @@ impl Engine {
         } else {
             self.sums.clear(atoms.len());
             atoms.iter().for_each(|x| self.sums.add(x.state as u64, x.mass));
-            self.sums.each(|state, w| mass.push((state as u32, w)));
+            let added = self.sums.each(|state, w| mass.push((state as u32, w)));
+            self.count(level, STATE, added as u64)?;
         }
         self.by_tables(level, r, known, &mass)
     }
@@ -1322,7 +1352,8 @@ impl Engine {
                     let law = self.levels[level - 1].minds[atom.other as usize].law;
                     bits(law).for_each(|b| sums.add((atom.state as u64) << 32 | b as u64, atom.mass * share(law)));
                 }
-                sums.each(|key, w| parts.push((((key >> 32) as u32, key as u32 as usize), w)));
+                let added = sums.each(|key, w| parts.push((((key >> 32) as u32, key as u32 as usize), w)));
+                self.count(level, PAIR, added as u64)?;
                 parts.retain(|x| x.1 != 0.0);
             }
             let (mut q, mut branches) = ([(0.0, 0.0); MOST], Vec::with_capacity(n));
@@ -1359,7 +1390,7 @@ impl Engine {
                 });
                 let mut each = Vec::with_capacity(after.len());
                 for (o, mass) in after {
-                    if fsum(mass.iter().map(|x| x.1)) <= 0.0 {
+                    if mass.iter().all(|x| x.1 <= 0.0) {
                         continue;
                     }
                     let bounds = self.by_tables(level, r - 1, known, &mass)?;
@@ -1369,6 +1400,7 @@ impl Engine {
                     each.push((o, lo, hi));
                 }
                 let reward = self.reward(m, a)?;
+                self.read(level, 1);
                 *q = (reward + self.gamma * fsum(each.iter().map(|b| b.1)), reward + self.gamma * fsum(each.iter().map(|b| b.2)));
                 branches.push(each);
             }
@@ -1460,9 +1492,10 @@ impl Engine {
             for (b, x) in rewards[..n].iter_mut().enumerate() {
                 *x = self.reward(next, b)?;
             }
-            self.read(m.level, n);
+            self.read(m.level, n + 1);
             terms.push(p * max_first(&rewards[..n]));
         }
+        self.read(m.level, 1);
         Ok(self.reward(m, a)? + self.gamma * sum(&terms))
     }
 
@@ -1608,6 +1641,7 @@ impl Engine {
             for x in list.range() {
                 let After { seen, next, p } = self.levels[level].afters[x];
                 let (lo, hi) = start.as_ref().map_or((f64::NEG_INFINITY, f64::INFINITY), |(start, names)| start.branch(a, names[seen as usize]));
+                self.read(level, if start.is_some() { 2 } else { 0 });
                 let child = self.begin(t, Id { level, k: next }, r - 1, (lo / p, hi / p))?;
                 self.attach(t, k, a, child);
                 t.branches.push(Branch { seen, child, p, lo, hi });
@@ -1638,6 +1672,8 @@ impl Engine {
                     self.visit(t, child as usize)?;
                 } else {
                     let next = self.successor(m, a, seen, HISTORY)?;
+                    // What the first bounds of this history say about the new one, divided by its probability.
+                    self.read(level, 2);
                     let child = self.begin(t, Id { level, k: next }, r - 1, (lo / p, hi / p))?;
                     self.attach(t, k, a, child);
                     t.branches[x].child = child;
@@ -1675,11 +1711,12 @@ impl Engine {
         Ok(())
     }
 
-    /// From one reading of the children: the bounds of `a`, within those that it has, whether all children are solved, and the branch with the largest gap.
+    /// From one reading of the reward and the children: the bounds of `a`, within those that it has, whether all children are solved, and the branch with
+    /// the largest gap.
     fn summed(&mut self, t: &Tree, k: usize, a: usize) -> Result<((f64, f64), bool, u32), Error> {
         let (m, branches) = (t.nodes[k].model, t.nodes[k].branches[a]);
         let reward = self.reward(m, a)?;
-        self.read(m.level, 2 * branches.len());
+        self.read(m.level, 1 + 2 * branches.len());
         let (mut complete, mut widest) = (true, (NONE, 0.0));
         self.terms.clear();
         self.plain.clear();
@@ -2024,8 +2061,10 @@ fn resident_kib() -> u64 {
     pages.unwrap_or(0) * unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u64 / 1024
 }
 
-/// The work of every level from i's own down to level 1, and its sums: products of nested beliefs, look-ups, bookkeeping.
-fn work_json(work: &[Work], module: bool) -> ([u64; 3], J) {
-    let sums = [work.iter().flat_map(|w| w.rows).sum(), work.iter().map(|w| w.lookups).sum(), work.iter().map(|w| w.bookkeeping.get()).sum()];
+/// The work of every level from i's own down to level 1, and its sums: products of nested beliefs, look-ups, bookkeeping, and what it takes to finish
+/// beliefs, the two of them apart.
+fn work_json(work: &[Work], module: bool) -> ([u64; 5], J) {
+    let of = |number: fn(&Work) -> u64| work.iter().map(number).sum();
+    let sums = [of(|w| w.rows.iter().sum()), of(|w| w.lookups), of(|w| w.bookkeeping.get()), of(|w| w.scaled), of(|w| w.equal)];
     (sums, J::Array((1..work.len()).rev().map(|level| work[level].json(level, module)).collect()))
 }

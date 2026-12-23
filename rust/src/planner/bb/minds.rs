@@ -650,6 +650,11 @@ impl Scratch {
         products
     }
 
+    /// How many transitions lead to an observation: the products behind its probability.
+    pub fn behind(&self, o: u32) -> u64 {
+        self.behind[o as usize].len() as u64
+    }
+
     /// The probability of an observation.
     pub fn probability(&mut self, o: u32) -> f64 {
         self.terms.clear();
@@ -657,10 +662,24 @@ impl Scratch {
         sum(&self.terms)
     }
 
-    /// Makes the belief after `o` in `atoms` (`belief::from_groups`) and gives the probability of `o`. `as_exact`: the likelihood is the last factor, and
-    /// the probability is the sum of all weights, as in the exact solver.
-    pub fn belief(&mut self, o: u32, as_exact: bool) -> Result<f64, Error> {
-        let probability = if as_exact { 0.0 } else { self.probability(o) };
+    /// The same as the sum of all weights behind it, as in the exact solver.
+    pub fn whole(&mut self, o: u32) -> f64 {
+        self.terms.clear();
+        for &(k, likelihood) in &self.behind[o as usize] {
+            let unit = &self.units[k as usize];
+            self.terms.extend(self.parts[unit.parts.range()].iter().map(|x| unit.base * x.1 * likelihood));
+        }
+        sum(&self.terms)
+    }
+
+    /// Of the weights of the belief that has just been made those that were added to another one.
+    pub fn joined(&self) -> u64 {
+        let from = [0].iter().chain(&self.layout.ends);
+        from.zip(&self.layout.ends).map(|(from, to)| (to - from) as u64).filter(|&n| n > 1).sum()
+    }
+
+    /// Makes the belief after `o` in `atoms` (`belief::from_groups`). `as_exact`: the likelihood is the last factor, as in the exact solver.
+    pub fn belief(&mut self, o: u32, as_exact: bool) -> Result<(), Error> {
         let Scratch { index, parts, units, behind, layout, terms, totals, atoms, .. } = self;
         let behind = &behind[o as usize];
         let whole = behind.len() == units.len();
@@ -706,15 +725,7 @@ impl Scratch {
                 return Err(Error::Other("FloatingPointError: Positive belief mass underflowed during normalization".into()));
             }
         }
-        if !as_exact {
-            return Ok(probability);
-        }
-        terms.clear();
-        for &(k, likelihood) in behind {
-            let unit = &units[k as usize];
-            terms.extend(parts[unit.parts.range()].iter().map(|x| unit.base * x.1 * likelihood));
-        }
-        Ok(sum(terms))
+        Ok(())
     }
 
     /// The weights behind `o` one by one: next state, next model, weight.

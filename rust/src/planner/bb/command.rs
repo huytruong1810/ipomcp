@@ -5,11 +5,12 @@
 //!   `table_making`: products behind the tables over physical states. `--limit` holds for all three together; a run that reaches it, or the limit of
 //!   memory, still gives its row, with `proven` false.
 //! - `bookkeeping`: numbers read to bring intervals up to date, to drop actions, to choose where to go on and to see the end, which neither a product
-//!   nor a look-up counts. It is not part of the work and has no limit.
+//!   nor a look-up counts. `scaled` and `equal`: what it takes to finish a new belief beside its products, two for each mass, which is added up with the
+//!   others and divided by their sum, and one, which is compared with that of an equal belief or kept. None of the three has a limit.
 //! - `models_met`; `models_by_tables`: their best actions are known from the tables at their own belief; `models_searched`: solved, with at least one
 //!   step of a search inside.
 //! - `level_one` and `level_one_making`, for methods that end with `-last0` to `-last3`: what `level_one.rs` has counted. Its making is part of
-//!   `table_making`, its reading of the products, look-ups and bookkeeping of level 1; `models_by_module` are the models that it has solved.
+//!   `table_making`, its reading of the other numbers of level 1; `models_by_module` are the models that it has solved.
 //! - `--again`: after the decision everything is forgotten but what follows from the physics alone, that is its laws, their layouts for lists of
 //!   states (`lists.rs`) and the tables over physical states, and it is made once more, as a later decision would be. It has to come out the same,
 //!   with no product for tables. Its row stands under `again`.
@@ -141,8 +142,8 @@ pub(super) fn decision(problem: &Problem, method: &str, rules: Rules, how: How, 
 /// The counts of the replay; what it has computed is forgotten.
 fn replay(engine: &mut Engine) -> J {
     let tables = engine.table_making();
-    let ([rows, looks, bookkeeping], levels) = work_json(&engine.restart(Forget::Everything), engine.one.is_some());
-    json!({"rows": rows, "lookups": looks, "table_making": tables, "bookkeeping": bookkeeping, "levels": levels})
+    let ([rows, looks, bookkeeping, scaled, equal], levels) = work_json(&engine.restart(Forget::Everything), engine.one.is_some());
+    json!({"rows": rows, "lookups": looks, "table_making": tables, "bookkeeping": bookkeeping, "scaled": scaled, "equal": equal, "levels": levels})
 }
 
 /// One decision and its counts.
@@ -178,19 +179,21 @@ fn outcome(engine: &mut Engine, problem: &Problem, model: &Rc<Model>, how: How) 
             let best = truth.iter().map(|x| x.1).fold(f64::NEG_INFINITY, max);
             row.insert("loss".into(), J::from(best - value(leader)));
             row.insert("holds".into(), J::Bool(q.iter().enumerate().all(|(a, b)| b.0 - 1e-9 <= value(a) && value(a) <= b.1 + 1e-9)));
-            row.insert("equal".into(), J::Bool(q.iter().enumerate().all(|(a, b)| b.0 == value(a) && b.1 == value(a))));
+            row.insert("to_the_last_bit".into(), J::Bool(q.iter().enumerate().all(|(a, b)| b.0 == value(a) && b.1 == value(a))));
         }
     }
     row.insert("end".into(), J::from(ending));
     row.insert("proven".into(), J::Bool(stopped.is_none()));
     row.insert("stopped_by".into(), stopped.map_or(J::Null, J::from));
     row.insert("rounds".into(), J::from(rounds));
-    let ([rows, looks, bookkeeping], levels) = work_json(&engine.work, engine.one.is_some());
+    let ([rows, looks, bookkeeping, scaled, equal], levels) = work_json(&engine.work, engine.one.is_some());
     row.insert("rows".into(), J::from(rows));
     row.insert("vector_rows".into(), J::from(0));
     row.insert("lookups".into(), J::from(looks));
     row.insert("table_making".into(), J::from(engine.table_making()));
     row.insert("bookkeeping".into(), J::from(bookkeeping));
+    row.insert("scaled".into(), J::from(scaled));
+    row.insert("equal".into(), J::from(equal));
     row.insert("levels".into(), levels);
     if let Some(one) = &engine.one {
         let [making, reading] = one.counts.json(&engine.one_before);
