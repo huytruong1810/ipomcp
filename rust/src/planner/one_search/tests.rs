@@ -464,6 +464,7 @@ fn settings() -> Vec<Config> {
                 open_past: (k + j) % 2 == 0,
                 last: false,
                 all: false,
+                alike: k != 1,
             });
         }
     }

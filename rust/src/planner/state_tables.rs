@@ -20,8 +20,11 @@
 //! Beyond the last step an upper entry is moved up and a lower one down by `PAD` of the largest return, which is more than rounding can move it:
 //! no bound is too tight because the same sum was taken in another order.
 
+use std::cell::RefCell;
 use std::ops::Range;
 use std::rc::Rc;
+
+use rustc_hash::FxHashMap;
 
 use crate::num::{fsum, max, min};
 use crate::physics::{Law, Physics, Trans};
@@ -159,12 +162,42 @@ struct Paper {
 
 type ByState<T> = Vec<Option<T>>;
 
+/// States that lead on in the same way, to the same next states with the same probabilities and rewards under all moves of both, are one: the first of
+/// them that was met stands for all. Both sides share it.
+pub struct Alike {
+    /// The number of a state is that of its place times this, and a part, which the first one of its kind keeps.
+    parts: u32,
+    /// The same number for all places that lead on in the same way.
+    way: Box<dyn Fn(u32) -> u64>,
+    by_way: RefCell<FxHashMap<u64, u32>>,
+    firsts: RefCell<FxHashMap<u32, u32>>,
+}
+
+impl Alike {
+    pub fn new(parts: usize, way: impl Fn(u32) -> u64 + 'static) -> Alike {
+        Alike { parts: parts as u32, way: Box::new(way), by_way: Default::default(), firsts: Default::default() }
+    }
+
+    /// The state that stands for this one, and whether nobody has asked for it before.
+    fn first(&self, state: u32) -> (u32, bool) {
+        if let Some(&first) = self.firsts.borrow().get(&state) {
+            return (first, false);
+        }
+        let place = state / self.parts;
+        let first = *self.by_way.borrow_mut().entry((self.way)(place)).or_insert(place) * self.parts + state % self.parts;
+        self.firsts.borrow_mut().insert(state, first);
+        (first, true)
+    }
+}
+
 pub struct Side {
     pub agent: usize,
     pub n: usize,
     pub others: usize,
     pub gamma: f64,
     physics: Rc<dyn Physics>,
+    /// Set before anything is asked: then no next state is told apart from one that leads on in the same way.
+    pub alike: Option<Rc<Alike>>,
     events: ByState<Box<[Option<Rc<Event>>]>>,
     averages: ByState<Box<[Option<Rc<Average>>]>>,
     // In pairs: the other agent may do anything, or it is at level 0.
@@ -455,6 +488,7 @@ impl Side {
             others,
             gamma,
             physics: physics.clone(),
+            alike: None,
             events: Vec::new(),
             averages: Vec::new(),
             rewards: entries.map(Rows::new),
@@ -504,10 +538,17 @@ impl Side {
         if known { 1.0 / self.others as f64 } else { 1.0 }
     }
 
+    /// The state that stands for a next state. One that is looked at for the first time counts one.
+    fn onto(&mut self, state: u32) -> u32 {
+        let Some(alike) = &self.alike else { return state };
+        let (first, new) = alike.first(state);
+        self.made += new as u64;
+        first
+    }
+
     pub fn event(&mut self, state: u32, a: usize, b: usize) -> Rc<Event> {
         let (n, others, joint) = (self.n, self.others, self.joint(a, b));
-        let row = slot(&mut self.events, state as usize).get_or_insert_with(|| vec![None; n * others].into_boxed_slice());
-        if let Some(e) = &row[a * others + b] {
+        if let Some(e) = &slot(&mut self.events, state as usize).get_or_insert_with(|| vec![None; n * others].into_boxed_slice())[a * others + b] {
             return e.clone();
         }
         let law = self.physics.transition(state, joint);
@@ -516,11 +557,14 @@ impl Side {
             .iter()
             .filter(|t| t.p > 0.0 && !self.physics.terminal(t.to))
             .map(|t| Next { to: t.to, p: t.p, own: self.physics.observe(t.to, joint, self.agent), other: self.physics.observe(t.to, joint, 1 - self.agent) })
+            .collect::<Vec<Next>>()
+            .into_iter()
+            .map(|x| Next { to: self.onto(x.to), ..x })
             .collect();
         let own = 1 + next.iter().map(|x| x.own.len() as u64).sum::<u64>();
         let both = 1 + next.iter().map(|x| (x.own.len() * x.other.len()) as u64).sum::<u64>();
         let e = Rc::new(Event { reward, next, both, own });
-        row[a * others + b] = Some(e.clone());
+        self.events[state as usize].as_mut().unwrap()[a * others + b] = Some(e.clone());
         e
     }
 
@@ -559,15 +603,16 @@ impl Side {
 
     /// Writes down (own observation, next state, probability of both) for each outcome of `Paper::laws`, own action `a`.
     fn sights(&mut self, a: usize, known: bool) {
-        let mut rows = std::mem::take(&mut self.paper.rows);
+        let (mut rows, laws, physics) = (std::mem::take(&mut self.paper.rows), std::mem::take(&mut self.paper.laws), self.physics.clone());
         rows.clear();
-        for (b, law) in &self.paper.laws {
+        for (b, law) in &laws {
             let (joint, share) = (self.joint(a, *b), self.share(known));
-            for t in law.iter().filter(|t| t.p > 0.0 && !self.physics.terminal(t.to)) {
-                rows.extend(self.physics.observe(t.to, joint, self.agent).iter().map(|&(o, l)| (o, t.to, share * (t.p * l))));
+            for t in law.iter().filter(|t| t.p > 0.0 && !physics.terminal(t.to)) {
+                let to = self.onto(t.to);
+                rows.extend(physics.observe(t.to, joint, self.agent).iter().map(|&(o, l)| (o, to, share * (t.p * l))));
             }
         }
-        self.paper.rows = rows;
+        (self.paper.rows, self.paper.laws) = (rows, laws);
     }
 
     // ------------------------------------------------------------ the tables
@@ -610,16 +655,19 @@ impl Side {
         let width = self.width(known);
         for (a, entry) in (0..self.n * width).map(|x| (x / width, x % width)) {
             self.laws(state, a, entry, known);
-            let Paper { laws, pairs, to, .. } = &mut self.paper;
+            let (mut pairs, laws, physics) = (std::mem::take(&mut self.paper.pairs), std::mem::take(&mut self.paper.laws), self.physics.clone());
             pairs.clear();
-            for (_, law) in laws.iter() {
+            for (_, law) in &laws {
                 let from = pairs.len();
-                for t in law.iter().filter(|t| t.p > 0.0 && !self.physics.terminal(t.to)) {
+                for t in law.iter().filter(|t| t.p > 0.0 && !physics.terminal(t.to)) {
+                    let to = self.onto(t.to);
                     // The products are those of the different next states.
-                    self.made += (known && pairs[from..].iter().all(|x| x.0 != t.to)) as u64;
-                    pairs.push((t.to, share * t.p));
+                    self.made += (known && pairs[from..].iter().all(|x| x.0 != to)) as u64;
+                    pairs.push((to, share * t.p));
                 }
             }
+            (self.paper.pairs, self.paper.laws) = (pairs, laws);
+            let Paper { pairs, to, .. } = &mut self.paper;
             to.clear();
             merge(pairs, to, &mut self.more);
             if to.len() > 1 {

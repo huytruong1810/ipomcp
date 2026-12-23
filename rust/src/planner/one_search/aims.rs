@@ -21,9 +21,11 @@ use std::rc::Rc;
 
 use rustc_hash::FxHashMap;
 
-use crate::domains::Joint;
+use super::super::state_tables::Alike;
+use super::exits::AnyExit;
+use crate::domains::{Joint, PeState, PursuitEvasion, NO_DIR};
 use crate::num::{max, min};
-use crate::physics::{Law, Physics, Trans};
+use crate::physics::{Law, Physics, Tables, Trans};
 use crate::pyval::{s, V};
 
 enum Part {
@@ -66,6 +68,22 @@ pub fn physics(name: &str) -> Result<Rc<dyn Physics>, String> {
     let end = |x: &String| format!("{x}, {name:?}");
     let identity = (end(&inner.identity().0), end(&inner.identity().1));
     Ok(Rc::new(Aims { inner, name: name.into(), aims, identity, laws: Default::default(), texts: Default::default() }))
+}
+
+/// Where there are states that lead on in the same way: in Pursuit-Evasion the two directions tell what is seen on arrival and whether the game ends
+/// there, nothing later. In the other domains no two states are the same in this way.
+pub fn alike(physics: &Rc<dyn Physics>) -> Option<Rc<Alike>> {
+    let (inner, parts) = physics.as_any().downcast_ref::<Aims>().map_or((physics.clone(), 1), |x| (x.inner.clone(), x.count()));
+    fn of(physics: &dyn Physics, state: u32) -> Option<PeState> {
+        let any = physics.as_any();
+        any.downcast_ref::<Tables<PursuitEvasion>>().map(|x| x.state(state)).or_else(|| any.downcast_ref::<Tables<AnyExit>>().map(|x| x.state(state)))
+    }
+    of(&*inner, inner.initial()[0].0)?;
+    let way = move |state: u32| {
+        let (runner, chaser, direction, _, goal) = of(&*inner, state).expect("a state of the pursuit");
+        [runner, chaser, goal + 1, (direction == NO_DIR) as i64].iter().fold(0, |x, &y| x << 8 | y as u64)
+    };
+    Some(Rc::new(Alike::new(parts, way)))
 }
 
 fn part(text: &str) -> Result<Part, String> {

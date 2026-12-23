@@ -16,7 +16,7 @@ use crate::exact::TIE_TOLERANCE;
 use crate::num::{max, min};
 use crate::physics::Physics;
 
-mod aims;
+pub(super) mod aims;
 mod cells;
 mod command;
 pub mod density;
@@ -131,6 +131,8 @@ pub struct Config {
     pub last: bool,
     /// No action is ruled out or proven: for the values of all of them (`Minds::difference`).
     pub all: bool,
+    /// States that lead on in the same way are one (`state_tables::Alike`), from the first step on.
+    pub alike: bool,
 }
 
 impl Default for Config {
@@ -156,6 +158,7 @@ impl Default for Config {
             open_past: false,
             last: false,
             all: false,
+            alike: false,
         }
     }
 }
@@ -347,6 +350,11 @@ impl Minds {
         let largest = bounds.map(|b| (0..horizon).fold(0.0, |x, _| 1.0 + gamma * x) * max(b.0.abs(), b.1.abs()));
         // Rounding, and the return that a belief can lose by being merged with its equal, at every step.
         let rounding = [0, 1].map(|k| rounding_allowance(bounds[k], gamma, horizon) + horizon as f64 * SAME * largest[k]);
+        let mut side = [0, 1].map(|agent| Side::new(physics, agent, gamma, horizon));
+        if config.alike {
+            let alike = aims::alike(physics);
+            side.iter_mut().for_each(|x| x.alike = alike.clone());
+        }
         let mut minds = Minds {
             horizon,
             gamma,
@@ -355,7 +363,7 @@ impl Minds {
             trees: FxHashMap::default(),
             random: [0; 2],
             read: FxHashMap::default(),
-            side: [Side::new(physics, 0, gamma, horizon), Side::new(physics, 1, gamma, horizon)],
+            side,
             floor: [Floor::new(&config), Floor::new(&config)],
             cells: Default::default(),
             config,

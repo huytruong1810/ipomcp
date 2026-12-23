@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 
 use rustc_hash::FxHashMap;
 
+use super::super::one_search::aims;
 use super::super::{variants, Frontier, LEVEL0};
 use super::*;
 use crate::domains::{Joint, Native};
@@ -452,15 +453,79 @@ fn products_counted_a_second_time() {
     }
 }
 
+/// States that lead on in the same way as one, in the games of pursuit with one exit, with any exit and with several aims: the first of a kind leads to
+/// the same places with the same rewards and shows the same as every other of its kind, and the tables say the same of every state, to the last bit. Only
+/// against level 0, where three moves of four can lead to one place, 0.75 v is rounded once more than three times 0.25 v. The tables take less than half
+/// as much, and where no two states lead on in the same way there is nothing to be joined.
+#[test]
+fn states_that_lead_on_alike_are_one() {
+    assert!(["tiger-joint-v1", "uav-v1+own+post02x5", "rc-cap4-v2"].iter().all(|name| aims::alike(&aims::physics(name).unwrap()).is_none()));
+    let (mut compared, mut rounded, mut counts) = (0, 0, [0; 2]);
+    let games = ["pe-r5-v1", "pe-r2-v2", "pe-r23-c35", "pe-r54-v2-exits", "pe-r5-v1+own+fear2", "pe-r2-v1-exits+fear,cost,exit56x200+rest3,own"];
+    for (name, horizon) in games.iter().flat_map(|&name| [(name, 4), (name, 6)]) {
+        let physics = aims::physics(name).unwrap();
+        let (alike, layers) = (aims::alike(&physics).expect("states that lead on in the same way"), layers(&physics, horizon));
+        for agent in 0..2 {
+            let mut each = Side::new(&physics, agent, GAMMA, horizon);
+            let mut one = Side::new(&physics, agent, GAMMA, horizon);
+            one.alike = Some(alike.clone());
+            let (n, others) = (one.n, one.others);
+            let mut same = |x: &[f64], y: &[f64], r: usize, known: bool| {
+                assert_eq!(x.len(), y.len());
+                for (&x, &y) in x.iter().zip(y) {
+                    compared += 1;
+                    if x.to_bits() != y.to_bits() {
+                        rounded += 1;
+                        assert!(known && (x - y).abs() <= 2.0 * r as f64 * f64::EPSILON * y.abs(), "{name}, agent {agent}, {r} steps to go: {x:?} is not {y:?}");
+                    }
+                }
+            };
+            for r in (1..=horizon).rev() {
+                for &s in &layers[r] {
+                    let first = one.onto(s);
+                    assert!(!physics.terminal(first) && one.onto(first) == first);
+                    for known in [false, true] {
+                        same(&one.best(r, first, known), &each.best(r, s, known), r, known);
+                        same(&one.repeated(r, first, known), &each.repeated(r, s, known), r, known);
+                        same(one.rewards(first, known), each.rewards(s, known), r, false);
+                    }
+                    let (x, y) = (one.pair(r, first), each.pair(r, s));
+                    same(x.up, y.up, r, false);
+                    same(x.lo, y.lo, r, false);
+                    // What is seen on arrival is what the state itself shows.
+                    for a in 0..n {
+                        let (x, y) = (one.average(first, a), each.average(s, a));
+                        let mut rows: Vec<(u32, u32, f64)> = y.rows.iter().map(|&(o, to, w)| (o, one.onto(to), w)).collect();
+                        rows.sort_unstable_by_key(|x| (x.0, x.1));
+                        let rows: Vec<_> = rows.chunk_by(|x, y| (x.0, x.1) == (y.0, y.1)).map(|x| (x[0].0, x[0].1, x.iter().map(|x| x.2).sum::<f64>())).collect();
+                        assert!(x.reward == y.reward && x.rows[..] == rows[..], "{name}: {:?} {rows:?}", x.rows);
+                        for b in 0..others {
+                            let (x, y) = (one.event(first, a, b), each.event(s, a, b));
+                            assert!(x.reward == y.reward && x.next.len() == y.next.len());
+                            assert!(x.next.iter().zip(&y.next).all(|(x, y)| x.to == one.onto(y.to) && (x.p, &x.own, &x.other) == (y.p, &y.own, &y.other)));
+                        }
+                    }
+                }
+            }
+            counts[0] += one.table_counts();
+            counts[1] += each.table_counts();
+        }
+    }
+    assert!(2 * counts[0] < counts[1], "{counts:?}");
+    println!("{compared} numbers compared, {rounded} rounded otherwise; tables {counts:?}");
+}
+
 /// What both kinds of tables took, fixed: products, numbers added up, numbers compared. Whoever changes it has to look at it.
 #[test]
 fn work_is_as_it_was() {
     let mut found = Vec::new();
-    for (name, horizon) in [("tiger-joint-v1", 4), ("uav-v1", 3), ("pe-r5-v1", 4), ("random-3", 4), ("random-7", 4)] {
-        let physics = name.strip_prefix("random-").map_or_else(|| variants::physics(name).unwrap(), |seed| random(seed.parse().unwrap()));
+    // The last one with states that lead on in the same way as one.
+    for (name, horizon) in [("tiger-joint-v1", 4), ("uav-v1", 3), ("pe-r5-v1", 4), ("random-3", 4), ("random-7", 4), ("pe-r5-v1 ", 4)] {
+        let physics = name.strip_prefix("random-").map_or_else(|| variants::physics(name.trim()).unwrap(), |seed| random(seed.parse().unwrap()));
         for agent in 0..2 {
             let made = [false, true].map(|known| {
                 let mut side = Side::new(&physics, agent, GAMMA, horizon);
+                side.alike = aims::alike(&physics).filter(|_| name.ends_with(' '));
                 for &(s, _) in physics.initial().iter() {
                     side.best(horizon, s, known);
                     side.repeated(horizon, s, known);
@@ -482,6 +547,8 @@ fn work_is_as_it_was() {
         ("random-3", 1, [[305, 279, 257], [328, 195, 224]]),
         ("random-7", 0, [[936, 593, 1251], [942, 339, 636]]),
         ("random-7", 1, [[1003, 579, 1251], [958, 346, 706]]),
+        ("pe-r5-v1 ", 0, [[2607, 1818, 5844], [5481, 906, 1785]]),
+        ("pe-r5-v1 ", 1, [[2655, 1914, 5412], [5529, 906, 1725]]),
     ];
     assert_eq!(found, right, "the work has changed");
 }
