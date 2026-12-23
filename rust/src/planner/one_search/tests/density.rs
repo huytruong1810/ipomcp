@@ -19,6 +19,8 @@ use super::super::tree::Fall;
 use super::super::density::{anywhere, begin, config, decide, families, mixture, play, Family, Points, Problem, LOSS};
 use super::*;
 
+mod whole;
+
 /// The horizon-H problem of the other agent, solved exactly at single beliefs.
 struct Others {
     exact: Exact,

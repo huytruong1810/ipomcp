@@ -19,6 +19,7 @@
 //!   `--threshold C`: another choice of the next work, by probability alone. Every part of the density that the plans of the two best actions meet
 //!   with at least the probability p is worked on, until what it does is known or its pieces are less likely than p; then p falls to the largest
 //!   probability of an open part, divided by C. A part that makes no difference to the two plans is passed over; with `--every` it is not.
+//! - Whole games: `density/whole.rs`.
 //!
 //! "Solved" counts the beliefs at which the other agent's problem was solved, for every first action. No clock is read.
 
@@ -42,9 +43,12 @@ use crate::pyval::V;
 use crate::rng::PyRandom;
 use crate::run::{Args, GAMMA};
 
+pub mod whole;
+
 /// The loss up to which an action counts as best, as a part of the largest return that i can have. Two equally good actions could not be told
 /// apart at the tolerance of the single models, since cells that are too small to be cut stay open.
 pub const LOSS: f64 = 1e-6;
+const IMPOSSIBLE: &str = "what the agent has seen is impossible with these models";
 
 /// (state, probability), sorted by state.
 type Support = Vec<(u32, f64)>;
@@ -386,6 +390,10 @@ pub fn decide(minds: &mut Minds, t: &mut Tree, mut look: impl FnMut(&mut Minds, 
         }
         // The margins that are kept say when to look, those worked out afresh whether it is true.
         let left: Vec<usize> = bits(t.verdict.possible).collect();
+        if left.is_empty() || minds.reach(t).1 <= 0.0 {
+            // This happens only with single models in the place of the density.
+            return (0, f64::INFINITY, Err(Error::Unsupported(IMPOSSIBLE.into())));
+        }
         let x = left[argmin(left.iter().map(|&x| loss(minds, t, &t.margin, x))).expect("an action")];
         if end.is_err() || loss(minds, t, &t.margin, x) <= LOSS {
             minds.audit(t, x);
@@ -407,14 +415,18 @@ fn loss(minds: &Minds, t: &Tree, margin: &[f64], x: usize) -> f64 {
     if short > 0.0 { short / least / minds.largest[0] } else { 0.0 }
 }
 
-/// One decision and its counts.
-fn row(problem: &Problem, args: &Args, draw: usize) -> Result<Map<String, J>, String> {
-    let points = match (args.int("points", 0) as usize, args.int("grid", 0) as usize) {
+fn points_of(args: &Args, draw: usize) -> Option<Points> {
+    match (args.int("points", 0) as usize, args.int("grid", 0) as usize) {
         (0, 0) => args.has("mean").then_some(Points::Mean),
         (0, steps) => Some(Points::Grid(steps)),
         (count, _) if args.has("even") => Some(Points::Even(count, draw)),
         (count, _) => Some(Points::Drawn(count, draw)),
-    };
+    }
+}
+
+/// One decision and its counts.
+fn row(problem: &Problem, args: &Args, draw: usize) -> Result<Map<String, J>, String> {
+    let points = points_of(args, draw);
     let mut minds = Minds::new(&problem.physics, problem.horizon, GAMMA, config(args.has("settle")));
     if let Some(limit) = args.get("limit") {
         minds.cap = Cap { products: limit.parse().map_err(|_| format!("bad --limit {limit}"))?, ..Cap::NONE };
@@ -498,8 +510,10 @@ fn row(problem: &Problem, args: &Args, draw: usize) -> Result<Map<String, J>, St
 pub fn main(argv: &[String]) -> Result<(), String> {
     let run = || -> Result<(), String> {
         let args = Args::parse(argv);
-        if args.words.first().map(String::as_str) == Some("make") {
-            return make(&args);
+        match args.words.first().map(String::as_str) {
+            Some("make") => return make(&args),
+            Some("games") => return whole::make(&args),
+            _ => {}
         }
         let mut out: Box<dyn Write> = match args.get("out") {
             Some(path) => Box::new(OpenOptions::new().create(true).append(true).open(path).map_err(|e| format!("{path}: {e}"))?),
@@ -514,7 +528,8 @@ pub fn main(argv: &[String]) -> Result<(), String> {
             let problem = serde_json::from_str::<J>(&text).map_err(|e| format!("{path}: {e}")).and_then(|x| from_json(&x));
             let unknown = args.float("unknown", 0.0);
             let problem = problem.map(|p| Problem { unknown, ..p });
-            let mut found = problem.and_then(|p| row(&p, &args, draw)).unwrap_or_else(|e| Map::from_iter([("error".to_string(), J::from(e))]));
+            let found = problem.and_then(|p| if args.has("game") { whole::row(p, &args, points_of(&args, draw)) } else { row(&p, &args, draw) });
+            let mut found = found.unwrap_or_else(|e| Map::from_iter([("error".to_string(), J::from(e))]));
             if unknown > 0.0 {
                 found.insert("unknown".into(), J::from(unknown));
             }

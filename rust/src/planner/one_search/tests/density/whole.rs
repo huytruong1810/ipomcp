@@ -1,0 +1,141 @@
+//! Whole games of an agent that holds a density (`density/whole.rs`). The same seed plays the same game. The actions that are called best are the best
+//! ones by the exact values, and no other one is as good. A search that keeps its store proves one of them after every number of moves, whatever it
+//! chooses to work on; its first decision counts what a decision by itself counts. And the best actions against single models are those of the exact
+//! solver with the same models.
+
+use super::super::super::density::whole::{played, row, TIE};
+use super::*;
+use crate::run::Args;
+use serde_json::Value as J;
+
+/// One game of at most so many moves; the number of its decisions.
+fn examine(name: &str, corners: usize, horizon: usize, most: usize, seed: u64) -> Result<usize, String> {
+    let Some(start) = problem_of(name, corners, horizon, 0, seed) else { return Ok(0) };
+    // The numbers of the observations belong to one physics, so all of them share it.
+    let after = |history: &[(usize, u32)]| Problem {
+        name: name.into(),
+        physics: start.physics.clone(),
+        horizon,
+        families: start.families.iter().map(|f| Family { prior: f.prior.clone(), corners: f.corners.clone() }).collect(),
+        history: history.to_vec(),
+        unknown: 0.0,
+    };
+    let play = || played(&mut after(&[]), most, &mut PyRandom::from_text(&format!("whole/{name}/{seed}"))).map_err(|e| e.to_string());
+    let game = play()?;
+    if game != play()? {
+        return Err("the same seed plays another game".into());
+    }
+    let (n, largest) = (start.physics.n_actions(0), Minds::new(&start.physics, horizon, GAMMA, config(false)).largest[0]);
+    let set = |actions: &[usize]| actions.iter().fold(0u32, |m, a| m | 1 << a);
+    let mut truths = Vec::new();
+    for (steps, (good, unsure)) in game.best.iter().enumerate() {
+        let problem = after(&game.history[..steps]);
+        let (pieces, open) = all_pieces(&problem)?;
+        let (q, probability) = exact_values(&problem, &pieces, 0)?;
+        let best = q.iter().fold(f64::NEG_INFINITY, |m, &v| m.max(v));
+        let slack = (EPS + 4.0 * open) * largest / probability;
+        for a in 0..n {
+            let short = best - q[a];
+            if set(good) >> a & 1 == 1 && short > (TIE + LOSS) * largest + slack {
+                return Err(format!("after {steps} moves: action {a} is called best and loses {short}"));
+            }
+            if (set(good) | set(unsure)) >> a & 1 == 0 && short <= EPS {
+                return Err(format!("after {steps} moves: action {a} is as good as the best one and nobody says so: {q:?}"));
+            }
+        }
+        truths.push((q, best, LOSS * largest + slack));
+    }
+    let args = |text: &str| Args::parse(&text.split_whitespace().map(str::to_string).collect::<Vec<_>>());
+    for (text, settle, fall) in [("", false, None), ("--threshold 4", false, Some(Fall::new(4.0, false))), ("--threshold 1e300 --every", false, Some(Fall::new(1e300, true))), ("--settle", true, None)] {
+        let found = row(after(&game.history), &args(&format!("--game {text}")), None)?;
+        let steps = found["game"].as_array().unwrap();
+        if steps.len() != truths.len() {
+            return Err(format!("{text}: {} decisions in the place of {}", steps.len(), truths.len()));
+        }
+        let mut before = 0;
+        for (k, (step, (q, best, may))) in steps.iter().zip(&truths).enumerate() {
+            let a = start.physics.action_index(0, step["returned_action"].as_str().unwrap()).unwrap();
+            let now = step["everything"].as_u64().unwrap();
+            if step["proven"] != true || best - q[a] > *may || now < before {
+                return Err(format!("{text}, after {k} moves: {step}, the values are {q:?}"));
+            }
+            before = now;
+        }
+        let (minds, _) = run(&start, None, settle, fall, |_, _| {})?;
+        let alone = minds.counts.all() + minds.table_counts().iter().sum::<u64>();
+        if steps[0]["everything"] != alone {
+            return Err(format!("{text}: the first decision counts {}, by itself {alone}", steps[0]["everything"]));
+        }
+    }
+    for (text, points) in [("--mean", Points::Mean), ("--grid 1", Points::Grid(1)), ("--grid 3", Points::Grid(3)), ("--grid 3 --threshold 4", Points::Grid(3))] {
+        let mut truth = Vec::new();
+        for steps in 0..game.best.len() {
+            let problem = after(&game.history[..steps]);
+            let pieces: Vec<Pieces> = (problem.families.iter().enumerate())
+                .map(|(f, family)| {
+                    let places = points.places(f, family.corners.len());
+                    let part = 1.0 / places.len() as f64;
+                    places.into_iter().map(|place| (place, part)).collect()
+                })
+                .collect();
+            truth.push(exact_values(&problem, &pieces, 0));
+        }
+        let found = match row(after(&game.history), &args(&format!("--game --ties {text}")), Some(points)) {
+            Ok(found) => found,
+            // A tie at the tolerance itself, for the exact solver too.
+            Err(e) if e.contains("Unsupported") && truth.iter().any(|x| x.as_ref().is_err_and(|e| e.starts_with(NO_VALUES))) => continue,
+            Err(e) => return Err(format!("{text}: {e}")),
+        };
+        let steps = found["game"].as_array().unwrap();
+        for (k, truth) in truth.into_iter().enumerate() {
+            let (q, _) = match truth {
+                Ok(truth) => truth,
+                // What was seen is impossible with these models, for i or for one of them. The search may not have met it, but it says nothing else.
+                Err(e) if e.starts_with(NO_VALUES) => break,
+                Err(e) => return Err(e),
+            };
+            let step = steps.get(k).ok_or(format!("{text}: no decision after {k} moves"))?;
+            if step["impossible"] == true {
+                return Err(format!("{text}, after {k} moves: called impossible, the values are {q:?}"));
+            }
+            let best = q.iter().fold(f64::NEG_INFINITY, |m, &v| m.max(v));
+            let index = |name: &J| start.physics.action_index(0, name.as_str().unwrap()).unwrap();
+            let named = step["best"].as_array().unwrap().iter().fold(0u32, |m, name| m | 1 << index(name));
+            let wrong = (0..n).find(|&a| if named >> a & 1 == 1 { best - q[a] > EPS * largest } else { best - q[a] < 1e-12 * largest });
+            if step["proven"] != true || best - q[index(&step["returned_action"])] > (LOSS + EPS) * largest || wrong.is_some() {
+                return Err(format!("{text}, after {k} moves: {step}, the values are {q:?}"));
+            }
+        }
+    }
+    Ok(game.best.len())
+}
+
+#[test]
+fn whole_games_with_a_density() {
+    let all = || {
+        let (mut decisions, mut wrong) = (0, Vec::new());
+        for (name, corners, horizon, most, seeds) in [
+            ("small", 2, 2, 3, 0..30),
+            ("small", 3, 2, 2, 0..4),
+            ("blind", 2, 2, 3, 0..12),
+            ("tiger-joint-v1", 2, 2, 3, 0..3),
+            ("tiger-joint-v1+gain+fear", 2, 2, 2, 0..2),
+            ("uav-v4+own,post00x10+own,post22x10", 2, 2, 2, 0..2),
+            ("pe-r5-v1-exits+fear,cost,exit56x200+fear,cost,exit59x200", 2, 3, 2, 0..1),
+        ] {
+            for seed in seeds {
+                belief::reset();
+                match examine(name, corners, horizon, most, seed) {
+                    Ok(count) => decisions += count,
+                    Err(text) => {
+                        println!("  WRONG {name}, seed {seed}: {}", text.chars().take(700).collect::<String>());
+                        wrong.push(format!("{name}, seed {seed}: {text}"));
+                    }
+                }
+            }
+            println!("{name}: {decisions} decisions so far, {} games wrong", wrong.len());
+        }
+        assert!(decisions > 60 && wrong.is_empty(), "{} games are wrong, the first: {}", wrong.len(), wrong.first().map_or("", |x| x));
+    };
+    std::thread::Builder::new().stack_size(256 << 20).spawn(all).unwrap().join().unwrap();
+}
