@@ -110,6 +110,9 @@ pub struct Config {
     pub batch: bool,
     /// With `batch`: a model of level 2 or above is solved in the same way, else every model inside it is solved as soon as its mass has to go on.
     pub every_level: bool,
+    /// With `batch`, the control in a second form: agent i's own search as well solves a model as soon as its mass has to go on. With `settle_first`
+    /// it solves every model that it meets.
+    pub settle_late: bool,
     /// With `batch`: what every round found and chose is kept.
     pub record: bool,
     /// Models of level 1 share one graph of beliefs.
@@ -146,6 +149,7 @@ impl Default for Config {
             eager: false,
             batch: false,
             every_level: false,
+            settle_late: false,
             record: false,
             share: true,
             shared: false,
@@ -290,14 +294,8 @@ pub struct Minds {
     pub cap: Cap,
     /// Steps since the start, for the looks at the memory and at the tables, which cost something themselves.
     steps: u64,
-    /// With `Config::batch`: by level the histories that the searches of its models share, and where the search of a model begins.
-    graphs: Vec<batch::Graph>,
-    roots: FxHashMap<u32, u32>,
-    top: usize,
-    batches: Vec<[f64; 8]>,
-    widest: FxHashMap<u32, f64>,
-    #[cfg(test)]
-    passes: Vec<((usize, usize), u32, batch::Graph)>,
+    /// What only `Config::batch` needs.
+    batch: batch::State,
     /// The items in the order in which they changed, once for each change.
     changes: Vec<u32>,
     /// For the checks: by how much every sum that is kept is made wrong whenever a part of it changes, in parts of the largest return. Lower
@@ -341,13 +339,7 @@ impl Minds {
             counts: Counts::default(),
             cap: Cap::NONE,
             steps: 0,
-            graphs: (0..LEVELS).map(|_| batch::Graph::default()).collect(),
-            roots: FxHashMap::default(),
-            top: 0,
-            batches: Vec::new(),
-            widest: FxHashMap::default(),
-            #[cfg(test)]
-            passes: Vec::new(),
+            batch: batch::State::default(),
             changes: Vec::new(),
             #[cfg(test)]
             skew: 0.0,
@@ -377,6 +369,7 @@ impl Minds {
     /// Before every step of any search: is the cap reached? All that is proven so far stays proven.
     fn allowed(&mut self) -> Result<(), Error> {
         self.steps += 1;
+        self.notice()?;
         let look = self.steps % 256 == 1;
         if self.cap.products < u64::MAX && self.counts.work() + if look { self.table_products().iter().sum() } else { 0 } >= self.cap.products {
             return Err(Error::Budget(format!("products, {}", self.cap.products)));

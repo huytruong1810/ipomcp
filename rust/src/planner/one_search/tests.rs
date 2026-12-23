@@ -5,6 +5,7 @@
 
 use std::collections::HashSet;
 
+use super::batch::{Batch, Standing};
 use super::command::{known_digests, refuse_known};
 use super::*;
 use crate::num::argmax;
@@ -384,7 +385,7 @@ fn examine(physics: &Rc<dyn Physics>, horizon: usize, case: &Case, config: &Conf
 /// The same with the sums that are kept made wrong by `skew`: also in how many rounds they claimed more than what is true.
 fn examine_with(physics: &Rc<dyn Physics>, horizon: usize, case: &Case, config: &Config, from_start: bool, skew: f64) -> Result<(u64, u64), String> {
     if config.batch {
-        return examine_batches(physics, horizon, case, config).map(|x| (x, 0));
+        return examine_batches(physics, horizon, case, config, from_start).map(|x| (x, 0));
     }
     let mut judge = Judge::new(physics, horizon);
     let q = judge.exact.q_values(&case.model, horizon).map_err(|e| e.to_string())?;
@@ -437,12 +438,42 @@ fn examine_with(physics: &Rc<dyn Physics>, horizon: usize, case: &Case, config: 
     Ok((judge.checks, false_claims))
 }
 
-/// One decision in rounds from new starts: the verdict, every history of every pass, the leads at the roots, and the set of every model.
-fn examine_batches(physics: &Rc<dyn Physics>, horizon: usize, case: &Case, config: &Config) -> Result<u64, String> {
+/// The sum of the absolute differences between two beliefs. Equal models may be two items, if a probability lies where its rounded digits change.
+fn apart(minds: &Minds, one: &[Atom], other: &[Atom]) -> f64 {
+    let mut groups: Vec<Atom> = Vec::new();
+    let mut found: FxHashMap<(u32, u32), usize> = FxHashMap::default();
+    for (sign, list) in [(1.0, one), (-1.0, other)] {
+        for &(s, m, w) in list {
+            let k = found.get(&(s, m)).copied().or_else(|| (0..groups.len()).find(|&k| groups[k].0 == s && alike(minds, groups[k].1, m)));
+            let k = k.unwrap_or(groups.len());
+            if k == groups.len() {
+                groups.push((s, m, 0.0));
+            }
+            found.insert((s, m), k);
+            groups[k].2 += sign * w;
+        }
+    }
+    groups.iter().map(|x| x.2.abs()).sum()
+}
+
+fn alike(minds: &Minds, x: u32, y: u32) -> bool {
+    let place = |x: u32| (minds.items[x as usize].agent, minds.items[x as usize].level);
+    let belief = |x: u32| match minds.items[x as usize].kind {
+        Kind::Point { belief, .. } | Kind::Met(Met::Belief(belief)) => minds.floor[minds.items[x as usize].agent].support(belief).iter().map(|&(s, p)| (s, 0, p)).collect(),
+        _ => minds.trees.values().flatten().find(|found| found.0 == x).map_or(Vec::new(), |found| found.1.to_vec()),
+    };
+    x == y || (place(x) == place(y) && apart(minds, &belief(x), &belief(y)) <= 1e-11)
+}
+
+/// One decision in rounds from new starts: the verdict, agent i's belief, every history of every pass, the leads at the roots, the answer after every
+/// round, and the set of every model.
+fn examine_batches(physics: &Rc<dyn Physics>, horizon: usize, case: &Case, config: &Config, from_start: bool) -> Result<u64, String> {
     let mut judge = Judge::new(physics, horizon);
     let q = judge.exact.q_values(&case.model, horizon).map_err(|e| e.to_string())?;
     let mut minds = Minds::new(physics, horizon, GAMMA, config.clone());
-    let v = minds.decide_in_batches(&case.model).map_err(|e| e.to_string())?;
+    let v = if from_start { minds.decide_in_batches(&build(physics, case.model.frame.level), &case.history) } else { minds.decide_in_batches(&case.model, &[]) };
+    let v = v.map_err(|e| e.to_string())?;
+    let atoms = minds.atoms_of(&case.model).map_err(|e| e.to_string())?;
     judge.learn_items(&minds)?;
     let best_of = |q: &[f64]| {
         let best = q[argmax(q.iter().copied()).unwrap()];
@@ -458,10 +489,38 @@ fn examine_batches(physics: &Rc<dyn Physics>, horizon: usize, case: &Case, confi
             return Err(format!("item {x} of level {} holds {possible:b} (final: {}) and its best actions are {set:b}", item.level, item.done));
         }
     }
+    // From the start of the game as well the search has the exact belief, up to rounding.
     let mut checks = 0;
-    let passes = std::mem::take(&mut minds.passes);
+    let passes = std::mem::take(&mut minds.batch.passes);
+    let decided = (case.model.frame.agent, case.model.frame.level);
+    for (_, root, g) in passes.iter().filter(|x| x.0 == decided) {
+        let off = apart(&minds, g.root(*root).1, &by_item(atoms.clone()).0);
+        if off > 1e-11 {
+            return Err(format!("the belief at the decision is off by {off}"));
+        }
+        if config.settle_first && g.claims().any(|x| x.1.iter().any(|x| !minds.items[x.1 as usize].done)) {
+            return Err("a model that was met is open, and all had to be solved".into());
+        }
+    }
+    // After every round the values lie in their intervals, and the answer loses no more than is said and rules out no best action.
+    let best = q[argmax(q.iter().copied()).unwrap()];
+    let eps = EPS * max(1.0, best.abs());
+    for (k, round) in minds.batch.rounds.iter().enumerate() {
+        let (values, Standing { leader, loss, verdict }) = (&round.values, round.standing);
+        let held = q.iter().zip(values).all(|(q, v)| v.0 <= q + eps && q - eps <= v.1);
+        if !held || best - q[leader] > loss + eps || verdict.certain & !set != 0 || set & !verdict.possible != 0 {
+            return Err(format!("round {k} says {values:?}, {:?} and the values are {q:?}", round.standing));
+        }
+    }
+    let last = minds.batch.standing.ok_or("no answer")?;
+    if last != minds.batch.rounds.last().ok_or("no round")?.standing || last.loss != 0.0 || v.certain >> last.leader & 1 == 0 || last.verdict.certain & v.certain != v.certain {
+        return Err(format!("the search ends with {v:?} and tells {last:?}"));
+    }
+    if (config.settle_first || config.settle_late) && minds.batch.rounds.len() != 1 {
+        return Err(format!("{} rounds without an open model", minds.batch.rounds.len()));
+    }
     let inside = (2..LEVELS).flat_map(|level| (0..2).map(move |agent| (agent, level)));
-    let graphs = passes.iter().map(|(who, root, g)| (*who, Some(*root), g)).chain(inside.map(|who| (who, None, &minds.graphs[who.1])));
+    let graphs = passes.iter().map(|(who, root, g)| (*who, Some(*root), g)).chain(inside.map(|who| (who, None, &minds.batch.graphs[who.1])));
     for ((agent, level), root, g) in graphs {
         for (n, (r, atoms, lo, up)) in g.claims().enumerate() {
             if root.is_none() && atoms.iter().any(|x| minds.items[x.1 as usize].agent == agent) {
@@ -476,7 +535,7 @@ fn examine_batches(physics: &Rc<dyn Physics>, horizon: usize, case: &Case, confi
                 }
             }
             if Some(n as u32) == root {
-                let margins = g.margins(n as u32);
+                let margins = g.root(n as u32).0;
                 let own = q.len();
                 if let Some(k) = (0..own * own).find(|&k| k / own != k % own && margins[k] > q[k / own] - q[k % own] + EPS * max(1.0, q[k / own].abs())) {
                     return Err(format!("level {level}: the lead of {} over {} is at least {} and in truth {}", k / own, k % own, margins[k], q[k / own] - q[k % own]));
@@ -487,22 +546,21 @@ fn examine_batches(physics: &Rc<dyn Physics>, horizon: usize, case: &Case, confi
     }
     // No model of a batch is narrower than the level of `batch_of`. With one best action the open widths add up to at least its lead in every round, and
     // at most 2K models are solved, K being the least number such that the largest widths of all others add up to at most a quarter of the lead.
-    let best = q[argmax(q.iter().copied()).unwrap()];
     let lead = (0..q.len()).filter(|&a| set >> a & 1 == 0).map(|a| best - q[a]).fold(f64::INFINITY, min);
-    let mut widest: Vec<f64> = minds.widest.values().copied().collect();
+    let mut widest: Vec<f64> = minds.batch.widest.values().copied().collect();
     widest.sort_by(|x, y| x.partial_cmp(y).unwrap());
     let (mut others, mut few) = (0.0, widest.len());
     while few > 0 && others + widest[widest.len() - few] <= lead / 4.0 {
         others += widest[widest.len() - few];
         few -= 1;
     }
-    let solved: f64 = minds.batches.iter().map(|b| b[6]).sum();
-    for [_, _, _, open, narrow, least, many, _] in &minds.batches {
-        if least < narrow && *many > 1.0 || (!config.set && set.count_ones() == 1 && *open < lead * (1.0 - 1e-9)) {
-            return Err(format!("a batch of {many} models from {least} on, the level is {narrow}, all open ones add up to {open} and the lead is {lead}"));
+    let solved: usize = minds.batch.rounds.iter().filter_map(|r| r.batch.as_ref()).map(|b| b.solved).sum();
+    for Batch { open, level, narrowest, solved, .. } in minds.batch.rounds.iter().filter_map(|r| r.batch.as_ref()) {
+        if narrowest < level && *solved > 1 || (!config.set && set.count_ones() == 1 && *open < lead * (1.0 - 1e-9)) {
+            return Err(format!("a batch of {solved} models from {narrowest} on, the level is {level}, all open ones add up to {open} and the lead is {lead}"));
         }
     }
-    if !config.set && set.count_ones() == 1 && solved > 2.0 * few as f64 {
+    if !config.set && set.count_ones() == 1 && solved > 2 * few {
         return Err(format!("{solved} models were solved, and {few} are enough for the lead {lead}"));
     }
     Ok(checks)
@@ -569,15 +627,19 @@ fn examine_all(domain: &str, level: usize, horizon: usize, steps: usize, seeds: 
         let eager = Config { eager: true, ..Config::default() };
         let other_look = Config { eager: !open.eager, ..open.clone() };
         let both = [(other, seed % 2 == 0), (&other_way, seed % 2 == 0), (&open, true), (&other_look, true)];
+        // The form in rounds, from i's belief and from the start of the game; its two controls; with open models at every level; and a mixture.
         let batch = Config { batch: true, record: true, ..Config::default() };
         let batches = [
-            batch.clone(),
-            Config { every_level: true, set: seed % 2 == 0, ..batch.clone() },
-            Config { set: seed % 2 == 1, share: seed % 5 != 0, shared: seed % 4 == 0, every_level: seed % 3 == 1, ..batch },
+            (batch.clone(), false),
+            (batch.clone(), true),
+            (Config { settle_first: true, set: seed % 3 == 0, ..batch.clone() }, seed % 2 == 0),
+            (Config { settle_late: true, set: seed % 3 == 1, ..batch.clone() }, seed % 2 == 1),
+            (Config { every_level: true, set: seed % 2 == 0, ..batch.clone() }, false),
+            (Config { set: seed % 2 == 1, share: seed % 5 != 0, shared: seed % 4 == 0, every_level: seed % 3 == 1, ..batch }, seed % 3 == 0),
         ];
         let first = [(&settings[0], false), (&control, false), (&eager, seed % 3 == 0)];
         let only = std::env::var("ONE_SEARCH_ONLY").is_ok();
-        for (config, from_start) in first.into_iter().chain(both).filter(|_| !only).chain(batches.iter().map(|c| (c, false))) {
+        for (config, from_start) in first.into_iter().chain(both).filter(|_| !only).chain(batches.iter().map(|x| (&x.0, x.1))) {
             match examine(&physics, horizon, &case, config, from_start) {
                 Ok(checked) => rounds += checked,
                 Err(text) => wrong.push(format!("{domain} level {level} H {horizon} steps {steps} seed {seed} from start {from_start} {config:?}: {text}")),
@@ -850,9 +912,9 @@ fn make_problems() {
             }
             belief::reset();
             let physics = variants::physics(domain).unwrap();
-            let mut replay = replay::Replay::new(&physics, horizon, GAMMA, Cap { products: 2_000_000_000, memory_kib: 2_500_000 });
+            let mut replay = replay::Replay::new(&physics, horizon, GAMMA, Cap { products: 2_000_000_000, memory_kib: 2_500_000 }, false);
             let Some(history) = simulated(&mut replay, &physics, level, steps, seed) else { continue };
-            let model = match replayed(&physics, level, horizon, GAMMA, &history, Cap { products: 4_000_000_000, memory_kib: 2_500_000 }) {
+            let model = match replayed(&physics, level, horizon, GAMMA, &history, Cap { products: 4_000_000_000, memory_kib: 2_500_000 }, false) {
                 Ok((model, _)) => model,
                 Err(e) => {
                     println!("  {line} seed {seed}: {e}");
@@ -989,10 +1051,12 @@ fn a_replay_without_the_exact_solver() {
             let physics = variants::physics(domain).unwrap();
             let Some(case) = played(&physics, level, horizon, steps, seed) else { continue };
             let exact = super::command::replayed_exactly(&physics, level, horizon, &case.history).unwrap();
-            let model = replayed(&physics, level, horizon, GAMMA, &case.history, Cap::NONE).unwrap().0;
-            let atoms = |m: &Model| m.belief.as_ref().unwrap().mass.iter().map(|(s, other, w)| (*s, other.cid, w.to_bits())).collect::<Vec<_>>();
-            assert!(atoms(&exact) == atoms(&model), "{domain} level {level} seed {seed}: another belief");
-            assert_eq!(belief::digest_of(exact.belief.as_ref().unwrap()), belief::digest_of(model.belief.as_ref().unwrap()));
+            for batch in [false, true] {
+                let model = replayed(&physics, level, horizon, GAMMA, &case.history, Cap::NONE, batch).unwrap().0;
+                let atoms = |m: &Model| m.belief.as_ref().unwrap().mass.iter().map(|(s, other, w)| (*s, other.cid, w.to_bits())).collect::<Vec<_>>();
+                assert!(atoms(&exact) == atoms(&model), "{domain} level {level} seed {seed}: another belief");
+                assert_eq!(belief::digest_of(exact.belief.as_ref().unwrap()), belief::digest_of(model.belief.as_ref().unwrap()));
+            }
             replayed_problems += 1;
         }
     }
@@ -1027,6 +1091,32 @@ fn a_cap_leaves_what_is_proven() {
                 };
                 Some((finished, minds.standing(&tree), tree.verdict, minds.counts.work() + minds.table_products().iter().sum::<u64>()))
             };
+            // The form in rounds and its controls, from i's belief and from the start of the game.
+            let in_rounds = |cap: Cap, settle: usize, from_start: bool| {
+                let config = Config { batch: true, record: true, settle_first: settle == 1, settle_late: settle == 2, set: seed % 2 == 0, ..Config::default() };
+                let mut minds = Minds::new(&physics, horizon, GAMMA, config);
+                minds.cap = cap;
+                let result = if from_start { minds.decide_in_batches(&build(&physics, level), &case.history) } else { minds.decide_in_batches(&case.model, &[]) };
+                assert!(!matches!(result, Err(Error::Unsupported(_))), "{domain} seed {seed}: {result:?}");
+                (result.is_ok(), minds.batch.standing, minds.counts.work() + minds.table_products().iter().sum::<u64>())
+            };
+            for (settle, from_start) in (0..3).flat_map(|settle| [(settle, false), (settle, true)]) {
+                let whole = in_rounds(Cap::NONE, settle, from_start);
+                assert!(whole.0 && whole.1.is_some_and(|s| s.loss == 0.0 && exact >> s.leader & 1 == 1));
+                let mut loss = f64::INFINITY;
+                for part in [0, 1, 3, 10, 30, 60, 90, 99] {
+                    let (finished, standing, _) = in_rounds(Cap { products: whole.2 * part / 100, ..Cap::NONE }, settle, from_start);
+                    let Some(s) = standing else { continue };
+                    assert!(best - q[s.leader] <= s.loss + 1e-8 * max(1.0, best.abs()), "{domain} seed {seed}: the leader loses more than {}", s.loss);
+                    assert!(exact & !s.verdict.possible == 0 && s.verdict.certain & !exact == 0, "{domain} seed {seed}: {s:?} against {exact:b}");
+                    // With more work the answer is no worse.
+                    assert!(s.loss <= loss, "{domain} seed {seed}: the certified loss rises from {loss} to {}", s.loss);
+                    loss = s.loss;
+                    stopped += !finished as u32;
+                    inside += (!finished && s.verdict.possible.count_ones() < q.len() as u32) as u32;
+                }
+                assert!(!in_rounds(Cap { memory_kib: 1, ..Cap::NONE }, settle, from_start).0);
+            }
             for open_past in [false, true] {
                 let whole = run(Cap::NONE, open_past).unwrap();
                 assert!(whole.0 && whole.2 == Verdict { possible: exact, certain: exact });
@@ -1067,23 +1157,31 @@ fn marks_and_a_later_decision() {
             problems += 1;
             let history: Vec<serde_json::Value> = case.history.iter().map(|&(a, o)| serde_json::json!([physics.action_name(0, a), physics.obs_value(o).to_json()])).collect();
             // As the command makes it: another way to the same belief differs in last digits.
-            let model = replayed(&physics, 2, horizon, GAMMA, &case.history, Cap::NONE).unwrap().0;
+            let model = replayed(&physics, 2, horizon, GAMMA, &case.history, Cap::NONE, false).unwrap().0;
             let digest = belief::digest_of(model.belief.as_ref().unwrap()).to_string();
             let json = serde_json::json!({"domain": domain, "level": 2, "horizon": horizon, "steps": steps, "seed": seed, "history": history, "digest": digest});
             let json = json.as_object().unwrap();
             // The belief is made here, so no list of known ones is needed.
-            let whole = run(json, "--registered --again --marks 0,50,1000,5000,20000,1000000000000");
-            assert_eq!(whole["again"]["returned_action"], whole["returned_action"]);
-            assert_eq!(whole["again"]["table_products"], serde_json::json!([0, 0]));
-            for line in whole["marks"].as_array().unwrap() {
-                let stopped = run(json, &format!("--registered --budget {}", line["mark"]));
-                for (key, value) in line.as_object().unwrap().iter().filter(|x| x.0 != "mark") {
-                    assert_eq!(&stopped[key], value, "{domain} seed {seed}, budget {}: {key}", line["mark"]);
+            for form in ["", "--batch", "--batch --from-start", "--batch --settle", "--batch --settle-late --set"] {
+                let whole = run(json, &format!("--registered --again --trace --marks 0,50,1000,5000,20000,1000000000000 {form}"));
+                assert_eq!(whole["again"]["returned_action"], whole["returned_action"]);
+                assert_eq!(whole["again"]["table_products"], serde_json::json!([0, 0]));
+                for line in whole["marks"].as_array().unwrap() {
+                    let stopped = run(json, &format!("--registered --budget {} {form}", line["mark"]));
+                    for (key, value) in line.as_object().unwrap().iter().filter(|x| x.0 != "mark") {
+                        assert_eq!(&stopped[key], value, "{domain} seed {seed}, budget {} {form}: {key}", line["mark"]);
+                    }
+                    reached += 1;
                 }
-                reached += 1;
+                assert_eq!(whole["marks"].as_array().unwrap().len(), [0, 50, 1000, 5000, 20000].iter().filter(|&&m| whole["work"].as_u64().unwrap() >= m).count());
+                // The last line of the trace is the end, and a switch that only tells changes no number.
+                let (plain, last) = (run(json, &format!("--registered {form}")), whole["trace"].as_array().unwrap().last().unwrap().clone());
+                for key in ["returned_action", "regret", "work", "bookkeeping", "rounds", "models_settled"] {
+                    assert!(plain[key] == whole[key] && last[key] == whole[key], "{domain} seed {seed} {form}: {key}");
+                }
             }
             // A run that was given up has the counts reached and tells nothing that is read off a search in the middle of a step.
-            for flags in ["", "--settle", "--settle --shared", "--from-start"] {
+            for flags in ["", "--settle", "--settle --shared", "--from-start", "--batch", "--batch --settle", "--batch --settle-late", "--batch --from-start"] {
                 let row = run(json, &format!("--registered --replay exact --limit 40 {flags}"));
                 let end = row["end"].as_str().unwrap();
                 assert!(row["proven"] == !end.starts_with("unfinished") && row["work"].is_u64() && row["models_met"].is_array());
@@ -1092,7 +1190,6 @@ fn marks_and_a_later_decision() {
                     stopped += 1;
                 }
             }
-            assert_eq!(whole["marks"].as_array().unwrap().len(), [0, 50, 1000, 5000, 20000].iter().filter(|&&m| whole["work"].as_u64().unwrap() >= m).count());
         }
     }
     assert!(problems > 10 && reached > 2 * problems, "too few marks reached: {reached} in {problems} problems");

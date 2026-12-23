@@ -17,6 +17,10 @@
 //! - `--proof FILE`, for one problem and with `--from-start`: afterwards the proof of the decision is written there (`proof.rs`). It changes nothing in
 //!   the row. Without a proven decision there is no file, and a line on the error stream says so.
 //! - `--sizes`: what the searches hold at the end, and the memory of the process then and at its largest.
+//! - `--batch`: the decision by whole models, in rounds (`batch.rs`). With it go `--settle`, `--settle-late`, `--every-level`, `--set`, `--no-share` and
+//!   `--shared`, and of the switches above all but `--proof` and `--sizes`. The search is given up as soon as its work reaches the budget or a cap, anywhere
+//!   inside a round, and what it returns then is the answer of the last pass. `--trace`: one line for the end of every round, with the
+//!   interval of each action's value and how the batch was chosen. `--widths`: the largest width of every model that was open in a round.
 //! - `--known FILE`: the beliefs that must not be run; the command refuses them. Only `--registered` lifts this.
 //! - `--clock`: CPU seconds in the row and in the trace. Without it no clock is read.
 
@@ -28,7 +32,8 @@ use std::rc::Rc;
 
 use serde_json::{json, Map, Value as J};
 
-use super::{bits, replayed, Cap, Config, Counts, Minds, Order, Tree, LEVELS};
+use super::batch::Standing;
+use super::{bits, replayed, Cap, Config, Counts, Minds, Order, Tree, Verdict, LEVELS};
 use crate::belief::{self, Error, Model};
 use crate::exact::{self, Exact};
 use crate::physics::Physics;
@@ -96,9 +101,20 @@ fn config(args: &Args) -> Result<Config, String> {
     (c.share, c.reuse, c.proven, c.single) = (!args.has("no-share"), args.has("reuse"), args.has("proven"), args.has("single"));
     (c.settle_first, c.merge, c.eager) = (args.has("settle"), !args.has("no-merge"), args.has("eager"));
     (c.joint, c.open_past, c.shared) = (args.has("joint"), args.has("open-past"), args.has("shared"));
-    (c.batch, c.every_level, c.record) = (args.has("batch"), args.has("every-level"), args.has("rounds"));
+    (c.batch, c.every_level, c.settle_late) = (args.has("batch"), args.has("every-level"), args.has("settle-late"));
+    c.record = c.batch && (args.has("trace") || args.has("widths"));
     if c.shared && !c.share {
         return Err("--shared needs the shared graph of level-1 beliefs".into());
+    }
+    let others = ["top", "inside", "half", "own-first", "branch", "eager", "no-merge", "reuse", "proven", "single", "joint", "open-past", "sizes", "proof"];
+    if let Some(flag) = others.iter().find(|flag| c.batch && args.has(flag)) {
+        return Err(format!("--{flag} does not go with --batch"));
+    }
+    if !c.batch && (c.every_level || c.settle_late || args.has("widths")) {
+        return Err("--every-level, --settle-late and --widths need --batch".into());
+    }
+    if [c.settle_first, c.settle_late, c.every_level].iter().filter(|&&x| x).count() > 1 {
+        return Err("only one of --settle, --settle-late and --every-level".into());
     }
     Ok(c)
 }
@@ -236,7 +252,7 @@ impl Start {
         let (model, work) = match replay.as_str() {
             "exact" => (replayed_exactly(physics, level, horizon, history).map_err(failed)?, 0),
             "search" | "both" => {
-                let (model, counts) = replayed(physics, level, horizon, GAMMA, history, cap(args)?).map_err(failed)?;
+                let (model, counts) = replayed(physics, level, horizon, GAMMA, history, cap(args)?, args.has("batch")).map_err(failed)?;
                 (model, counts.work())
             }
             _ => return Err(format!("--replay is search, exact or both, not {replay:?}")),
@@ -287,6 +303,12 @@ fn search(problem: &Problem, start: &Start, args: &Args) -> Result<Map<String, J
                "settle": config.settle_first, "eager": config.eager, "share": config.share, "shared": config.shared, "merge": config.merge, "reuse": config.reuse, "proven": config.proven,
                "single": config.single, "joint": config.joint, "open_past": config.open_past, "set": config.set}),
     );
+    if config.batch {
+        row.insert(
+            "options".into(),
+            json!({"batch": true, "settle": config.settle_first, "settle_late": config.settle_late, "every_level": config.every_level, "share": config.share, "shared": config.shared, "set": config.set}),
+        );
+    }
     row.insert("replay".into(), J::from(start.replay.as_str()));
     row.insert("replay_work".into(), J::from(start.work));
     let mut minds = Minds::new(&problem.physics, problem.horizon, GAMMA, config);
@@ -310,8 +332,86 @@ fn numbers(args: &Args, flag: &str) -> Result<Vec<u64>, String> {
     text.split(',').map(|x| x.parse::<u64>().map_err(|_| format!("bad --{flag} {text}"))).collect()
 }
 
+/// The same for `--batch`.
+fn in_batches(minds: &mut Minds, problem: &Problem, model: &Model, args: &Args, budget: u64) -> Result<Map<String, J>, String> {
+    let (physics, from_start) = (&problem.physics, args.has("from-start"));
+    let mut marks = numbers(args, "marks")?;
+    marks.sort_unstable();
+    let clock: Option<fn() -> f64> = if args.has("clock") { Some(cpu_seconds) } else { None };
+    let now = || clock.map(|read| read());
+    let started = now();
+    let tables = minds.table_products();
+    (minds.batch.marks, minds.batch.clock) = (marks.clone(), clock);
+    minds.batch.budget = if budget == u64::MAX { None } else { Some(budget) };
+    let decided = if from_start { minds.decide_in_batches(&exact::build(physics, problem.level), &problem.history) } else { minds.decide_in_batches(model, &[]) };
+    let ended = now();
+    let names = |set: u32| J::from(bits(set).map(|a| physics.action_name(0, a)).collect::<Vec<_>>());
+    let state = |counted: &Counts, standing: Option<Standing>, read: Option<f64>| {
+        let mut line = Map::new();
+        line.insert("returned_action".into(), standing.map_or(J::Null, |s| J::from(physics.action_name(0, s.leader))));
+        line.insert("regret".into(), standing.map_or(J::Null, |s| J::from(s.loss)));
+        line.extend(counts(counted, problem.level));
+        if let (Some(read), Some(started)) = (read, started) {
+            line.insert("cpu_seconds".into(), J::from(read - started));
+        }
+        line
+    };
+    let standing = minds.batch.standing;
+    let end = match decided {
+        Ok(v) if v.certain == v.possible => "set".to_string(),
+        Ok(_) => "decision".to_string(),
+        Err(Error::Budget(what)) if standing.is_none() => format!("unfinished before the decision: {what}"),
+        Err(Error::Budget(what)) => format!("unfinished: {what}"),
+        Err(e) => return Err(e.to_string()),
+    };
+    let mut row = state(&minds.counts, standing, ended);
+    let made = minds.table_products();
+    let verdict = standing.map_or(Verdict { possible: (1 << physics.n_actions(0)) - 1, certain: 0 }, |s| s.verdict);
+    row.insert("proven".into(), J::Bool(!end.starts_with("unfinished")));
+    row.insert("end".into(), J::from(end));
+    row.insert("best_actions".into(), names(verdict.certain));
+    row.insert("possible_actions".into(), names(verdict.possible));
+    row.insert("loss".into(), standing.map_or(J::Null, |s| loss(&**physics, &[(s.leader, 1.0)], &problem.q)));
+    row.insert("table_products".into(), J::from([0, 1].map(|k| made[k] - tables[k]).to_vec()));
+    let open = minds.items.iter().filter(|x| x.level + 1 == problem.level && !x.done).count();
+    row.insert("open_at_the_end".into(), if row["proven"] == true { json!({"models": open}) } else { J::Null });
+    if from_start {
+        row.insert("past_products".into(), J::from(minds.batch.past.0));
+        row.insert("past_work".into(), J::from(minds.batch.past.1));
+    }
+    if args.has("trace") {
+        let rounds = minds.batch.rounds.iter().map(|round| {
+            let mut line = state(&round.counts, Some(round.standing), round.clock);
+            line.insert("values".into(), J::Object(round.values.iter().enumerate().map(|(a, v)| (physics.action_name(0, a).to_string(), json!([v.0, v.1]))).collect()));
+            if let Some(b) = &round.batch {
+                let batch = json!({"gap": b.gap, "room": b.room, "own": b.own, "open": b.open, "level": b.level, "narrowest": b.narrowest, "solved": b.solved, "models": b.models});
+                line.insert("batch".into(), batch);
+            }
+            J::Object(line)
+        });
+        row.insert("trace".into(), rounds.collect());
+    }
+    if args.has("widths") {
+        let mut widest: Vec<f64> = minds.batch.widest.values().copied().collect();
+        widest.sort_by(|p, q| q.partial_cmp(p).unwrap());
+        row.insert("widths".into(), J::from(widest));
+    }
+    if !marks.is_empty() {
+        let marked = minds.batch.marked.iter().map(|m| {
+            let mut line = state(&m.counts, m.standing, m.clock);
+            line.insert("mark".into(), J::from(m.mark));
+            J::Object(line)
+        });
+        row.insert("marks".into(), marked.collect());
+    }
+    Ok(row)
+}
+
 /// One decision and its counts.
 fn decision(minds: &mut Minds, problem: &Problem, model: &Model, args: &Args, budget: u64) -> Result<Map<String, J>, String> {
+    if minds.config.batch {
+        return in_batches(minds, problem, model, args, budget);
+    }
     let (clock, tracing, from_start) = (args.has("clock"), args.has("trace"), args.has("from-start"));
     let mut marks = numbers(args, "marks")?;
     marks.sort_unstable();
@@ -320,33 +420,6 @@ fn decision(minds: &mut Minds, problem: &Problem, model: &Model, args: &Args, bu
     let held = if args.has("sizes") { super::resident_kib() } else { 0 };
     let action = |a: usize| problem.physics.action_name(0, a);
     let names = |set: u32| J::from(bits(set).map(action).collect::<Vec<_>>());
-    if minds.config.batch {
-        let decided = minds.decide_in_batches(model);
-        let mut row = counts(&minds.counts, problem.level);
-        let made = minds.table_products();
-        row.insert("table_products".into(), J::from([0, 1].map(|k| made[k] - tables[k]).to_vec()));
-        row.insert("proven".into(), J::Bool(decided.is_ok()));
-        if minds.config.record {
-            row.insert("batches".into(), J::from(minds.batches.iter().map(|b| J::from(b.to_vec())).collect::<Vec<J>>()));
-            let mut widest: Vec<f64> = minds.widest.values().copied().collect();
-            widest.sort_by(|p, q| q.partial_cmp(p).unwrap());
-            row.insert("widest".into(), J::from(widest));
-        }
-        match decided {
-            Ok(v) => {
-                let x = v.certain.trailing_zeros() as usize;
-                row.insert("returned_action".into(), J::from(action(x)));
-                row.insert("end".into(), J::from("decision"));
-                row.insert("best_actions".into(), names(v.certain));
-                row.insert("possible_actions".into(), names(v.possible));
-                row.insert("loss".into(), loss(&*problem.physics, &[(x, 1.0)], &problem.q));
-            }
-            Err(e) => {
-                row.insert("end".into(), J::from(format!("unfinished: {e}")));
-            }
-        }
-        return Ok(row);
-    }
     let tree = if from_start { minds.root_since(&exact::build(&problem.physics, problem.level), &problem.history) } else { minds.root_of(model) };
     let mut tree = match tree {
         Ok(tree) => tree,

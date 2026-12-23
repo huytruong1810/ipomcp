@@ -12,8 +12,12 @@
 //! The tables bound a mass by its state and by the actions that are possible for its model. Models that share both are one cell: they are read
 //! together, however many they are.
 //!
-//! A model of level 2 or above is solved by the same pass, with every model inside it solved as soon as its mass has to go on; with
+//! A model of level 2 or above is solved by a pass of its own, with every model inside it solved as soon as its mass has to go on; with
 //! `Config::every_level` its own models are open too, and solved in batches.
+//!
+//! From the start of the game agent i's belief is worked out first, step by step, and every model that is met on the way is solved. The control, with
+//! no open model in agent i's own search, is the same pass with every model solved when it is met (`Config::settle_first`) or, like inside a model,
+//! as soon as its mass has to go on (`Config::settle_late`); then there is one round.
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
@@ -21,7 +25,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use rustc_hash::FxHashMap;
 
 use super::tree::Onward;
-use super::{bits, by_item, distance, quantized, undecided, verdict, Atom, Error, Item, Kind, Met, Minds, Model, Verdict, SAME};
+use super::{bits, by_item, distance, quantized, undecided, verdict, Atom, Counts, Error, Item, Kind, Met, Minds, Model, Verdict, LEVELS, SAME};
 use crate::num::{argmax, max};
 
 /// What the tables say about the mass at one state of all open models with the same possible actions; or about one open model with mass at several.
@@ -69,6 +73,84 @@ pub struct Graph {
     stale: BTreeSet<(usize, u32)>,
 }
 
+/// What is done about a model that a search meets.
+#[derive(Clone, Copy, PartialEq)]
+enum Meets {
+    /// It is looked up in the tables, and it may stay open.
+    Look,
+    /// It is solved.
+    Solve,
+    /// Nothing, until its mass has to go on. Then it is solved.
+    Later,
+}
+
+/// What a decision by rounds holds beside the models.
+#[derive(Default)]
+pub struct State {
+    /// By level the histories that the searches of its models share, and the one at which the search of a model begins.
+    pub graphs: [Graph; LEVELS],
+    roots: FxHashMap<u32, u32>,
+    /// The level of the decision.
+    top: usize,
+    /// The products and the work behind agent i's belief, done before the decision itself began.
+    pub past: (u64, u64),
+    /// None before the decision has begun.
+    pub standing: Option<Standing>,
+    /// The work at which the search is given up, and the amounts of work at which it notes what a run with that budget returns.
+    pub budget: Option<u64>,
+    pub marks: Vec<u64>,
+    pub marked: Vec<Mark>,
+    /// The clock for marks and rounds, if one may be read.
+    pub clock: Option<fn() -> f64>,
+    /// With `Config::record`: a line for every round, and the largest width that each open model had in any of them.
+    pub rounds: Vec<Round>,
+    pub widest: FxHashMap<u32, f64>,
+    /// Every pass of the checks: agent and level, the root, the histories.
+    #[cfg(test)]
+    pub passes: Vec<((usize, usize), u32, Graph)>,
+}
+
+/// The answer so far. All of it is proven, so it only gets better: the action whose certified loss was the smallest in any pass, that loss, and what is
+/// known about the best actions.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Standing {
+    pub leader: usize,
+    pub loss: f64,
+    pub verdict: Verdict,
+}
+
+/// What a run with the budget `mark` returns.
+pub struct Mark {
+    pub mark: u64,
+    pub counts: Counts,
+    pub standing: Option<Standing>,
+    pub clock: Option<f64>,
+}
+
+/// The end of a round.
+pub struct Round {
+    pub counts: Counts,
+    pub standing: Standing,
+    pub clock: Option<f64>,
+    /// By own action, the interval of its value in this pass.
+    pub values: Vec<(f64, f64)>,
+    /// None in the last round.
+    pub batch: Option<Batch>,
+}
+
+/// How a batch was chosen. The lead of the leader over its rival lies between -gap and room; what solved models leave open in the two plans, `own`,
+/// and what the open ones add, `open`; the level of `batch_of`, and the narrowest model that is solved; how many of the open models are.
+pub struct Batch {
+    pub gap: f64,
+    pub room: f64,
+    pub own: f64,
+    pub open: f64,
+    pub level: f64,
+    pub narrowest: f64,
+    pub solved: usize,
+    pub models: usize,
+}
+
 /// Returns of the lower policy from a state: (history, own action, state, the other's action) and the worst over the latter.
 #[derive(Default)]
 struct Returns {
@@ -93,10 +175,94 @@ enum Pass {
 }
 
 impl Minds {
-    pub fn decide_in_batches(&mut self, model: &Model) -> Result<Verdict, Error> {
-        let atoms = self.atoms_of(model)?;
-        self.top = model.frame.level;
-        self.in_rounds((model.frame.agent, model.frame.level), atoms, !self.config.set)
+    /// Agent i's decision after `history`, (own action, own observation) for each step, from its belief before it.
+    pub fn decide_in_batches(&mut self, model: &Model, history: &[(usize, u32)]) -> Result<Verdict, Error> {
+        let who = (model.frame.agent, model.frame.level);
+        self.batch.top = who.1;
+        let mut atoms = self.atoms_of(model)?;
+        for &(a, o) in history {
+            atoms = self.belief_after(who, atoms, a, o)?;
+        }
+        self.batch.past = (self.counts.products(), self.counts.work());
+        let verdict = self.in_rounds(who, atoms, !self.config.set)?;
+        self.note_marks();
+        Ok(verdict)
+    }
+
+    /// The belief of an agent after its action `a` and its observation `o`. Every model in the belief before is solved.
+    fn belief_after(&mut self, (agent, level): (usize, usize), atoms: Vec<Atom>, a: usize, o: u32) -> Result<Vec<Atom>, Error> {
+        let mut after = Onward::default();
+        for (item, states) in by_item(atoms).1 {
+            self.solve(item)?;
+            let law = self.items[item as usize].possible;
+            let q = 1.0 / law.count_ones() as f64;
+            for (s, w) in states {
+                for k in bits(law) {
+                    let event = self.side[agent].event(s, a, k);
+                    self.counts.updates[level] += event.next.len() as u64;
+                    for x in event.next.iter() {
+                        let Some(&(_, p)) = x.own.iter().find(|y| y.0 == o) else { continue };
+                        self.counts.updates[level] += x.other.len() as u64;
+                        for &(o_other, p_other) in x.other.iter() {
+                            after.add(o, self.follow_up(item, k, o_other)?, x.to, w * q * x.p * p * p_other);
+                        }
+                    }
+                }
+            }
+        }
+        if after.atoms.is_empty() {
+            return Err(Error::Unsupported("the agent holds what it has observed impossible".into()));
+        }
+        Ok(after.atoms.into_iter().map(|(_, item, s, w)| (s, item, w)).collect())
+    }
+
+    /// What agent i's own search does about a model that it meets.
+    fn meets(&self) -> Meets {
+        if self.config.settle_first {
+            Meets::Solve
+        } else if self.config.settle_late {
+            Meets::Later
+        } else {
+            Meets::Look
+        }
+    }
+
+    /// Before every step: is an amount of work reached at which something is noted, or the budget?
+    pub(super) fn notice(&mut self) -> Result<(), Error> {
+        if self.batch.marks.len() > self.batch.marked.len() {
+            self.note_marks();
+        }
+        match self.batch.budget {
+            Some(budget) if self.counts.work() >= budget => Err(Error::Budget("budget".into())),
+            _ => Ok(()),
+        }
+    }
+
+    fn note_marks(&mut self) {
+        let work = self.counts.work();
+        while let Some(&mark) = self.batch.marks.get(self.batch.marked.len()).filter(|&&mark| work >= mark) {
+            let note = Mark { mark, counts: self.counts.clone(), standing: self.batch.standing, clock: self.batch.clock.map(|read| read()) };
+            self.batch.marked.push(note);
+        }
+    }
+
+    /// Takes in what a state of the decision's own pass proves: `[x * own + b]`, lower bounds on the lead of x over b.
+    fn stand_by(&mut self, v: Verdict, margins: &[f64], own: usize) {
+        let before = self.batch.standing.map_or(Verdict { possible: (1 << own) - 1, certain: 0 }, |s| s.verdict);
+        let verdict = Verdict { possible: before.possible & v.possible, certain: before.certain | v.certain };
+        let loss = |x: usize| if v.certain >> x & 1 == 1 { 0.0 } else { bits(v.possible).filter(|&b| b != x).fold(0.0, |m, b| max(m, -margins[x * own + b])) };
+        let (leader, loss) = bits(v.possible).map(|x| (x, loss(x))).reduce(|p, q| if q.1 < p.1 { q } else { p }).expect("a possible action");
+        let old = self.batch.standing.filter(|s| s.loss <= loss).map_or((leader, loss), |s| (s.leader, s.loss));
+        self.batch.standing = Some(Standing { leader: old.0, loss: old.1, verdict });
+    }
+
+    /// The line of a round, with the values of its last state.
+    fn end_round(&mut self, story: &Story, batch: Option<Batch>) {
+        if self.config.record {
+            let values = story.lo.iter().copied().zip(story.up.iter().copied()).collect();
+            let standing = self.batch.standing.expect("a pass has told something");
+            self.batch.rounds.push(Round { counts: self.counts.clone(), standing, clock: self.batch.clock.map(|read| read()), values, batch });
+        }
     }
 
     /// The rounds of a search: `one` action proven best, or the whole set of best actions.
@@ -105,10 +271,10 @@ impl Minds {
         loop {
             let mut g = Graph::default();
             self.counts.rounds[who.1] += 1;
-            let (root, _) = self.begin(&mut g, who, self.horizon, atoms.clone(), true)?;
+            let (root, _) = self.begin(&mut g, who, self.horizon, atoms.clone(), self.meets())?;
             let pass = self.pass(&mut g, who, root, one, solved)?;
             #[cfg(test)]
-            self.passes.push((who, root, g));
+            self.batch.passes.push((who, root, g));
             match pass {
                 Pass::Known(verdict) => return Ok(verdict),
                 Pass::Solve(models) => {
@@ -122,8 +288,18 @@ impl Minds {
     }
 
     /// Solves a model completely.
-    fn solve(&mut self, x: u32) -> Result<(), Error> {
-        if self.items[x as usize].level == 1 { self.solve_level_1(x) } else { self.solve_above(x) }
+    pub fn solve(&mut self, x: u32) -> Result<(), Error> {
+        match self.items[x as usize] {
+            Item { done: true, .. } => Ok(()),
+            Item { level: 1, .. } => self.solve_level_1(x),
+            _ => self.solve_above(x),
+        }
+    }
+
+    /// The one place where the bounds of a model of level 1 are read when it is met: what they say about its actions is held from then on. Whatever
+    /// takes its belief and gives a lower and an upper value of each action can stand in here for the first look of `Floor`.
+    fn look_at_level_1(&mut self, x: u32) -> Result<(), Error> {
+        self.see(x).map(|_| ())
     }
 
     /// The one place where a model of level 1 is solved. Whatever takes its belief and the steps to go and gives its set of best actions can stand in
@@ -132,8 +308,8 @@ impl Minds {
         self.close(x)
     }
 
-    /// The history with this mass, and the mass. `look`: every model that is met is looked up in the tables.
-    fn begin(&mut self, g: &mut Graph, (agent, level): (usize, usize), r: usize, atoms: Vec<Atom>, look: bool) -> Result<(u32, f64), Error> {
+    /// The history with this mass, and the mass.
+    fn begin(&mut self, g: &mut Graph, (agent, level): (usize, usize), r: usize, atoms: Vec<Atom>, meets: Meets) -> Result<(u32, f64), Error> {
         self.allowed()?;
         let total: f64 = atoms.iter().map(|x| x.2).sum();
         let (flat, mass) = by_item(atoms);
@@ -141,9 +317,11 @@ impl Minds {
         if let Some(&n) = g.index.get(&key).and_then(|found| found.iter().find(|&&n| distance(&g.stories[n as usize].atoms, &flat, (1.0, 1.0)) <= SAME)) {
             return Ok((n, total));
         }
-        if look {
-            for &(item, _) in &mass {
-                self.glance(item)?;
+        for &(item, _) in &mass {
+            match meets {
+                Meets::Look => self.glance(item)?,
+                Meets::Solve => self.solve(item)?,
+                Meets::Later => {}
             }
         }
         let n = g.stories.len() as u32;
@@ -169,13 +347,14 @@ impl Minds {
             act_lo: 0,
             act_up: 0,
         };
-        self.read_tables((agent, level), &mut story, &mass, look);
+        self.read_tables((agent, level), &mut story, &mass, meets != Meets::Later);
         g.stories.push(story);
         g.index.entry(key).or_default().push(n);
         Ok((n, total))
     }
 
-    /// The bounds of a history by the tables, the settled mass by state and by the law of its models, the open mass by cells.
+    /// The bounds of a history by the tables, the settled mass by state and by the law of its models, the open mass by cells. `apart`: open models are
+    /// told apart by what is possible for them.
     fn read_tables(&mut self, (agent, level): (usize, usize), story: &mut Story, mass: &[(u32, Vec<(u32, f64)>)], apart: bool) {
         let (own, others, r) = (self.side[agent].n, self.side[agent].others, story.r);
         // At the last step both tables hold the expected reward.
@@ -261,7 +440,7 @@ impl Minds {
     }
 
     /// The settled mass of a history goes on under own action `a`.
-    fn go_on_from(&mut self, g: &mut Graph, (agent, level): (usize, usize), n: u32, a: usize, look: bool) -> Result<(), Error> {
+    fn go_on_from(&mut self, g: &mut Graph, (agent, level): (usize, usize), n: u32, a: usize, meets: Meets) -> Result<(), Error> {
         self.allowed()?;
         let (mut flat, mut reward) = (Onward::default(), 0.0);
         let (settled, r) = (std::mem::take(&mut g.stories[n as usize].settled), g.stories[n as usize].r);
@@ -285,7 +464,7 @@ impl Minds {
         flat.sort_unstable_by_key(|x| (x.0, x.1, x.2));
         let mut kids = Vec::new();
         for behind in flat.chunk_by(|x, y| x.0 == y.0) {
-            let (kid, p) = self.begin(g, (agent, level), r - 1, behind.iter().map(|&(_, m, s, w)| (s, m, w)).collect(), look)?;
+            let (kid, p) = self.begin(g, (agent, level), r - 1, behind.iter().map(|&(_, m, s, w)| (s, m, w)).collect(), meets)?;
             kids.push((behind[0].0, kid, p));
             let above = &mut g.stories[kid as usize].above;
             if !above.contains(&(n, a)) {
@@ -345,17 +524,23 @@ impl Minds {
         let known = |v: Verdict| v.certain == v.possible || (one && v.certain != 0);
         // Where an action has gone on, the lower rows of the tables are no bounds for the open mass any more: i no longer repeats one action there. They
         // guide the pass; before anything is claimed or a batch is chosen, `charge` puts what i's lower policy returns in their place. Only then do the
-        // widths of the open models and i's own part add up to the whole of what is open.
-        let mut charged = false;
+        // widths of the open models and i's own part add up to the whole of what is open. In the control no open model is behind an opened action.
+        let mut charged = self.meets() != Meets::Look;
         loop {
             self.bring(g, who);
             let story = &g.stories[root as usize];
-            let part = |a: usize| if story.opened >> a & 1 == 1 { story.went[a] } else { story.table[a] };
-            let margins: Vec<f64> = (0..own * own).map(|k| part(k / own).0 - part(k % own).1 + story.gaps[k]).collect();
+            let margins = story.margins();
             self.counts.reads[level] += (own * own) as u64;
             let v = verdict(own, |x, b| margins[x * own + b], story.value().0, story.value().1, self.rounding[agent]);
+            let holds = charged || story.opened == 0;
+            if holds && level == self.batch.top {
+                self.stand_by(v, &margins, own);
+            }
             if known(v) {
-                if charged {
+                if holds {
+                    if level == self.batch.top {
+                        self.end_round(&g.stories[root as usize], None);
+                    }
                     return Ok(Pass::Known(v));
                 }
                 self.charge(g, who, root);
@@ -375,12 +560,12 @@ impl Minds {
             // The open widths have to add up to the lead of the best action, or a round could solve models that no proof needs. The whole of what is
             // open is at least gap + room, one of the two is at least that lead, and so it is enough that i's own part exceeds neither.
             let enough = if v.certain != 0 { mine <= open } else { mine <= gap && mine <= room };
-            if !waits.is_empty() && !enough {
+            if !waits.is_empty() && !(enough && self.meets() == Meets::Look) {
                 self.open_all(g, who, waits)?;
-                charged = false;
+                charged = self.meets() != Meets::Look;
                 continue;
             }
-            if !charged {
+            if !holds {
                 self.charge(g, who, root);
                 charged = true;
                 continue;
@@ -395,10 +580,12 @@ impl Minds {
                 continue;
             }
             let (many, narrow) = batch_of(&open, gap, solved);
-            if self.config.record && who.1 == self.top {
-                self.batches.push([gap, room, mine, open.iter().map(|w| w.1).sum(), narrow, open[many - 1].1, many as f64, open.len() as f64]);
+            if self.config.record && level == self.batch.top {
+                let all = open.iter().map(|w| w.1).sum();
+                let batch = Batch { gap, room, own: mine, open: all, level: narrow, narrowest: open[many - 1].1, solved: many, models: open.len() };
+                self.end_round(&g.stories[root as usize], Some(batch));
                 for &(item, w) in &open {
-                    let widest = self.widest.entry(item).or_default();
+                    let widest = self.batch.widest.entry(item).or_default();
                     *widest = max(*widest, w);
                 }
             }
@@ -407,7 +594,15 @@ impl Minds {
     }
 
     fn open_all(&mut self, g: &mut Graph, who: (usize, usize), waits: Vec<(u32, usize, f64)>) -> Result<(), Error> {
-        waits.into_iter().try_for_each(|(n, a, _)| self.go_on_from(g, who, n, a, true))
+        let meets = self.meets();
+        waits.into_iter().try_for_each(|(n, a, _)| if meets == Meets::Later { self.solve_and_go_on(g, who, n, a) } else { self.go_on_from(g, who, n, a, meets) })
+    }
+
+    /// The models at a history are solved and their mass goes on under `a`, unless the tables tell the value now: so it is with one step to go.
+    fn solve_and_go_on(&mut self, g: &mut Graph, who: (usize, usize), n: u32, a: usize) -> Result<(), Error> {
+        self.solve_here(g, who, n)?;
+        let story = &g.stories[n as usize];
+        if story.opened >> a & 1 == 0 && story.table[a].1 > story.table[a].0 { self.go_on_from(g, who, n, a, Meets::Later) } else { Ok(()) }
     }
 
     /// The two plans that begin with `x` and `b` and go on with the largest upper values.
@@ -430,6 +625,12 @@ impl Minds {
                     if up > lo {
                         *plan.entry((Reverse(below.r), kid, below.act_up)).or_default() += weight * self.gamma * p;
                     }
+                }
+            } else if story.unsolved {
+                // In the control what is not solved yet waits like the rest.
+                read += 2;
+                if story.up[a] > story.lo[a] {
+                    found.waits.push((n, a, weight * (story.up[a] - story.lo[a])));
                 }
             } else if !story.settled.is_empty() && story.table[a].1 > story.table[a].0 {
                 read += 2;
@@ -464,8 +665,9 @@ impl Minds {
                 read += add(cell, weight * cell.width(a, others)) + 2 * cell.possible.count_ones() as usize;
             }
         }
-        self.counts.reads[level] += read as u64;
         let mut open: Vec<(u32, f64)> = widths.into_iter().filter(|w| w.1 > 0.0).collect();
+        // `batch_of` reads each of them.
+        self.counts.reads[level] += (read + open.len()) as u64;
         open.sort_unstable_by(|p, q| q.1.partial_cmp(&p.1).unwrap().then(p.0.cmp(&q.0)));
         open
     }
@@ -576,19 +778,18 @@ impl Minds {
     /// Looks a model up in the tables, once.
     fn glance(&mut self, x: u32) -> Result<(), Error> {
         if self.items[x as usize].level == 1 {
-            self.see(x)?;
-            return Ok(());
+            return self.look_at_level_1(x);
         }
-        if self.roots.contains_key(&x) || !matches!(self.items[x as usize].kind, Kind::Met(_)) {
+        if self.batch.roots.contains_key(&x) || !matches!(self.items[x as usize].kind, Kind::Met(_)) {
             return Ok(());
         }
         let who = (self.items[x as usize].agent, self.items[x as usize].level);
         let n = self.root_story(x)?;
         let own = self.side[who.0].n;
         self.counts.looked[who.1] += 1;
-        let story = &self.graphs[who.1].stories[n as usize];
-        let part = |a: usize| if story.opened >> a & 1 == 1 { story.went[a] } else { story.table[a] };
-        let v = verdict(own, |x, b| part(x).0 - part(b).1 + story.gaps[x * own + b], story.value().0, story.value().1, self.rounding[who.0]);
+        let story = &self.batch.graphs[who.1].stories[n as usize];
+        let margins = story.margins();
+        let v = verdict(own, |x, b| margins[x * own + b], story.value().0, story.value().1, self.rounding[who.0]);
         self.counts.reads[who.1] += (own * own) as u64;
         self.hold(x, v);
         self.counts.by_tables[who.1] += self.items[x as usize].done as u64;
@@ -597,17 +798,17 @@ impl Minds {
 
     /// The history at which the search of a model above level 1 begins, among those that all models of its level share.
     fn root_story(&mut self, x: u32) -> Result<u32, Error> {
-        if let Some(&n) = self.roots.get(&x) {
+        if let Some(&n) = self.batch.roots.get(&x) {
             return Ok(n);
         }
         let Item { agent, level, .. } = self.items[x as usize];
         let Kind::Met(Met::Mass { mass, .. }) = &self.items[x as usize].kind else { unreachable!("a model above level 1 that no other search holds") };
         let atoms = mass.iter().flat_map(|(_, item, mass)| mass.iter().map(|&(s, w)| (s, *item, w))).collect();
-        let mut g = std::mem::take(&mut self.graphs[level]);
-        let found = self.begin(&mut g, (agent, level), self.horizon, atoms, false);
-        self.graphs[level] = g;
+        let mut g = std::mem::take(&mut self.batch.graphs[level]);
+        let found = self.begin(&mut g, (agent, level), self.horizon, atoms, Meets::Later);
+        self.batch.graphs[level] = g;
         let n = found?.0;
-        self.roots.insert(x, n);
+        self.batch.roots.insert(x, n);
         Ok(n)
     }
 
@@ -646,9 +847,9 @@ impl Minds {
             self.in_rounds(who, atoms, false)?
         } else {
             let root = self.root_story(x)?;
-            let mut g = std::mem::take(&mut self.graphs[who.1]);
+            let mut g = std::mem::take(&mut self.batch.graphs[who.1]);
             let result = self.whole_set(&mut g, who, root);
-            self.graphs[who.1] = g;
+            self.batch.graphs[who.1] = g;
             result?
         };
         self.counts.worked[who.1] += 1;
@@ -681,12 +882,7 @@ impl Minds {
                 return Err(undecided());
             }
             self.counts.rounds[level] += 1;
-            for (n, a) in waits {
-                self.solve_here(g, who, n)?;
-                if g.stories[n as usize].opened >> a & 1 == 0 {
-                    self.go_on_from(g, who, n, a, false)?;
-                }
-            }
+            waits.into_iter().try_for_each(|(n, a)| self.solve_and_go_on(g, who, n, a))?;
         }
     }
 
@@ -722,14 +918,14 @@ impl Minds {
             return Ok(next);
         }
         let root = self.root_story(x)?;
-        let mut g = std::mem::take(&mut self.graphs[level]);
+        let mut g = std::mem::take(&mut self.batch.graphs[level]);
         let who = (agent, level);
         let mut opened = self.solve_here(&mut g, who, root);
         if opened.is_ok() && g.stories[root as usize].opened >> action & 1 == 0 {
-            opened = self.go_on_from(&mut g, who, root, action, false);
+            opened = self.go_on_from(&mut g, who, root, action, Meets::Later);
         }
         let kids: Vec<(u32, Vec<Atom>)> = g.stories[root as usize].kids[action].iter().map(|&(o, kid, _)| (o, g.stories[kid as usize].atoms.clone())).collect();
-        self.graphs[level] = g;
+        self.batch.graphs[level] = g;
         opened?;
         for (o, atoms) in kids {
             self.counts.reads[level] += atoms.len() as u64;
@@ -751,6 +947,12 @@ impl Cell {
 impl Story {
     fn value(&self) -> (f64, f64) {
         (self.lo[self.act_lo], self.up[self.act_up])
+    }
+
+    /// At a root, `[x * own + b]`: lower bounds on the lead of action x over b. An open model plays one action in the difference of the two.
+    fn margins(&self) -> Vec<f64> {
+        let (own, part) = (self.lo.len(), |a: usize| if self.opened >> a & 1 == 1 { self.went[a] } else { self.table[a] });
+        (0..own * own).map(|k| part(k / own).0 - part(k % own).1 + self.gaps[k]).collect()
     }
 
     fn empty() -> Story {
@@ -811,11 +1013,9 @@ impl Graph {
         self.stories.iter().map(|s| (s.r, &s.atoms[..], &s.lo[..], &s.up[..]))
     }
 
-    /// Lower bounds on the lead of one action over another at a root.
-    pub fn margins(&self, root: u32) -> Vec<f64> {
-        let s = &self.stories[root as usize];
-        let (own, part) = (s.lo.len(), |a: usize| if s.opened >> a & 1 == 1 { s.went[a] } else { s.table[a] });
-        (0..own * own).map(|k| part(k / own).0 - part(k % own).1 + s.gaps[k]).collect()
+    /// `Story::margins` at this root, and its mass.
+    pub fn root(&self, n: u32) -> (Vec<f64>, &[Atom]) {
+        (self.stories[n as usize].margins(), &self.stories[n as usize].atoms)
     }
 }
 

@@ -16,8 +16,9 @@ pub struct Replay {
 }
 
 impl Replay {
-    pub fn new(physics: &Rc<dyn Physics>, horizon: usize, gamma: f64, cap: Cap) -> Replay {
-        let mut minds = Minds::new(physics, horizon, gamma, Config::default());
+    /// `batch`: a model above level 1 is solved as `Config::batch` solves it.
+    pub fn new(physics: &Rc<dyn Physics>, horizon: usize, gamma: f64, cap: Cap, batch: bool) -> Replay {
+        let mut minds = Minds::new(physics, horizon, gamma, Config { batch, ..Config::default() });
         minds.cap = cap;
         Replay { minds, filter: FilterState::exact(REFERENCE_BRANCHES) }
     }
@@ -30,16 +31,16 @@ impl Ctx for Replay {
 
     fn policy(&mut self, model: &Rc<Model>) -> Result<Vec<(usize, f64)>, Error> {
         let item = self.minds.item_of(model)?;
-        self.minds.close(item)?;
+        if self.minds.config.batch { self.minds.solve(item)? } else { self.minds.close(item)? }
         let set = self.minds.items[item as usize].possible;
         let p = 1.0 / set.count_ones() as f64;
         Ok(bits(set).map(|a| (a, p)).collect())
     }
 }
 
-/// The belief of agent i, (its action, its observation) for each step so far, and the work of the searches behind it. `cap` stops it.
-pub fn replayed(physics: &Rc<dyn Physics>, level: usize, horizon: usize, gamma: f64, history: &[(usize, u32)], cap: Cap) -> Result<(Rc<Model>, Counts), Error> {
-    let mut replay = Replay::new(physics, horizon, gamma, cap);
+/// The belief of agent i, (its action, its observation) for each step so far, and the work of the searches behind it. `cap` stops it; `batch` as above.
+pub fn replayed(physics: &Rc<dyn Physics>, level: usize, horizon: usize, gamma: f64, history: &[(usize, u32)], cap: Cap, batch: bool) -> Result<(Rc<Model>, Counts), Error> {
+    let mut replay = Replay::new(physics, horizon, gamma, cap, batch);
     let model = history.iter().try_fold(exact::build(physics, level), |model, &(a, o)| belief::advance(&mut replay, &model, a, o, Some(false)))?;
     Ok((model, replay.minds.counts))
 }
