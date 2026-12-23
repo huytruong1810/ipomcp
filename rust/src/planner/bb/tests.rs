@@ -759,9 +759,12 @@ fn close_actions_are_left_to_the_search_here() {
             for method in ["bb-early", "hsvi-early", "s3-early"] {
                 let (mut e, m) = engine(&case, &format!("{method}-last1"));
                 e.decide(&m, None).0.unwrap();
-                let (x, solved) = (&e.work[1], e.one.as_ref().unwrap().counts.solved);
-                assert_eq!((x.by_module, x.by_tables + x.searched), (0, solved), "{} {method}", case.name);
-                left += solved;
+                let (x, module) = (&e.work[1], &e.one.as_ref().unwrap().counts);
+                assert_eq!((x.by_module, x.by_tables + x.searched), (0, module.solved), "{} {method}", case.name);
+                // Such a model is looked for once more among the beliefs of the search here, and so is every belief that this search forms.
+                let models: usize = e.levels[1].minds.iter().filter(|x| x.one != NONE && x.law != 0).map(|x| x.atoms.len()).sum();
+                assert_eq!(x.equal - module.equal, models as u64 + (x.scaled - module.scaled) / 2, "{} {method}: masses compared", case.name);
+                left += module.solved;
             }
         }
         belief::reset();
@@ -1951,6 +1954,69 @@ fn numbers_read_in_one_round() {
         let choice = if e.rules.merge { 0 } else { 4 * n };
         let round = choice + histories * read + sums(&e, &t, 1..=histories) + 1 + 2 * children + read;
         assert_eq!(e.work[1].bookkeeping.get() as usize - before, round, "{method}: a round with {children} new histories");
+    }
+}
+
+/// After how many own observations of `a` the game goes on: the other agent plays what its models are found to play, at level 0 everything.
+fn outcomes(e: &Engine, m: Id, a: usize) -> usize {
+    let (me, physics) = (e.agent(m), &e.physics);
+    let mut seen = FxHashSet::default();
+    for atom in e.mind(m).atoms.iter() {
+        for b in bits(e.mind(Id { level: m.level - 1, k: atom.other }).law) {
+            let joint = joint(me, a, b);
+            for t in physics.transition(atom.state, joint).iter().filter(|t| t.p > 0.0 && !physics.terminal(t.to)) {
+                seen.extend(physics.observe(t.to, joint, me).iter().filter(|x| x.1 > 0.0).map(|x| x.0));
+            }
+        }
+    }
+    seen.len()
+}
+
+/// The same where the tables begin after the first step: for one round of the search that opens every child, of the one that follows the widest, and of
+/// the one that solves the last two steps at once. Above level 1 every observation is taken by itself, as in the forms without the repairs.
+#[test]
+fn numbers_read_in_one_round_after_the_modeled_step() {
+    let mut last_steps = 0;
+    for name in ["tiger-joint-v1", "uav-v1", "pe-r2-v1"] {
+        for (level, method) in [(1, "s1r"), (1, "s3"), (2, "s1r-plain"), (2, "s3-plain"), (2, "s4-plain")] {
+            let physics = variants::physics(name).unwrap();
+            let mut e = Engine::new(physics.clone(), level, 3, Rules::named(method).unwrap(), u64::MAX);
+            let (n, one, told) = (e.plans[0].n, e.rules.one_branch, format!("{name}, level {level}, {method}"));
+            let mut t = planted(&mut e, &build(&physics, level), false);
+            // For every action its reward, and for every observation the best of the n values below and of those above, each a part of a sum. Then one reading.
+            let first = |e: &Engine, m: Id| (0..n).map(|a| 1 + (2 * n + 2) * outcomes(e, m, a)).sum::<usize>() + 2 * n;
+            let before = e.work[level].bookkeeping.get() as usize;
+            assert_eq!(before, first(&e, t.nodes[0].model), "{told}: the first bounds");
+            let (a, old) = (t.nodes[0].choice as usize, t.nodes[0].q);
+            e.round(&mut t).unwrap();
+            let (root, children) = (&t.nodes[0], outcomes(&e, t.nodes[0].model, a));
+            assert_eq!(root.branches[a].len(), children);
+            // Which child is the widest; for every child that is made what its parent says about it, below and above, divided by its probability.
+            let made = if one { 1 } else { children };
+            let mut want = if one { 2 * children } else { 0 } + 2 * made;
+            for h in &t.nodes[1..] {
+                want += first(&e, h.model);
+                // The last two steps: for every action that is left the best reward behind every observation, a part of the sum, and its own reward.
+                let steps = if e.rules.two_steps { h.opened } else { 0 };
+                want += bits(steps).map(|a| 1 + (n + 1) * outcomes(&e, h.model, a)).sum::<usize>();
+                last_steps += steps.count_ones();
+            }
+            // The action is brought up to date, and if it has moved, its history is read once more.
+            want += 1 + 2 * children + if root.q[a] != old[a] { 2 * n } else { 0 };
+            // Where a child is a history that is there already, what its parent says can move it: then the one way that leads there is told.
+            let (read, there) = (e.work[level].bookkeeping.get() as usize - before, made - (t.nodes.len() - 1));
+            assert!(want <= read && read <= want + there, "{told}: a round reads {read} numbers, by hand {want}; {there} of the children were there");
+        }
+    }
+    assert!(last_steps >= 6, "{last_steps} actions with their last two steps solved");
+}
+
+/// The forms without the repairs have none of them.
+#[test]
+fn plain_forms_repeat_everything() {
+    for method in PLAIN {
+        let x = Rules::named(method).unwrap();
+        assert!(![x.together, x.pooled, x.alike, x.paying, x.places, x.read_off].contains(&true), "{method}");
     }
 }
 
