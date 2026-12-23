@@ -5,7 +5,7 @@
 
 use std::collections::HashSet;
 
-use super::batch::{Batch, Round, Standing};
+use super::batch::{Batch, Standing};
 use super::command::{known_digests, refuse_known};
 use super::proof::Own;
 use super::*;
@@ -483,7 +483,8 @@ fn examine_batches(physics: &Rc<dyn Physics>, horizon: usize, case: &Case, confi
     let mut minds = Minds::new(physics, horizon, GAMMA, config.clone());
     let v = if from_start { minds.decide_in_batches(&build(physics, case.model.frame.level), &case.history) } else { minds.decide_in_batches(&case.model, &[]) };
     let v = v.map_err(|e| e.to_string())?;
-    let atoms = minds.atoms_of(&case.model).map_err(|e| e.to_string())?;
+    let mut atoms = minds.atoms_of(&case.model).map_err(|e| e.to_string())?;
+    atoms.iter_mut().for_each(|x| x.0 = minds.side[case.model.frame.agent].first(x.0));
     judge.learn_items(&minds)?;
     let best_of = |q: &[f64]| {
         let best = q[argmax(q.iter().copied()).unwrap()];
@@ -545,7 +546,7 @@ fn examine_batches(physics: &Rc<dyn Physics>, horizon: usize, case: &Case, confi
                     return Err(format!("level {level}, history {n}, action {a}: [{}, {}] does not hold {q}", lo[a], up[a]));
                 }
             }
-            if root.is_some_and(|root| g.nth(root) == n) {
+            if root.is_some_and(|root| root as usize == n) {
                 let margins = g.root(root.unwrap()).0;
                 let own = q.len();
                 if let Some(k) = (0..own * own).find(|&k| k / own != k % own && margins[k] > q[k / own] - q[k % own] + EPS * max(1.0, q[k / own].abs())) {
@@ -653,7 +654,7 @@ fn examine_all(domain: &str, level: usize, horizon: usize, steps: usize, seeds: 
         // with models of level 1 that are looked up.
         let batch = Config { batch: true, record: true, ..Config::default() };
         let up = Config { last: Some(seed as usize % 4), ..batch.clone() };
-        let quick = Config { keep: true, on_the_way: true, paid: true, part: 0.25, ..batch.clone() };
+        let quick = Config { on_the_way: true, paid: true, part: 0.25, ..batch.clone() };
         let mut batches = [
             (batch.clone(), false),
             (batch.clone(), true),
@@ -672,7 +673,8 @@ fn examine_all(domain: &str, level: usize, horizon: usize, steps: usize, seeds: 
         // All but the first four go through all combinations of what may change about the rounds.
         for (j, (config, _)) in batches.iter_mut().enumerate().skip(4) {
             let k = seed as usize + 5 * j + steps + level;
-            (config.keep, config.on_the_way, config.paid, config.part) = (k % 2 == 1, k / 2 % 2 == 1, k / 4 % 2 == 1, [0.5, 0.25, 0.125][k % 3]);
+            (config.on_the_way, config.paid, config.part) = (k % 2 == 1, k / 2 % 2 == 1, [0.5, 0.25, 0.125][k % 3]);
+            config.hold = if k % 5 == 0 { 0 } else { config.hold };
         }
         let first = [(&settings[0], false), (&control, false), (&eager, seed % 3 == 0)];
         let only = std::env::var("ONE_SEARCH_ONLY").is_ok();
@@ -776,50 +778,37 @@ fn wrong_sums_prove_nothing() {
     std::thread::Builder::new().stack_size(256 << 20).spawn(run).unwrap().join().unwrap();
 }
 
-/// What a round takes over from the rounds before it changes nothing but the work: the same rounds, histories and models, and the same values.
+/// The mass at the last steps of a model's search serves to find equal histories alone: without it the search has the same rounds with the same values.
 #[test]
-fn what_is_taken_over_changes_nothing() {
+fn what_is_let_go_changes_no_answer() {
     let run = || {
-        let (mut problems, mut rounds, mut taken) = (0, 0, 0);
-        for (domain, level, horizon, steps, seeds) in [
-            ("small", 1, 4, 1, 0..20),
-            ("small", 2, 3, 2, 0..60),
-            ("small", 2, 4, 1, 60..90),
-            ("small", 3, 2, 2, 90..120),
-            ("small", 3, 3, 1, 120..124),
-            ("tiger-joint-v2", 2, 3, 2, 0..8),
-            ("tiger-joint-v1", 3, 2, 2, 0..4),
-            ("uav-v4", 2, 2, 1, 0..4),
-            ("pe-r23-v2", 2, 3, 2, 0..4),
-        ] {
+        let (mut problems, mut fewer) = (0, 0);
+        for (domain, level, horizon, steps, seeds) in [("small", 3, 3, 1, 0..12), ("small", 3, 4, 0, 20..24), ("tiger-joint-v2", 3, 3, 1, 0..3), ("uav-v3", 3, 3, 0, 0..1), ("small", 3, 2, 2, 40..44)] {
             for seed in seeds {
                 belief::reset();
                 let physics = physics_of(domain, seed);
                 let Some(case) = played(&physics, level, horizon, steps, seed) else { continue };
-                for k in 0..6 {
-                    let config = Config { batch: true, record: true, on_the_way: k % 2 == 1, part: [0.5, 0.25, 0.125][k / 2], last: Some(k % 4), ..Config::default() };
-                    let mut told = [false, true].map(|keep| {
-                        let mut minds = Minds::new(&physics, horizon, GAMMA, Config { keep, set: k == 3, every_level: k == 4, ..config.clone() });
+                for settle_late in [false, true] {
+                    let told = [usize::MAX, 0].map(|hold| {
+                        let mut minds = Minds::new(&physics, horizon, GAMMA, Config { batch: true, record: true, last: Some(1), on_the_way: true, hold, settle_late, ..Config::default() });
                         minds.decide_in_batches(&case.model, &[]).map(|_| minds)
                     });
-                    let [Ok(old), Ok(new)] = &mut told else {
+                    let [Ok(all), Ok(less)] = &told else {
                         assert!(told.iter().all(|x| x.is_err()), "{domain} level {level} seed {seed}: one of two forms gives no answer");
                         continue;
                     };
                     problems += 1;
-                    rounds += old.batch.rounds.len();
-                    taken += (old.counts.products() - new.counts.products().min(old.counts.products()) > 0) as usize;
-                    assert_eq!(old.batch.rounds.len(), new.batch.rounds.len(), "{domain} level {level} seed {seed} setting {k}");
-                    for (x, y) in old.batch.rounds.iter().zip(&new.batch.rounds) {
-                        let same = x.values.iter().zip(&y.values).all(|(x, y)| (x.0 - y.0).abs() + (x.1 - y.1).abs() < 1e-9 * max(1.0, x.1.abs()));
-                        let seen = |x: &Round| (x.on_the_way, x.batch.as_ref().map(|b| (b.solved, b.models)), x.standing.leader, x.standing.verdict, x.counts.nodes, x.counts.opened, x.counts.worked);
-                        assert!(same && seen(x) == seen(y), "{domain} level {level} seed {seed} setting {k}: {:?} {:?} and {:?} {:?}", x.values, seen(x), y.values, seen(y));
+                    let held = |x: &Minds| x.batch.graphs[2].claims().count();
+                    fewer += (held(less) < held(all)) as usize;
+                    assert!(horizon > 2 || (held(less) == held(all) && less.counts.nodes == all.counts.nodes));
+                    assert!(all.batch.rounds.len() == less.batch.rounds.len() && all.batch.standing == less.batch.standing, "{domain} seed {seed}");
+                    for (x, y) in all.batch.rounds.iter().zip(&less.batch.rounds) {
+                        assert!(x.values.iter().zip(&y.values).all(|(x, y)| (x.0 - y.0).abs() + (x.1 - y.1).abs() < 1e-9 * max(1.0, x.1.abs())), "{domain} seed {seed}");
                     }
                 }
             }
         }
-        println!("{problems} decisions, {rounds} rounds, {taken} times something was taken over");
-        assert!(problems > 500 && taken > 100);
+        assert!(problems > 25 && fewer > 10, "{fewer} of {problems} decisions let something go");
     };
     std::thread::Builder::new().stack_size(256 << 20).spawn(run).unwrap().join().unwrap();
 }
@@ -919,7 +908,7 @@ fn a_proof_of_every_decision() {
             let batch = Config { batch: true, ..Config::default() };
             let control = [Config { settle_first: true, ..batch.clone() }, Config { settle_late: true, ..batch.clone() }];
             let up = (0..4).map(|last| Config { last: Some(last), settle_late: last == 3, ..batch.clone() }).collect::<Vec<_>>();
-            let quick = Config { keep: true, on_the_way: true, paid: true, part: 0.25, ..batch.clone() };
+            let quick = Config { on_the_way: true, paid: true, part: 0.25, ..batch.clone() };
             let batches = [batch.clone(), quick.clone(), Config { last: Some(1), ..quick }, Config { set: true, ..batch }].into_iter().chain(control).chain(up);
             for (seed, config) in (0..).zip(settings().into_iter().filter(|config| !config.joint)).chain((0..).zip(batches)) {
                 belief::reset();

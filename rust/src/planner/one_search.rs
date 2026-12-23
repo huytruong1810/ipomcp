@@ -124,8 +124,9 @@ pub struct Config {
     pub paid: bool,
     /// With `batch`: a pass solves a model at once where it meets it as wide as a batch would have solved it so far.
     pub on_the_way: bool,
-    /// With `batch`: a round takes over from earlier ones what they have worked out for the mass that comes again.
-    pub keep: bool,
+    /// With `batch`: so many pairs of a state and a model may stand where models of level 2 and above have one step to go before their mass is let go
+    /// (`batch::Graph::let_go`).
+    pub hold: usize,
     /// With `batch`: what every round found and chose is noted.
     pub record: bool,
     /// Models of level 1 share one graph of beliefs.
@@ -167,7 +168,7 @@ impl Default for Config {
             part: 0.5,
             paid: false,
             on_the_way: false,
-            keep: false,
+            hold: 1 << 24,
             record: false,
             share: true,
             shared: false,

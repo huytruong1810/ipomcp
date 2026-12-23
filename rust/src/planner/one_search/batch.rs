@@ -13,8 +13,7 @@
 //! The tables bound a mass by its state and by the actions that are possible for its model. Models that share both are one cell: they are read
 //! together, however many they are.
 //!
-//! The histories, their bounds, and what a round takes over from the rounds before it are in `history.rs`. No choice hangs on rounding: among values that
-//! are equal up to `Minds::even` the first is taken.
+//! The histories and their bounds are in `history.rs`. No choice hangs on rounding: among values that are equal up to `Minds::even` the first is taken.
 //!
 //! A model of level 2 or above is solved by a pass of its own, with every model inside it solved as soon as its mass has to go on; with
 //! `Config::every_level` its own models are open too, and solved in batches.
@@ -58,7 +57,6 @@ pub struct State {
     /// By level the histories that the searches of its models share, and the one at which the search of a model begins.
     pub graphs: [Graph; LEVELS],
     pub roots: FxHashMap<u32, u32>,
-    /// With `Config::keep`.
     units: Units,
     ways: Ways,
     /// The pass that proved the decision, and its root.
@@ -185,8 +183,9 @@ impl Minds {
                         let Some(&(_, p)) = x.own.iter().find(|y| y.0 == o) else { continue };
                         let ways = self.ways(item, k, &x.other, level)?;
                         self.counts.updates[level] += ways.len() as u64;
+                        let to = self.side[agent].first(x.to);
                         for &(next, p_other) in &self.batch.ways.list[ways] {
-                            after.add(o, next, x.to, w * q * x.p * p * p_other);
+                            after.add(o, next, to, w * q * x.p * p * p_other);
                         }
                     }
                 }
@@ -250,17 +249,15 @@ impl Minds {
 
     /// The rounds of a search: `one` action proven best, or the whole set of best actions.
     fn in_rounds(&mut self, who: (usize, usize), atoms: Vec<Atom>, one: bool) -> Result<Verdict, Error> {
-        let (mut g, mut run, mut before) = (Graph::default(), Run::default(), None);
+        let (mut g, mut run) = (Graph::default(), Run::default());
         // Models of level 0 have nothing to be looked up, a model inside has had its first look (`glance`), and where models are solved only when their
         // mass has to go on the first pass begins with this look.
         let mut first = who.1 == self.batch.top && who.1 > 1 && self.meets() != Meets::Later;
         loop {
-            g.new_round(self.config.keep);
+            g.new_round();
             let start = self.counts.work();
-            let new = if before.is_none() { atoms.clone() } else { Vec::new() };
-            let (root, _) = self.begin(&mut g, who, self.horizon, new, before.map(|n| (n, 1.0)), if first { Meets::Later } else { self.meets() })?;
-            let looked = std::mem::take(&mut first);
-            let pass = if looked { self.first_look(&g, who, root, one) } else { self.pass(&mut g, who, root, one, &mut run)? };
+            let (root, _) = self.begin(&mut g, who, self.horizon, atoms.clone(), if first { Meets::Later } else { self.meets() })?;
+            let pass = if std::mem::take(&mut first) { self.first_look(&g, who, root, one) } else { self.pass(&mut g, who, root, one, &mut run)? };
             #[cfg(test)]
             self.batch.passes.push((who, root, g.clone()));
             match pass {
@@ -276,7 +273,6 @@ impl Minds {
                     }
                 }
             }
-            before = Some(root).filter(|_| self.config.keep && !looked);
         }
     }
 
@@ -473,7 +469,7 @@ impl Minds {
                         *plan.entry((Reverse(below.r), kid, below.act_up)).or_default() += weight * self.gamma * p;
                     }
                 }
-            } else if story.unsolved {
+            } else if story.unsolved() {
                 // In the control what is not solved yet waits like the rest.
                 read += 2;
                 if story.up[a] > story.lo[a] + even {
@@ -576,7 +572,7 @@ impl Minds {
         let Kind::Met(Met::Mass { mass, .. }) = &self.items[x as usize].kind else { unreachable!("a model above level 1 that no other search holds") };
         let atoms = mass.iter().flat_map(|(_, item, mass)| mass.iter().map(|&(s, w)| (s, *item, w))).collect();
         let mut g = std::mem::take(&mut self.batch.graphs[level]);
-        let found = self.begin(&mut g, (agent, level), self.horizon, atoms, None, Meets::Later);
+        let found = self.begin(&mut g, (agent, level), self.horizon, atoms, Meets::Later);
         self.batch.graphs[level] = g;
         let n = found?.0;
         self.batch.roots.insert(x, n);
@@ -597,6 +593,7 @@ impl Minds {
             let root = self.root_story(x)?;
             let mut g = std::mem::take(&mut self.batch.graphs[who.1]);
             let result = self.whole_set(&mut g, who, root);
+            g.let_go(self.config.hold);
             self.batch.graphs[who.1] = g;
             result?
         };
