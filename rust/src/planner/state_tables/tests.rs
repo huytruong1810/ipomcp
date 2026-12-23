@@ -465,6 +465,8 @@ fn states_that_lead_on_alike_are_one() {
     for (name, horizon) in games.iter().flat_map(|&name| [(name, 4), (name, 6)]) {
         let physics = aims::physics(name).unwrap();
         let (alike, layers) = (aims::alike(&physics).expect("states that lead on in the same way"), layers(&physics, horizon));
+        // The physics begin with the first aim; an aim never changes.
+        let aims = physics.as_any().downcast_ref::<aims::Aims>().map_or(1, |x| x.count()) as u32;
         for agent in 0..2 {
             let mut each = Side::new(&physics, agent, GAMMA, horizon);
             let mut one = Side::new(&physics, agent, GAMMA, horizon);
@@ -481,9 +483,9 @@ fn states_that_lead_on_alike_are_one() {
                 }
             };
             for r in (1..=horizon).rev() {
-                for &s in &layers[r] {
+                for s in layers[r].iter().flat_map(|&s| s..s + aims) {
                     let first = one.onto(s);
-                    assert!(!physics.terminal(first) && one.onto(first) == first);
+                    assert!(!physics.terminal(first) && one.onto(first) == first && first % aims == s % aims);
                     for known in [false, true] {
                         same(&one.best(r, first, known), &each.best(r, s, known), r, known);
                         same(&one.repeated(r, first, known), &each.repeated(r, s, known), r, known);
