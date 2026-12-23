@@ -809,6 +809,23 @@ fn joined_models_where_single_ones_take_the_place_of_a_density() {
                  "uav-v4+own,post00x10+own,post22x10 2 2 1 0-1 0 grid:5"]);
 }
 
+/// Every number that bounds unsolved models by a plan's worst return, made again from the definition; also after observations that no solved model can cause.
+#[test]
+fn a_plan_returns_what_its_definition_says() {
+    use crate::planner::one_search::joined::definition::{COMPARE, COMPARED, UNFORESEEN};
+    use std::sync::atomic::Ordering::Relaxed;
+    COMPARE.store(true, Relaxed);
+    for line in ["telling 2 2 1 0-39", "telling 2 3 0 0-9", "small 2 2 1 0-9", "small 2 3 2 0-2", "blind 2 3 1 0-3", "tiger-joint-v3 2 2 2 0-0",
+                 "uav-v4+own,post00x10+own,post22x10 2 2 1 0-0", "pe-r5-v1-exits+fear,cost,exit56x200+fear,cost,exit59x200 2 4 1 0-0"] {
+        let before = (COMPARED.load(Relaxed), UNFORESEEN.load(Relaxed));
+        run_joined(&[line]);
+        let (compared, unforeseen) = (COMPARED.load(Relaxed) - before.0, UNFORESEEN.load(Relaxed) - before.1);
+        println!("{line}: {compared} returns compared, {unforeseen} unforeseen observations");
+        assert!(compared > 0 && (unforeseen > 0 || !line.starts_with("telling")), "{line}");
+    }
+    COMPARE.store(false, Relaxed);
+}
+
 #[test]
 fn more_joined_models() {
     let Ok(lines) = std::env::var("DENSITY_CHECK") else { return };

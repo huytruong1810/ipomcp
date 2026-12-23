@@ -35,6 +35,10 @@ use super::{bits, in_a_sum, quantized, undecided, Minds};
 use crate::belief::Error;
 use crate::num::{max, min};
 
+#[cfg(test)]
+#[path = "tests/density/definition.rs"]
+pub(super) mod definition;
+
 const ME: usize = 0;
 /// The level of agent i in the counters.
 const TOP: usize = 2;
@@ -863,6 +867,8 @@ impl Joined {
             return x;
         }
         let x = self.returned(minds, n, a, s, b);
+        #[cfg(test)]
+        self.compare_with_the_definition(minds, n, a, s, b, x);
         self.went.insert((n, s, b), x);
         x
     }
