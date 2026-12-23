@@ -16,6 +16,7 @@ use crate::pyval::V;
 use crate::rng::PyRandom;
 use crate::run::GAMMA;
 
+mod aims;
 mod density;
 
 /// A small domain made at random, for what the five domains show rarely: policies that change with every observation, observations that only
@@ -145,7 +146,7 @@ fn physics_of(domain: &str, seed: u64) -> Rc<dyn Physics> {
                 break tables(PursuitEvasion { chaser_start, goals, ..PursuitEvasion::new(runner, PE_CHASER_STARTS[0]).unwrap() }, &name);
             }
         },
-        _ => variants::physics(domain).unwrap(),
+        _ => super::aims::physics(domain).unwrap(),
     }
 }
 
@@ -462,6 +463,7 @@ fn settings() -> Vec<Config> {
                 joint: (2 * k + j) % 3 == 1,
                 open_past: (k + j) % 2 == 0,
                 last: false,
+                all: false,
             });
         }
     }

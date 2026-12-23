@@ -1194,6 +1194,9 @@ impl Minds {
             t.audited[x * n + b] = t.margin[x * n + b];
             t.proven[x * n + b] = max(t.proven[x * n + b], margin);
         }
+        if self.config.all {
+            return;
+        }
         // What was proven worse once is out for good.
         let margin = |x: usize, b: usize| if t.verdict.possible >> b & 1 == 1 { t.proven[x * n + b] } else { f64::INFINITY };
         let v = self.verdict_of(t, n, margin, ends, reach);
@@ -1377,6 +1380,26 @@ impl Minds {
     /// Whether the search has what it is asked for: one proven action, or the whole set of best actions.
     pub fn finished(t: &Tree, one: bool) -> bool {
         t.verdict.certain == t.verdict.possible || (one && t.verdict.certain != 0)
+    }
+
+    /// Works on two own actions until the difference of their values is known up to `width`, a part of the largest return, or nothing is left to be
+    /// done: both ends. With `Config::all`.
+    pub fn difference(&mut self, t: &mut Tree, x: usize, b: usize, width: f64) -> Result<(f64, f64), Error> {
+        let n = self.side[t.agent].n;
+        loop {
+            self.settle(t)?;
+            if Self::waits(t) {
+                self.compare(t, x, b);
+            }
+            let (least, most) = self.reach(t);
+            let ends = (t.latest[x * n + b], -t.latest[b * n + x]);
+            let work = if ends.1 - ends.0 <= width * self.largest[t.agent] * least { Vec::new() } else { self.choose(t, &[(x, Some(b))], 0.0) };
+            if work.is_empty() {
+                let by = |end: f64, low: bool| if (end < 0.0) == low { end / least } else { end / most };
+                return Ok((by(ends.0, true), by(ends.1, false)));
+            }
+            self.work(t, work, &[(x, Some(b))], false)?;
+        }
     }
 
     /// Does this work for these plans. True if the search is finished.

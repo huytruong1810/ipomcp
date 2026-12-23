@@ -7,8 +7,9 @@
 //!   N different histories in the order of the seeds are kept.
 //! - `ipomcp density FILE.json ... [--out FILE.jsonl]` decides them from the start of the game with models of the past left open.
 //!   An action is returned once its loss is proven to be at most 1e-6 of the largest return that i can have. `--settle`: the control, every cell is cut and solved until no part
-//!   above 1e-7 of the prior is open. `--points N`: the density is replaced by N single models for each of its parts. `--limit N`: a
-//!   decision is given up at N products.
+//!   above 1e-7 of the prior is open. `--points N`: the density is replaced by N single models for each of its parts, drawn anew for each of
+//!   the numbers `--draw FIRST-LAST`; `--even`: they lie evenly, all moved by one draw. `--limit N`: a decision is given up at N products. `--values`: how much worse the other actions are, up to `--width` (1e-4) of
+//!   the largest return.
 //!
 //! "Solved" counts the beliefs at which the other agent's problem was solved, for every first action. No clock is read.
 
@@ -21,6 +22,7 @@ use std::rc::Rc;
 use rustc_hash::FxHashMap;
 use serde_json::{json, Map, Value as J};
 
+use super::aims::{self, Aims};
 use super::cells::{vertex, Given};
 use super::{bits, by_item, Atom, Cap, Config, Kind, Minds, Tree};
 use crate::belief::Error;
@@ -57,7 +59,7 @@ fn text(value: &V) -> String {
 
 /// Every state that can be reached, by its text.
 fn states(physics: &dyn Physics) -> FxHashMap<String, u32> {
-    let mut found: Vec<u32> = physics.initial().iter().map(|x| x.0).collect();
+    let mut found: Vec<u32> = aims_of(physics).map_or_else(|| physics.initial().iter().map(|x| x.0).collect(), Aims::starts);
     let mut out: FxHashMap<String, u32> = found.iter().map(|&s| (text(&physics.state_value(s)), s)).collect();
     while let Some(s) = found.pop() {
         if physics.terminal(s) {
@@ -76,6 +78,10 @@ fn states(physics: &dyn Physics) -> FxHashMap<String, u32> {
     out
 }
 
+fn aims_of(physics: &dyn Physics) -> Option<&Aims> {
+    physics.as_any().downcast_ref()
+}
+
 fn horizon(name: &str) -> usize {
     match name.split('-').next() {
         Some("rc") => 9,
@@ -85,6 +91,15 @@ fn horizon(name: &str) -> usize {
 
 /// i's belief at the start (see above).
 pub fn families(physics: &dyn Physics, name: &str, k: usize) -> Result<Vec<Family>, String> {
+    if let Some(aims) = aims_of(physics) {
+        if k != aims.count() {
+            return Err(format!("{name}: a corner for each aim"));
+        }
+        let family = |prior: Support| Family { corners: (0..k).map(|k| mixture(&[prior.iter().map(|&(s, p)| (aims.with(s, k), p)).collect()], &[1.0])).collect(), prior };
+        let start: Support = physics.initial().to_vec();
+        // j knows both places at the start, but not that of the tiger.
+        return Ok(if name.starts_with("tiger") { vec![family(start)] } else { start.into_iter().map(|x| family(vec![x])).collect() });
+    }
     if name.starts_with("tiger") {
         let prior: Support = physics.initial().to_vec();
         let corners: Vec<Support> = prior.iter().map(|x| vec![(x.0, 1.0)]).collect();
@@ -190,7 +205,7 @@ fn to_json(problem: &Problem) -> J {
 
 fn from_json(json: &J) -> Result<Problem, String> {
     let name = json["domain"].as_str().ok_or("no domain")?.to_string();
-    let physics = super::super::variants::physics(&name)?;
+    let physics = aims::physics(&name)?;
     let known = states(&*physics);
     let support = |x: &J| -> Result<Support, String> {
         let mut out = Vec::new();
@@ -220,8 +235,8 @@ fn make(args: &Args) -> Result<(), String> {
     let folder = Path::new(args.words.get(1).ok_or("density make FOLDER")?);
     let name = args.get("domain").ok_or("--domain NAME")?;
     let (corners, steps, count) = (args.int("corners", 2) as usize, args.int("steps", 0) as usize, args.int("count", 1) as usize);
-    let physics = super::super::variants::physics(name)?;
-    let horizon = horizon(name);
+    let physics = aims::physics(name)?;
+    let horizon = args.int("horizon", horizon(name) as i64) as usize;
     let mut seen = HashSet::new();
     let mut seed = args.int("from", 0);
     // So many seeds in a row without a new history mean that there are no more.
@@ -244,19 +259,43 @@ fn make(args: &Args) -> Result<(), String> {
     Ok(())
 }
 
-/// The search for this problem, before its first round. With `points` the density is replaced by so many single models for each family.
-pub fn begin(minds: &mut Minds, problem: &Problem, points: Option<usize>) -> Result<Tree, Error> {
+/// N places in a simplex with K corners that lie more evenly than drawn ones, all moved by one draw: N steps of equal length between two corners,
+/// else the additive recurrence of the generalized golden ratio in K - 1 dimensions, sorted, whose gaps are the parts of the corners.
+pub fn evenly(rng: &mut PyRandom, k: usize, points: usize) -> Vec<Vec<f64>> {
+    let shift: Vec<f64> = (1..k).map(|_| rng.random()).collect();
+    let mut ratio = 2.0_f64;
+    (0..100).for_each(|_| ratio = (1.0 + ratio).powf(1.0 / k as f64));
+    let step = |d: usize| if k == 2 { 1.0 / points as f64 } else { ratio.powi(-(d as i32 + 1)) };
+    let place = |i: usize| {
+        let mut at: Vec<f64> = (0..k - 1).map(|d| if k == 2 { (i as f64 + shift[0]) * step(0) } else { (shift[d] + i as f64 * step(d)).fract() }).collect();
+        at.sort_by(f64::total_cmp);
+        at.push(1.0);
+        (0..k).map(|c| at[c] - if c == 0 { 0.0 } else { at[c - 1] }).collect()
+    };
+    (0..points).map(place).collect()
+}
+
+/// Single models instead of a density: so many for each family, the number of the draw, and whether they lie evenly.
+#[derive(Clone, Copy)]
+pub struct Points {
+    pub count: usize,
+    pub draw: usize,
+    pub even: bool,
+}
+
+/// The search for this problem, before its first round.
+pub fn begin(minds: &mut Minds, problem: &Problem, points: Option<Points>) -> Result<Tree, Error> {
     let n = minds.side[1].n;
     let mut atoms: Vec<Atom> = Vec::new();
     for (f, family) in problem.families.iter().enumerate() {
         let k = family.corners.len();
         match points {
-            Some(points) => {
-                let mut rng = PyRandom::from_text(&format!("points/{f}/{points}"));
-                for _ in 0..points {
-                    let x = anywhere(&mut rng, k);
+            Some(Points { count, draw, even }) => {
+                let mut rng = PyRandom::from_text(&format!("points/{f}/{count}{}", if draw == 0 { String::new() } else { format!("/{draw}") }));
+                let places = if even { evenly(&mut rng, k, count) } else { (0..count).map(|_| anywhere(&mut rng, k)).collect() };
+                for x in places {
                     let item = minds.point_item(1, mixture(&family.corners, &x));
-                    atoms.extend(family.prior.iter().map(|&(s, w)| (s, item, w / points as f64)));
+                    atoms.extend(family.prior.iter().map(|&(s, w)| (s, item, w / count as f64)));
                 }
             }
             None => {
@@ -306,8 +345,8 @@ fn loss(minds: &Minds, t: &Tree, margin: &[f64], x: usize) -> f64 {
 }
 
 /// One decision and its counts.
-fn row(problem: &Problem, args: &Args) -> Result<Map<String, J>, String> {
-    let points = args.get("points").map(|x| x.parse::<usize>().map_err(|_| format!("bad --points {x}"))).transpose()?;
+fn row(problem: &Problem, args: &Args, draw: usize) -> Result<Map<String, J>, String> {
+    let points = args.get("points").map(|x| x.parse().map_err(|_| format!("bad --points {x}"))).transpose()?.map(|count| Points { count, draw, even: args.has("even") });
     let mut minds = Minds::new(&problem.physics, problem.horizon, GAMMA, config(args.has("settle")));
     if let Some(limit) = args.get("limit") {
         minds.cap = Cap { products: limit.parse().map_err(|_| format!("bad --limit {limit}"))?, ..Cap::NONE };
@@ -352,8 +391,15 @@ fn row(problem: &Problem, args: &Args) -> Result<Map<String, J>, String> {
     let kinds = [("rows", c.rows), ("updates", c.updates), ("vectors", c.vectors), ("plans", c.plans), ("lookups", c.lookups), ("asked", c.asked), ("reads", c.reads), ("rounds", c.rounds)];
     out.insert("counted".into(), J::Object(kinds.iter().map(|(name, by_level)| (name.to_string(), J::from(by_level.to_vec()))).collect()));
     if args.has("values") {
-        let node = &tree.nodes[0];
-        out.insert("values".into(), J::from((0..n).map(|a| json!([action(a), node.lo[a] / arrived, node.up[a] / arrived])).collect::<Vec<J>>()));
+        // How much worse the other actions are, from a search of its own that rules none out: the smallest and the largest difference.
+        let mut minds = Minds::new(&problem.physics, problem.horizon, GAMMA, Config { all: true, ..config(false) });
+        let mut tree = begin(&mut minds, problem, points).map_err(|e| e.to_string())?;
+        let mut worse = Vec::new();
+        for b in (0..n).filter(|&b| b != leader) {
+            let (least, most) = minds.difference(&mut tree, leader, b, args.float("width", 1e-4)).map_err(|e| e.to_string())?;
+            worse.push(json!([action(b), least, most]));
+        }
+        out.insert("worse_by".into(), J::from(worse));
     }
     Ok(out)
 }
@@ -368,13 +414,18 @@ pub fn main(argv: &[String]) -> Result<(), String> {
             Some(path) => Box::new(OpenOptions::new().create(true).append(true).open(path).map_err(|e| format!("{path}: {e}"))?),
             None => Box::new(std::io::stdout()),
         };
-        for path in &args.words {
+        let draw = args.get("draw").unwrap_or("0");
+        let (first, last) = draw.split_once('-').unwrap_or((draw, draw));
+        let number = |x: &str| x.parse::<usize>().map_err(|_| format!("bad --draw {draw}"));
+        let (first, last) = (number(first)?, number(last)?);
+        for (path, draw) in args.words.iter().flat_map(|path| (first..=last).map(move |draw| (path, draw))) {
             let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
             let problem = serde_json::from_str::<J>(&text).map_err(|e| format!("{path}: {e}")).and_then(|x| from_json(&x));
-            let mut found = problem.and_then(|p| row(&p, &args)).unwrap_or_else(|e| Map::from_iter([("error".to_string(), J::from(e))]));
+            let mut found = problem.and_then(|p| row(&p, &args, draw)).unwrap_or_else(|e| Map::from_iter([("error".to_string(), J::from(e))]));
             found.insert("problem".into(), J::from(Path::new(path).file_stem().map(|x| x.to_string_lossy().into_owned())));
             found.insert("setting".into(), J::from(if args.has("settle") { "settle" } else { "" }));
             found.insert("points".into(), J::from(args.get("points")));
+            found.insert("draw".into(), J::from(args.get("points").map(|_| draw)));
             writeln!(out, "{}", J::Object(found)).and_then(|_| out.flush()).map_err(|e| e.to_string())?;
         }
         Ok(())

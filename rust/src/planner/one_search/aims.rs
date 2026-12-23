@@ -1,0 +1,194 @@
+//! Domains in which nobody knows how much the other agent cares for each of its aims.
+//!
+//! `DOMAIN+AIM+AIM...` is the domain in which j's reward is the sum of what these aims pay, each times its weight. j knows its weights, they
+//! never change, and nothing that anybody sees depends on them. An aim is one of these, or the sum of several (`own,post7x10`):
+//! - `own`: what the domain pays;
+//! - `post<place>x<pay>`: so much for each step after which j stands at this place (`post7x10`; in the UAV game row and column, `post02x10`);
+//! - `rest<pay>`: so much less for each step on which j moves;
+//! - `friend` and `foe`: what i gets, and its loss.
+//!
+//! What a plan returns is linear in the weights, as it is in a belief. So a mind with the weights g plans like one that believes with
+//! probability g_k that the k-th aim alone counts, and that never learns more about it. A state here is a physical state with the number of an
+//! aim, which no move changes and no observation shows, and all minds of j after one history are the mixtures of K beliefs that differ in the
+//! aim alone. Agent i's problem does not depend on it: its states have the number 0.
+
+use std::any::Any;
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use rustc_hash::FxHashMap;
+
+use crate::domains::Joint;
+use crate::num::{max, min};
+use crate::physics::{Law, Physics, Trans};
+use crate::pyval::{s, V};
+
+enum Part {
+    Own,
+    Post(String, f64),
+    Rest(f64),
+    /// What i gets, times this.
+    Of(f64),
+}
+
+pub struct Aims {
+    inner: Rc<dyn Physics>,
+    name: String,
+    aims: Vec<(String, Vec<Part>)>,
+    identity: (String, String),
+    laws: RefCell<FxHashMap<(u32, Joint), Rc<[Trans]>>>,
+    texts: RefCell<FxHashMap<u32, Rc<(String, String)>>>,
+}
+
+/// The physics of a problem file: a variant of a domain, or one with several aims.
+pub fn physics(name: &str) -> Result<Rc<dyn Physics>, String> {
+    let mut parts = name.split('+');
+    let inner = super::super::variants::physics(parts.next().unwrap())?;
+    let aim = |text: &str| text.split(',').map(part).collect::<Result<Vec<Part>, String>>();
+    let aims = parts.map(|text| Ok((text.to_string(), aim(text)?))).collect::<Result<Vec<_>, String>>()?;
+    if aims.is_empty() {
+        return Ok(inner);
+    }
+    let end = |x: &String| format!("{x}, {name:?}");
+    let identity = (end(&inner.identity().0), end(&inner.identity().1));
+    Ok(Rc::new(Aims { inner, name: name.into(), aims, identity, laws: Default::default(), texts: Default::default() }))
+}
+
+fn part(text: &str) -> Result<Part, String> {
+    let bad = || format!("unknown aim {text:?}");
+    let number = |x: &str| x.parse::<f64>().map_err(|_| bad());
+    Ok(match text {
+        "own" => Part::Own,
+        "friend" => Part::Of(1.0),
+        "foe" => Part::Of(-1.0),
+        _ => match (text.strip_prefix("post"), text.strip_prefix("rest")) {
+            (Some(rest), _) => {
+                let (place, pay) = rest.split_once('x').ok_or_else(bad)?;
+                Part::Post(place.into(), number(pay)?)
+            }
+            (_, Some(pay)) => Part::Rest(number(pay)?),
+            _ => return Err(bad()),
+        },
+    })
+}
+
+/// A place in a file name: its numbers one after the other.
+fn place(value: &V) -> String {
+    match value {
+        V::Int(x) => x.to_string(),
+        V::Seq(items) => items.iter().map(place).collect(),
+        _ => String::new(),
+    }
+}
+
+impl Aims {
+    /// The physical states at the start with every aim.
+    pub fn starts(&self) -> Vec<u32> {
+        self.inner.initial().iter().flat_map(|&(at, _)| (0..self.aims.len()).map(move |k| (at, k))).map(|(at, k)| self.id(at, k)).collect()
+    }
+
+    pub fn count(&self) -> usize {
+        self.aims.len()
+    }
+
+    /// This state with another aim.
+    pub fn with(&self, state: u32, k: usize) -> u32 {
+        self.id(self.of(state).0, k)
+    }
+
+    fn id(&self, at: u32, k: usize) -> u32 {
+        at * self.aims.len() as u32 + k as u32
+    }
+
+    fn of(&self, state: u32) -> (u32, usize) {
+        (state / self.aims.len() as u32, state as usize % self.aims.len())
+    }
+
+    fn pays(&self, part: &Part, joint: Joint, next: &Trans) -> f64 {
+        match part {
+            Part::Own => next.r[1],
+            Part::Of(sign) => sign * next.r[0],
+            Part::Rest(pay) => if self.inner.action_name(1, joint[1]) == "listen" { 0.0 } else { -pay },
+            Part::Post(at, pay) => {
+                let there = matches!(self.inner.state_value(next.to), V::Seq(items) if items.len() == 2 && place(&items[1]) == *at);
+                if there && !self.inner.terminal(next.to) { *pay } else { 0.0 }
+            }
+        }
+    }
+}
+
+impl Physics for Aims {
+    fn name(&self) -> &str {
+        &self.name
+    }
+    fn n_actions(&self, agent: usize) -> usize {
+        self.inner.n_actions(agent)
+    }
+    fn action_name(&self, agent: usize, action: usize) -> &'static str {
+        self.inner.action_name(agent, action)
+    }
+    fn initial(&self) -> Law {
+        self.inner.initial().iter().map(|&(at, p)| (self.id(at, 0), p)).collect()
+    }
+    fn transition(&self, state: u32, joint: Joint) -> Rc<[Trans]> {
+        if let Some(law) = self.laws.borrow().get(&(state, joint)) {
+            return law.clone();
+        }
+        let (at, k) = self.of(state);
+        let pays = |next: &Trans| self.aims[k].1.iter().map(|part| self.pays(part, joint, next)).sum();
+        let law: Rc<[Trans]> = self.inner.transition(at, joint).iter().map(|next| Trans { to: self.id(next.to, k), p: next.p, r: [next.r[0], pays(next)] }).collect();
+        self.laws.borrow_mut().insert((state, joint), law.clone());
+        law
+    }
+    fn observe(&self, following: u32, joint: Joint, agent: usize) -> Law {
+        self.inner.observe(self.of(following).0, joint, agent)
+    }
+    fn terminal(&self, state: u32) -> bool {
+        self.inner.terminal(self.of(state).0)
+    }
+    fn reward_bounds(&self, agent: usize) -> (f64, f64) {
+        if agent == 0 {
+            return self.inner.reward_bounds(0);
+        }
+        let of = |part: &Part| match part {
+            Part::Own => self.inner.reward_bounds(1),
+            Part::Of(sign) => {
+                let (low, high) = self.inner.reward_bounds(0);
+                (min(sign * low, sign * high), max(sign * low, sign * high))
+            }
+            Part::Rest(pay) => (min(-pay, 0.0), max(-pay, 0.0)),
+            Part::Post(_, pay) => (min(*pay, 0.0), max(*pay, 0.0)),
+        };
+        let aim = |parts: &[Part]| parts.iter().map(of).fold((0.0, 0.0), |x, y| (x.0 + y.0, x.1 + y.1));
+        self.aims.iter().map(|x| aim(&x.1)).reduce(|x, y| (min(x.0, y.0), max(x.1, y.1))).expect("an aim")
+    }
+    fn all_observations(&self, agent: usize) -> Rc<[u32]> {
+        self.inner.all_observations(agent)
+    }
+    fn obs_value(&self, obs: u32) -> V {
+        self.inner.obs_value(obs)
+    }
+    fn obs_id(&self, value: &V) -> u32 {
+        self.inner.obs_id(value)
+    }
+    fn state_text(&self, state: u32) -> Rc<(String, String)> {
+        let text = || {
+            let value = self.state_value(state);
+            Rc::new((value.stable(true), value.stable(false)))
+        };
+        self.texts.borrow_mut().entry(state).or_insert_with(text).clone()
+    }
+    fn state_value(&self, state: u32) -> V {
+        let (at, k) = self.of(state);
+        V::Seq(vec![self.inner.state_value(at), s(&self.aims[k].0)])
+    }
+    fn identity(&self) -> &(String, String) {
+        &self.identity
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn states_known(&self) -> usize {
+        self.inner.states_known() * self.aims.len()
+    }
+}

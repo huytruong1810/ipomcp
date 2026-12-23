@@ -71,7 +71,7 @@ fn problem_of(domain: &str, corners: usize, horizon: usize, steps: usize, seed: 
     let physics = physics_of(domain, seed);
     for attempt in 0..20 {
         let mut rng = PyRandom::from_text(&format!("density-test/{domain}/{corners}/{horizon}/{steps}/{seed}/{attempt}"));
-        let families = if domain == "small" || rng.choice(2) == 0 && domain.starts_with("tiger") {
+        let families = if domain == "small" || !domain.contains('+') && rng.choice(2) == 0 && domain.starts_with("tiger") {
             random_families(&*physics, corners, &mut rng)
         } else {
             families(&*physics, domain, corners).ok()?
@@ -449,6 +449,11 @@ fn run_densities(lines: &[&str]) {
 #[test]
 fn densities_between_beliefs() {
     run_densities(&["small 2 2 1 0-59", "small 2 2 1 922-922", "small 2 2 1 1356-1356", "small 3 2 0 7-7", "small 3 2 1 0-14", "tiger-joint-v1 2 3 0 0-1", "tiger-joint-v3 2 2 2 0-3", "tiger-joint-v2 3 2 1 0-3"]);
+}
+
+#[test]
+fn densities_between_aims() {
+    run_densities(&["tiger-joint-v1+own+friend 2 2 1 0-1", "uav-v4+own,post00x10+own,post22x10 2 2 1 0-1", "rc-cap4-v2+own,post0x10+own,post7x10 2 4 1 0-1", "rc-cap4-v1+own+post0x10+post7x10 3 3 1 0-0"]);
 }
 
 #[test]

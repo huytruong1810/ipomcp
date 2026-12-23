@@ -16,6 +16,7 @@ use crate::exact::TIE_TOLERANCE;
 use crate::num::{max, min};
 use crate::physics::Physics;
 
+mod aims;
 mod cells;
 mod command;
 pub mod density;
@@ -127,6 +128,8 @@ pub struct Config {
     /// Where one step is left, the settled items with the same actions are one entry of a history, and so are the open ones at one state with the
     /// same possible actions (`tree/last.rs`). Not with `branch`, `single` and `joint`, and not inside models.
     pub last: bool,
+    /// No action is ruled out or proven: for the values of all of them (`Minds::difference`).
+    pub all: bool,
 }
 
 impl Default for Config {
@@ -151,6 +154,7 @@ impl Default for Config {
             joint: false,
             open_past: false,
             last: false,
+            all: false,
         }
     }
 }
