@@ -60,6 +60,7 @@ impl Published {
 
     /// All sequences of `r` own actions from `state`, against the worst action of the other agent at every step or, `known`, against level 0's law.
     pub fn lines(&mut self, side: &mut Side, r: usize, state: u32, known: bool) -> Rc<Lines> {
+        let state = side.first(state);
         if let Some(x) = self.lines.get(&(r, state, known)) {
             return x.clone();
         }
@@ -141,6 +142,7 @@ impl Published {
     }
 
     pub fn printed(&mut self, side: &mut Side, physics: &Rc<dyn Physics>, r: usize, state: u32) -> Rc<Printed> {
+        let state = side.first(state);
         if let Some(x) = self.printed.get(&(r, state)) {
             return x.clone();
         }

@@ -1,12 +1,13 @@
 //! The tables against `Frontier` and against sums written out, at every state that can be met.
 
+use std::cell::RefCell;
 use std::collections::BTreeSet;
 
 use rustc_hash::FxHashMap;
 
 use super::super::{variants, Frontier, LEVEL0};
 use super::*;
-use crate::domains::{Joint, Native};
+use crate::domains::{Joint, Native, PE_CHASER_STARTS, PE_RUNNER_STARTS};
 use crate::num::argmax;
 use crate::pyval::V;
 use crate::rng::PyRandom;
@@ -193,7 +194,7 @@ fn check_physics(physics: &Rc<dyn Physics>, side: &mut Side, f: &mut Frontier, l
                 assert_eq!(event.own, 1 + event.next.iter().map(|x| x.own.len() as u64).sum::<u64>());
                 assert_eq!(event.both, 1 + event.next.iter().map(|x| (x.own.len() * x.other.len()) as u64).sum::<u64>());
                 let mut law: FxHashMap<u32, f64> = FxHashMap::default();
-                kernel.alive.iter().for_each(|&(to, p)| *law.entry(to).or_default() += p);
+                kernel.alive.iter().for_each(|&(to, p)| *law.entry(side.first(to)).or_default() += p);
                 match laws.iter_mut().find(|x| x.1 == law) {
                     Some(x) => x.0 = min(x.0, kernel.reward),
                     None => laws.push((kernel.reward, law)),
@@ -261,16 +262,25 @@ fn numbers_on_random_domains() {
 struct Count<'a> {
     side: &'a Side,
     frontier: Frontier,
+    /// The states looked at, and of those that lead on in the same way the one that stands for all.
+    looked: RefCell<BTreeSet<u32>>,
+    one: RefCell<FxHashMap<u64, u32>>,
     /// Entries needed: (steps to go, state, own action or none for the upper ones, known).
     needed: BTreeSet<(usize, u32, usize, bool)>,
 }
 
 impl Count<'_> {
+    fn one(&self, s: u32) -> u32 {
+        let Some(way) = onward(&*self.side.physics, s) else { return s };
+        self.looked.borrow_mut().insert(s);
+        *self.one.borrow_mut().entry(way).or_insert(s)
+    }
+
     fn law(&self, s: u32, a: usize, entry: usize, known: bool) -> Vec<(u32, f64)> {
         let mut law: FxHashMap<u32, f64> = FxHashMap::default();
         for b in if known { 0..self.side.others } else { entry..entry + 1 } {
             for t in self.side.physics.transition(s, self.side.joint(a, b)).iter().filter(|t| t.p > 0.0 && !self.side.physics.terminal(t.to)) {
-                *law.entry(t.to).or_default() += t.p;
+                *law.entry(self.one(t.to)).or_default() += t.p;
             }
         }
         let mut law: Vec<(u32, f64)> = law.into_iter().map(|(to, p)| (to, (p * 1e12).round())).collect();
@@ -302,7 +312,7 @@ impl Count<'_> {
                 for &(o, l) in self.side.physics.observe(t.to, joint, self.side.agent).iter() {
                     products += 1;
                     if l > 0.0 {
-                        *seen.entry(o).or_default().entry(t.to).or_default() += t.p * l;
+                        *seen.entry(o).or_default().entry(self.one(t.to)).or_default() += t.p * l;
                     }
                 }
             }
@@ -328,6 +338,7 @@ impl Count<'_> {
     }
 
     fn need(&mut self, r: usize, s: u32, a: usize, known: bool) {
+        let s = self.one(s);
         if r == 0 || !self.needed.insert((r, s, a, known)) || r == 1 {
             return;
         }
@@ -384,7 +395,7 @@ impl Count<'_> {
                 }
             }
         }
-        products
+        products + self.looked.borrow().len() as u64
     }
 }
 
@@ -392,7 +403,7 @@ impl Count<'_> {
 #[test]
 fn products_counted_a_second_time() {
     let mut cases: Vec<(Rc<dyn Physics>, usize)> = (0..200).map(|seed| (random(seed), 4)).collect();
-    for (name, horizon) in [("tiger-joint-v1", 4), ("uav-v1", 3), ("rc-cap4-v2", 7), ("pe-r5-v1", 4)] {
+    for (name, horizon) in [("tiger-joint-v1", 4), ("uav-v1", 3), ("rc-cap4-v2", 7), ("pe-r5-v1", 4), ("pe-r23-v2", 5)] {
         cases.push((variants::physics(name).unwrap(), horizon));
     }
     for (physics, horizon) in cases {
@@ -409,10 +420,116 @@ fn products_counted_a_second_time() {
                     asked.extend((0..side.n).map(|a| (a, question == 3)));
                 }
                 let made = side.table_products();
-                let mut count = Count { side: &side, frontier: frontier(&physics, agent), needed: BTreeSet::new() };
+                let mut count = Count { side: &side, frontier: frontier(&physics, agent), looked: Default::default(), one: Default::default(), needed: BTreeSet::new() };
                 asked.iter().for_each(|&(a, known)| count.need(horizon, state, a, known));
                 assert_eq!(made, count.products(), "{} agent {agent}, question {question}", physics.name());
             }
         }
     }
+}
+
+/// The same domain with every state an entry of its own.
+struct Apart(Rc<dyn Physics>);
+
+impl Physics for Apart {
+    fn name(&self) -> &str {
+        self.0.name()
+    }
+    fn n_actions(&self, agent: usize) -> usize {
+        self.0.n_actions(agent)
+    }
+    fn action_name(&self, agent: usize, action: usize) -> &'static str {
+        self.0.action_name(agent, action)
+    }
+    fn initial(&self) -> Law {
+        self.0.initial()
+    }
+    fn transition(&self, state: u32, joint: Joint) -> Rc<[Trans]> {
+        self.0.transition(state, joint)
+    }
+    fn observe(&self, following: u32, joint: Joint, agent: usize) -> Law {
+        self.0.observe(following, joint, agent)
+    }
+    fn terminal(&self, state: u32) -> bool {
+        self.0.terminal(state)
+    }
+    fn reward_bounds(&self, agent: usize) -> (f64, f64) {
+        self.0.reward_bounds(agent)
+    }
+    fn all_observations(&self, agent: usize) -> Rc<[u32]> {
+        self.0.all_observations(agent)
+    }
+    fn obs_value(&self, obs: u32) -> V {
+        self.0.obs_value(obs)
+    }
+    fn obs_id(&self, value: &V) -> u32 {
+        self.0.obs_id(value)
+    }
+    fn state_text(&self, state: u32) -> Rc<(String, String)> {
+        self.0.state_text(state)
+    }
+    fn state_value(&self, state: u32) -> V {
+        self.0.state_value(state)
+    }
+    fn identity(&self) -> &(String, String) {
+        self.0.identity()
+    }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+    fn states_known(&self) -> usize {
+        self.0.states_known()
+    }
+}
+
+/// Every start of the study and every variant: with one entry for the states that lead on in the same way both tables tell of every state, with any number
+/// of steps to go, for every action of one agent and of both, the same returns to the last bit as with an entry for each state. Against level 0 alone,
+/// where three moves of four can lead to one entry, 0.75 v is rounded once more than three times 0.25 v: there up to two units in the last place for each
+/// step, of the 64 that a bound is moved outward. Where there are no such states, nothing is made otherwise either.
+#[test]
+fn one_entry_for_all_that_lead_on_alike() {
+    let mut names: Vec<(String, usize)> = PE_RUNNER_STARTS.iter().flat_map(|r| PE_CHASER_STARTS.map(|c| (format!("pe-r{r}-c{c}"), 6))).collect();
+    names.extend(PE_RUNNER_STARTS.iter().flat_map(|r| [1, 2].map(|v| (format!("pe-r{r}-v{v}"), 6))));
+    for (name, horizon) in [("tiger-joint", 4), ("uav", 4)] {
+        names.push((name.into(), horizon));
+        names.extend((1..=4).map(|v| (format!("{name}-v{v}"), horizon)));
+    }
+    let (mut compared, mut rounded, mut furthest, mut fewer) = (0, 0, 0.0, [0; 2]);
+    for (name, horizon) in names {
+        let physics = variants::physics(&name).unwrap();
+        let (apart, layers): (Rc<dyn Physics>, _) = (Rc::new(Apart(physics.clone())), layers(&physics, horizon));
+        for agent in 0..2 {
+            let (mut one, mut each) = (Side::new(&physics, agent, GAMMA, horizon), Side::new(&apart, agent, GAMMA, horizon));
+            let mut same = |x: &[f64], y: &[f64], what: &str, r: usize, s: u32, known: bool| {
+                assert_eq!(x.len(), y.len());
+                for (x, y) in x.iter().zip(y).map(|(&x, &y)| (x, y)) {
+                    compared += 1;
+                    if x.to_bits() != y.to_bits() {
+                        rounded += 1;
+                        furthest = max(furthest, (x - y).abs() / (f64::EPSILON * y.abs()));
+                        let few = (x - y).abs() <= 2.0 * r as f64 * f64::EPSILON * y.abs();
+                        assert!(known && few, "{name}, agent {agent}, {r} steps to go, {what} at {}: {x:?} is not {y:?}", physics.state_text(s).0);
+                    }
+                }
+            };
+            // The state with most steps to go first, as a search asks.
+            for r in (1..=horizon).rev() {
+                for &s in &layers[r] {
+                    for known in [false, true] {
+                        same(&one.best(r, s, known), &each.best(r, s, known), "the most", r, s, known);
+                        same(&one.repeated(r, s, known), &each.repeated(r, s, known), "the least", r, s, known);
+                        same(one.rewards(s, known), each.rewards(s, known), "the reward", r, s, false);
+                    }
+                    let (x, y) = (one.pair(r, s), each.pair(r, s));
+                    same(x.up, y.up, "the most by both actions", r, s, false);
+                    same(x.lo, y.lo, "the least by both actions", r, s, false);
+                }
+            }
+            let made = [one.table_products(), each.table_products()];
+            assert!(if name.starts_with("pe") { 2 * made[0] < made[1] } else { made[0] == made[1] }, "{name}: {made:?} products");
+            fewer[0] += made[0];
+            fewer[1] += made[1];
+        }
+    }
+    println!("{compared} numbers compared, {rounded} rounded otherwise, by at most {furthest} units; products {fewer:?}");
 }

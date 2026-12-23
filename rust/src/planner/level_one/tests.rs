@@ -272,14 +272,15 @@ fn many_minds() {
     println!("minds checked: {checked}");
 }
 
-/// Of many vectors the kept ones are as high as all together at every belief. On one place one is kept, on two none that is not needed.
+/// Of many vectors the kept ones are as high as all together at every belief: whole numbers, any numbers, and numbers that differ by less than a millionth.
+/// On one place one is kept, on two none that is not needed.
 #[test]
 fn vectors_that_are_left_out_are_not_missed() {
     let physics = variants::physics("tiger-joint-v1").unwrap();
     let mut rng = PyRandom::from_text("vectors");
     for round in 0..3000 {
-        let (m, many, whole) = (1 + round % 5, 1 + rng.choice(12), rng.choice(2) == 0);
-        let numbers: Vec<f64> = (0..m * many).map(|_| if whole { rng.choice(4) as f64 } else { 4.0 * rng.random() }).collect();
+        let (m, many, kind) = (1 + round % 5, 1 + rng.choice(12), rng.choice(3));
+        let numbers: Vec<f64> = (0..m * many).map(|_| match kind { 0 => rng.choice(4) as f64, 1 => 4.0 * rng.random(), _ => rng.choice(2) as f64 + 1e-7 * rng.random() }).collect();
         let mut one = LevelOne::new(&physics, 1, GAMMA, 3, 0);
         let kept = one.useful(numbers.clone(), m);
         let all = Vectors { width: m, numbers };
@@ -292,7 +293,7 @@ fn vectors_that_are_left_out_are_not_missed() {
         }
         if m == 1 {
             assert_eq!(kept.len(), 1);
-        } else if m == 2 && !whole {
+        } else if m == 2 && kind == 1 {
             for k in 0..kept.len() {
                 let rest = Vectors { width: 2, numbers: kept.each().enumerate().filter(|x| x.0 != k).flat_map(|x| x.1.to_vec()).collect() };
                 let missed = |w: f64| rest.len() == 0 || times(kept.each().nth(k).unwrap(), &[1.0 - w, w]) > best(&rest, &[1.0 - w, w]);
@@ -487,8 +488,9 @@ fn states_of_one_place_lead_on_in_the_same_way() {
             assert_eq!(*by_place.entry(place).or_insert_with(|| ways.clone()), ways, "{name}: state {}", physics.state_text(s).0);
             assert_eq!(*by_ways.entry(ways).or_insert(place), place, "{name}: state {}", physics.state_text(s).0);
         }
-        assert_eq!((one.places.len(), one.counts.same), (by_place.len(), all.len() as u64), "{name}: every state is looked at once");
-        assert!(name.starts_with("pe") == (by_place.len() < all.len()), "{name}: {} places of {} states", by_place.len(), all.len());
+        let looked = if name.starts_with("pe") { all.len() } else { 0 };
+        assert_eq!((one.places.len(), one.counts.same), (by_place.len(), looked as u64), "{name}: every state is looked at once, or none");
+        assert!((looked > 0) == (by_place.len() < all.len()), "{name}: {} places of {} states", by_place.len(), all.len());
         fewer += all.len() - by_place.len();
     }
     assert!(fewer > 50_000, "{fewer}");
@@ -569,12 +571,12 @@ fn work_is_as_it_was() {
         belief::reset();
     }
     let right = [
-        ("tiger-joint-v1", 0, [522, 84, 298, 294, 23, 26]),
-        ("tiger-joint-v1", 1, [522, 84, 298, 294, 23, 26]),
-        ("tiger-joint-v1", 2, [895, 0, 120, 102, 7, 7]),
-        ("uav-v1", 0, [15167, 324, 1098, 1102, 40, 104]),
-        ("uav-v1", 1, [15167, 324, 1098, 1102, 40, 104]),
-        ("uav-v1", 2, [98716, 0, 542, 373, 11, 27]),
+        ("tiger-joint-v1", 0, [520, 84, 298, 294, 23, 26]),
+        ("tiger-joint-v1", 1, [520, 84, 298, 294, 23, 26]),
+        ("tiger-joint-v1", 2, [893, 0, 120, 102, 7, 7]),
+        ("uav-v1", 0, [15095, 324, 1098, 1102, 40, 104]),
+        ("uav-v1", 1, [15095, 324, 1098, 1102, 40, 104]),
+        ("uav-v1", 2, [98644, 0, 542, 373, 11, 27]),
         ("pe-r23-v2", 0, [55314, 1470, 763, 1116, 51, 172]),
         ("pe-r23-v2", 1, [55314, 1470, 763, 1116, 51, 172]),
         ("pe-r23-v2", 2, [55314, 1470, 763, 1116, 51, 172]),
@@ -611,7 +613,7 @@ fn counts_are_those_of_the_stores() {
                 assert_eq!(one.counts.lookups, c.lookups + tables * entries, "{what}: look-ups of a look");
                 let shown = recount(&one);
                 assert_eq!((one.counts.law, one.counts.upper + one.counts.lower + one.counts.vectors), (shown[0], shown[1]), "{what}: after a look");
-                let met = one.place_of.iter().filter(|&&place| place != NONE).count() as u64;
+                let met = if physics.name().starts_with("pe") { one.place_of.iter().filter(|&&place| place != NONE).count() as u64 } else { 0 };
                 assert!(one.counts.same >= met && (one.counts.same > met || horizon == 1 || one.observations.len() == 1), "{what}: finding places and news");
             }
         }

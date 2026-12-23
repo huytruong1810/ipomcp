@@ -1511,7 +1511,10 @@ fn sequences_counted_a_second_time() {
             let (mut side, mut published) = (Side::new(&physics, agent, GAMMA, horizon), Published::new(0.0));
             let (n, others) = (side.n, side.others);
             let mut needed: BTreeSet<(usize, u32)> = BTreeSet::new();
-            let mut open: Vec<(usize, u32)> = physics.initial().iter().map(|x| (horizon, x.0)).collect();
+            // Of the states that lead on in the same way one stands for all.
+            let mut ones: FxHashMap<u64, u32> = FxHashMap::default();
+            let mut one = |s: u32| level_one::onward(&*physics, s).map_or(s, |way| *ones.entry(way).or_insert(s));
+            let mut open: Vec<(usize, u32)> = physics.initial().iter().map(|x| (horizon, one(x.0))).collect();
             for &(r, s) in &open {
                 let lines = published.lines(&mut side, r, s, known);
                 assert_eq!((lines.all.len(), lines.best.len()), (n.pow(r as u32), n));
@@ -1526,7 +1529,7 @@ fn sequences_counted_a_second_time() {
                 }
                 for a in 0..n {
                     let law = |b: usize| -> std::collections::BTreeMap<u32, f64> {
-                        physics.transition(s, joint(agent, a, b)).iter().filter(|t| t.p > 0.0 && !physics.terminal(t.to)).map(|t| (t.to, t.p)).collect()
+                        physics.transition(s, joint(agent, a, b)).iter().filter(|t| t.p > 0.0 && !physics.terminal(t.to)).map(|t| (one(t.to), t.p)).collect()
                     };
                     let laws: Vec<_> = (0..others).map(law).collect();
                     open.extend(laws.iter().flat_map(|x| x.keys().map(|&to| (r - 1, to))));

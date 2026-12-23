@@ -49,15 +49,10 @@ pub const CLOSE: f64 = 1e-7;
 
 /// A number for all that matters of a state once it is reached: states with the same one lead to the same next states with the same probabilities and
 /// rewards under all moves of both. In Pursuit-Evasion the two directions tell what is seen on arrival and whether the game ends there, nothing later.
-/// In the other domains every state has a number of its own.
-pub fn onward(physics: &dyn Physics, state: u32) -> u64 {
-    match physics.as_any().downcast_ref::<Tables<PursuitEvasion>>() {
-        Some(domain) => {
-            let (runner, chaser, direction, _, goal) = domain.state(state);
-            [runner, chaser, goal, (direction == NO_DIR) as i64].iter().fold(0, |x, &y| x << 8 | y as u64)
-        }
-        None => state as u64,
-    }
+/// None in the other domains, where no two states are the same in this way.
+pub fn onward(physics: &dyn Physics, state: u32) -> Option<u64> {
+    let (runner, chaser, direction, _, goal) = physics.as_any().downcast_ref::<Tables<PursuitEvasion>>()?.state(state);
+    Some([runner, chaser, goal, (direction == NO_DIR) as i64].iter().fold(0, |x, &y| x << 8 | y as u64))
 }
 
 /// What was counted. A product is one term of a sum, whatever the number of its factors.
@@ -425,9 +420,14 @@ impl LevelOne {
         if let Some(&place) = self.place_of.get(state as usize).filter(|&&place| place != NONE) {
             return place;
         }
-        self.counts.same += 1;
         let new = self.places.len() as u32;
-        let place = *self.by_onward.entry(onward(&*self.physics, state)).or_insert(new);
+        let place = match onward(&*self.physics, state) {
+            Some(way) => {
+                self.counts.same += 1;
+                *self.by_onward.entry(way).or_insert(new)
+            }
+            None => new,
+        };
         if place == new {
             self.places.push(Place { state, rewards: None, news: Default::default(), flows: Default::default() });
         }
