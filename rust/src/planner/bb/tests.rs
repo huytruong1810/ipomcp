@@ -1556,8 +1556,8 @@ fn models_of_level_1_by_their_module() {
                     assert_eq!(e.table_making(), tables + one.counts.making(), "{what}: tables");
                     let [making, reading] = one.counts.json(&e.one_before);
                     let sum = |x: &J, keys: &[&str]| keys.iter().map(|&key| x[key].as_u64().unwrap()).sum::<u64>();
-                    assert_eq!(sum(&reading, &["products", "lookups", "bookkeeping"]), one.counts.reading());
-                    assert_eq!(sum(&making, &["finding_places", "averaged_law", "upper_table", "lower_table", "vectors", "comparisons"]), one.counts.making());
+                    assert_eq!(sum(&reading, &["products", "lookups", "bookkeeping", "scaled", "equal"]), one.counts.reading());
+                    assert_eq!(sum(&making, &["finding_places", "averaged_law", "joined", "upper_table", "lower_table", "vectors", "comparisons"]), one.counts.making());
                 }
             }
         }
