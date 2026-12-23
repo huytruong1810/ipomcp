@@ -18,6 +18,9 @@
 //!   but for the models of level 1.
 //! - `NAME-last1`, for `bb-early`, `hsvi-early`, `s3-early` and others: the same with every model of level 1 solved by `level_one.rs`, whose tables and
 //!   vectors serve all of them, the last step from vectors; `-last0`, `-last2`, `-last3` in the same way.
+//! - `NAME-plain`: the same where what several products or beliefs above level 1 have in common is worked out again for each: observations of the other
+//!   agent that lead it to one model, the masses of physical state and other agent's action, own observations that tell the same, and physical states
+//!   that lead on in the same way (`Rules::together`, `pooled`, `alike`, `places`).
 //! - `s1` to `s5`, `planner`: the ladder, each step on top of the one before (`Rules::named`). The last is our planner with exact beliefs, as it was at
 //!   commit 90bdba5; `planner-timed` is the one of the timed program, which leaves out products that nothing asks for.
 //! - `exact`: the exact solver of `exact.rs` with its products counted.
@@ -107,6 +110,9 @@ pub struct Rules {
     pooled: bool,
     /// Own observations that tell the same are one (`alike.rs`), above level 1. Only with `pooled`.
     alike: bool,
+    /// A belief above level 1 holds one state for all physical states that lead on in the same way (`Side::first`), where it is given and where it moves
+    /// on. Only with `merge`.
+    places: bool,
     /// Models of level 1 are solved by `level_one.rs`, this many of their last steps from vectors, else by the search here.
     last: Option<usize>,
     /// A habit that it had until commit 90bdba5: a new history gets the observation probabilities of all its actions. The timed program makes them for
@@ -119,7 +125,7 @@ impl Rules {
     /// same where what several products have in common is worked out again for each of them.
     pub fn named(method: &str) -> Option<Rules> {
         if let Some(name) = method.strip_suffix("-plain") {
-            return Rules::named(name).filter(|rules| rules.merge && !rules.enumerate).map(|rules| Rules { together: false, pooled: false, alike: false, ..rules });
+            return Rules::named(name).filter(|rules| rules.merge && !rules.enumerate).map(|rules| Rules { together: false, pooled: false, alike: false, places: false, ..rules });
         }
         if let Some((name, last)) = method.rsplit_once("-last") {
             let (last, rules) = ((0..4).find(|k| last == k.to_string())?, Rules::named(name)?);
@@ -146,6 +152,7 @@ impl Rules {
             together: true,
             pooled: true,
             alike: true,
+            places: true,
             last: None,
             all_outlooks: false,
         };
@@ -549,6 +556,11 @@ impl Engine {
         self.levels[m.level].agent
     }
 
+    /// The state that stands for `state` in the beliefs of a level: the first one met that leads on in the same way.
+    fn first(&mut self, level: usize, state: u32) -> u32 {
+        if level > 1 && self.rules.merge && self.rules.places { self.side[self.levels[level].agent].first(state) } else { state }
+    }
+
     /// The number of a model that comes from elsewhere, with all models inside, and whether it is another belief than the one given. With
     /// `Rules::merge` it is the first one met that is the same up to rounding. `done`: the numbers of those that came before.
     fn enter(&mut self, m: &Rc<Model>, done: &mut FxHashMap<u32, (u32, bool)>) -> Result<(Id, bool), Error> {
@@ -572,12 +584,13 @@ impl Engine {
         for (state, other, mass) in m.belief.as_ref().unwrap().mass.iter() {
             assert_eq!(other.frame.level, level - 1, "a belief about models of another level");
             let (other, differs) = self.enter(other, done)?;
-            changed |= differs;
-            atoms.push(Atom { state: *state, other: other.k, mass: *mass });
+            let first = self.first(level, *state);
+            changed |= differs || first != *state;
+            atoms.push(Atom { state: first, other: other.k, mass: *mass });
         }
         let merge = self.rules.merge;
         let k = if changed {
-            // Models inside have become one, and perhaps atoms with them.
+            // Models inside or states have become one, and perhaps atoms with them.
             let mut x = std::mem::take(&mut self.scratch[level]);
             x.clear(atoms.len());
             for atom in &atoms {
@@ -904,13 +917,13 @@ impl Engine {
                             continue;
                         }
                     }
-                    let (from, mut most) = (x.parts(), 0.0);
+                    let (from, mut most, to) = (x.parts(), 0.0, self.first(level, step.to));
                     if level == 1 {
                         most = 1.0;
-                        x.part(step.to, 0, 1.0);
+                        x.part(to, 0, 1.0);
                     } else if let Some(ways) = self.ways(other, b, step.other) {
                         for &(next, p) in &self.levels[level - 1].ways[ways.range()] {
-                            x.part(step.to, next, p);
+                            x.part(to, next, p);
                             most = max(most, p);
                         }
                     } else {
@@ -926,7 +939,7 @@ impl Engine {
                             } else {
                                 self.successor(other, b, seen, MODEL)?
                             };
-                            x.part(step.to, next, p);
+                            x.part(to, next, p);
                             most = max(most, p);
                         }
                         if self.rules.merge && self.rules.together {
@@ -1298,14 +1311,14 @@ impl Engine {
                         looks += 1;
                         sums.add((o as u64) << 32 | s as u64, weight * p);
                     };
-                    if told == 0 {
+                    if !pairs.known() {
                         self.first_steps(agent, state, a, b, each);
                         continue;
                     }
-                    let after = self.steps[agent].after(state, a, b).range();
-                    for step in &self.steps[agent].steps[after] {
-                        let own = self.alike[agent].law(told, step.own).range();
-                        self.steps[agent].seen[own].iter().for_each(|&(o, l)| each(names[o as usize], step.to, step.p * l));
+                    for step in self.steps[agent].after(state, a, b).range() {
+                        let step = self.steps[agent].steps[step];
+                        let (to, own) = (self.first(level, step.to), self.alike[agent].law(told, step.own));
+                        self.steps[agent].seen[own.range()].iter().for_each(|&(o, l)| each(names[o as usize], to, step.p * l));
                     }
                 }
                 self.work[level].lookups += looks;

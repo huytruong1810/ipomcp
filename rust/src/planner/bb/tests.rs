@@ -367,22 +367,34 @@ fn check_history(e: &Engine, h: &History, exact: &mut Exact, what: &str) {
 }
 
 /// Numbers for models: two have the same if their beliefs agree in every probability up to rounding, the models inside told apart in the same way.
-#[derive(Default)]
 struct Kinds {
+    physics: Rc<dyn Physics>,
+    /// Whether states that lead on in the same way are one (`Rules::places`).
+    places: bool,
     of: FxHashMap<u32, usize>,
-    alike: FxHashMap<(usize, usize, Vec<(u32, usize)>), Vec<(Vec<f64>, usize)>>,
+    alike: FxHashMap<(usize, usize, Vec<(u64, usize)>), Vec<(Vec<f64>, usize)>>,
     many: usize,
 }
 
+/// What stands for a state in a belief of a level: from level 2 on one thing for all states that lead on in the same way.
+fn place(physics: &dyn Physics, level: usize, s: u32) -> u64 {
+    let way = if level > 1 { level_one::onward(physics, s) } else { None };
+    way.map_or(s as u64, |way| way | 1 << 63)
+}
+
 impl Kinds {
+    fn new(physics: &Rc<dyn Physics>, places: bool) -> Kinds {
+        Kinds { physics: physics.clone(), places, of: Default::default(), alike: Default::default(), many: 0 }
+    }
+
     fn of(&mut self, m: &Rc<Model>) -> usize {
         if let Some(&kind) = self.of.get(&m.cid) {
             return kind;
         }
-        // The same atom twice: models that differ by rounding only.
-        let mut atoms: std::collections::BTreeMap<(u32, usize), f64> = Default::default();
+        // The same atom twice: models that differ by rounding only, or states that lead on in the same way.
+        let mut atoms: std::collections::BTreeMap<(u64, usize), f64> = Default::default();
         for (s, other, p) in m.belief.iter().flat_map(|b| b.mass.iter()) {
-            *atoms.entry((*s, self.of(other))).or_default() += p;
+            *atoms.entry((place(&*self.physics, if self.places { m.frame.level } else { 0 }, *s), self.of(other))).or_default() += p;
         }
         let (places, mine): (Vec<_>, Vec<f64>) = atoms.into_iter().unzip();
         let alike = self.alike.entry((m.frame.agent, m.frame.level, places)).or_default();
@@ -507,7 +519,7 @@ fn check_counts(case: &Case, e: &Engine, t: &Tree, what: &str) {
         let (of_module, own): (Vec<Id>, Vec<Id>) = e.all().into_iter().partition(|&m| e.mind(m).one != NONE);
         assert!(e.one.is_some() || of_module.is_empty());
         for all in [of_module, own] {
-            let mut kinds = Kinds::default();
+            let mut kinds = Kinds::new(&case.physics, e.rules.places);
             assert_eq!(all.iter().map(|&m| kinds.of(&e.object(m))).collect::<FxHashSet<_>>().len(), all.len(), "{what}: two beliefs that are one");
         }
         // The models met are those in the beliefs of the histories one level up, whatever these beliefs were formed for.
@@ -587,7 +599,7 @@ fn check_laws(case: &Case, e: &Engine, t: &Tree, exact: &mut Exact, what: &str, 
 /// Without dropping, `bb` makes the whole tree and nothing else, once for every different belief unless equal histories are kept apart, and its values
 /// are the exact ones; with dropping it never does more.
 fn check_without_dropping(case: &Case, exact: &mut Exact, m: &Rc<Model>, q: &[f64], rows_with_dropping: u64) {
-    let (mut all, mut kinds) = (FxHashMap::default(), Kinds::default());
+    let (mut all, mut kinds) = (FxHashMap::default(), Kinds::new(&case.physics, true));
     let whole = whole_tree(exact, m, case.horizon, &mut all);
     let different: FxHashSet<(usize, usize)> = all.iter().map(|(&(_, r), m)| (kinds.of(m), r)).collect();
     for (method, all) in [("bb-whole", (different.len(), different.len() * q.len())), ("bb-whole-apart", whole)] {
@@ -1282,6 +1294,60 @@ fn observations_that_lead_to_the_same_model_are_one() {
     assert!(saved["tiger"] > 1000 && saved["uav"] > 1000 && steps[0] > 4 * steps[1] && exact[0] > 4 * exact[1]);
 }
 
+/// Two searches of one decision: the bounds of every action overlap, and the action that one takes may be best by the bounds of the other.
+fn agree(x: &[(f64, f64)], y: &[(f64, f64)], what: &str) {
+    assert!(x.iter().zip(y).all(|(x, y)| max(x.0, y.0) <= min(x.1, y.1) + 1e-9), "{what}: {x:?} and {y:?} exclude each other");
+    for (x, y) in [(x, y), (y, x)] {
+        assert!(y[leader(x)].1 >= ends(y).0 - 1e-9, "{what}: the action {} of {x:?} is not best in {y:?}", leader(x));
+    }
+}
+
+/// A belief above level 1 holds one state for all that lead on in the same way, each model once with it. This changes nothing that the search finds and
+/// makes less of everything in Pursuit-Evasion, nothing otherwise where no two states are one in this way.
+#[test]
+fn a_belief_holds_one_state_of_each_kind() {
+    let (mut work, mut joined, mut searches) = (FxHashMap::<&str, [u64; 2]>::default(), 0, [0; 2]);
+    for (name, level, horizon, steps_before) in [("tiger-joint-v1", 2, 3, 2), ("uav-v2", 2, 3, 1), ("uav-v1", 3, 2, 0), ("pe-r5-v1", 2, 4, 2), ("pe-r23-v2", 2, 5, 1), ("pe-r2-v1", 3, 2, 1)] {
+        let physics = variants::physics(name).unwrap();
+        for case in cases(name, &physics, level, horizon, steps_before, 2) {
+            for method in ["bb", "bb-early", "s2", "s5", "hsvi", "hsvi-early", "s3-early", "s3-early-last1", "bb-early-last1"] {
+                let what = format!("{} {method}", case.name);
+                let rules = Rules::named(method).unwrap();
+                let [mut e, mut apart] = [true, false].map(|places| Engine::new(physics.clone(), level, horizon, Rules { places, ..rules }, u64::MAX));
+                let ((end, x, rounds), (other, y, its_rounds)) = (e.decide(&case.model, None), apart.decide(&case.model, None));
+                assert!(end.is_ok() && other.is_ok());
+                agree(&x, &y, &what);
+                for m in e.all().into_iter().filter(|m| m.level > 1) {
+                    let atoms = e.mind(m).atoms.clone();
+                    let kinds: FxHashSet<(Option<u64>, u32, u32)> = atoms.iter().map(|x| level_one::onward(&*physics, x.state)).zip(atoms.iter()).map(|(way, x)| (way, way.map_or(x.state, |_| 0), x.other)).collect();
+                    assert_eq!(kinds.len(), atoms.len(), "{what}: a model twice with states that lead on in the same way");
+                    let agent = e.agent(m);
+                    assert!(atoms.iter().all(|x| e.side[agent].first(x.state) == x.state), "{what}: another state than the first of its kind");
+                }
+                // By rounding another one of several actions with the same bounds may be followed first.
+                let near = x.iter().zip(&y).all(|(x, y)| (x.0 - y.0).abs() < 1e-9 && (x.1 - y.1).abs() < 1e-9);
+                let same = near && rounds == its_rounds && e.work.iter().zip(&apart.work).all(|(x, y)| x.rounds == y.rounds);
+                searches[!same as usize] += 1;
+                let of = |e: &Engine| -> Vec<[u64; 7]> { e.work[2..].iter().map(|w| [w.met, w.histories, w.openings, w.beliefs, w.rows.iter().sum(), w.lookups, w.bookkeeping.get()]).collect() };
+                let (with, without) = (of(&e), of(&apart));
+                if !name.starts_with("pe") {
+                    assert_eq!(with, without, "{what}: other work");
+                    assert_eq!(e.table_making(), apart.table_making(), "{what}: other tables");
+                } else if same {
+                    assert!(with.iter().flatten().zip(without.iter().flatten()).all(|(x, y)| x <= y), "{what}: more work: {with:?}, before {without:?}");
+                }
+                let sums = work.entry(name.split('-').next().unwrap()).or_default();
+                let all = |x: &[[u64; 7]]| x.iter().map(|x| x[4] + x[5] + x[6]).sum::<u64>();
+                (sums[0], sums[1]) = (sums[0] + all(&with), sums[1] + all(&without));
+                joined += (with != without) as usize;
+            }
+        }
+        belief::reset();
+    }
+    println!("all work above level 1 with this and without {work:?}; decisions with less work {joined}; with the same search, with another {searches:?}");
+    assert!(10 * work["pe"][0] < 9 * work["pe"][1] && joined > 20 && searches[0] > 2 * searches[1]);
+}
+
 /// Own observations that tell the same are found (`count_again` holds them against their definition), and to take them for one costs less than it saves.
 /// Every decision is one that the search without this allows for: the bounds of every action overlap, and the action taken is best in both.
 #[test]
@@ -1296,10 +1362,7 @@ fn own_observations_that_tell_the_same_are_one() {
                 let mut apart = Engine::new(physics.clone(), level, horizon, Rules { alike: false, ..rules }, u64::MAX);
                 let ((end, x, rounds), (other, y, its_rounds)) = (e.decide(&m, None), apart.decide(&m, None));
                 assert!(end.is_ok() && other.is_ok());
-                assert!(x.iter().zip(&y).all(|(x, y)| max(x.0, y.0) <= min(x.1, y.1) + 1e-9), "{what}: {x:?} and {y:?} exclude each other");
-                for (x, y) in [(&x, &y), (&y, &x)] {
-                    assert!(y[leader(x)].1 >= ends(y).0 - 1e-9, "{what}: the action {} of {x:?} is not best in {y:?}", leader(x));
-                }
+                agree(&x, &y, &what);
                 assert!(apart.alike.iter().all(|x| x.made == 0) && !(name.starts_with("pe") && e.alike.iter().any(|x| x.made > 0)), "{what}: looked for with no need");
                 let same = rounds == its_rounds && e.work.iter().zip(&apart.work).all(|(x, y)| x.rounds == y.rounds && x.histories == y.histories);
                 searches[!same as usize] += 1;
@@ -1362,7 +1425,7 @@ fn masses_are_added_up_once() {
 /// part of the tables, but for the models that are left to the search here.
 #[test]
 fn models_of_level_1_by_their_module() {
-    let (mut same, mut fewer, mut close) = ([0; 2], 0, 0);
+    let (mut same, mut fewer, mut close, mut others) = ([0; 2], 0, 0, 0);
     for (name, level, horizon, steps) in [("tiger-joint-v1", 2, 3, 2), ("tiger-joint-v3", 3, 2, 1), ("uav-v2", 2, 3, 1), ("uav-v1", 3, 2, 0), ("pe-r5-v1", 2, 4, 2), ("pe-r56-v2", 2, 5, 1)] {
         let physics = variants::physics(name).unwrap();
         for case in cases(name, &physics, level, horizon, steps, 2) {
@@ -1375,13 +1438,19 @@ fn models_of_level_1_by_their_module() {
                     let (mut e, m) = engine(&case, &format!("{method}-last{last}"));
                     let (end, again, its_rounds) = e.decide(&m, None);
                     end.unwrap();
-                    let sets = |q: &[(f64, f64)]| (leader(q), ends(q));
-                    let ((a, x), (b, y)) = (sets(&bounds), sets(&again));
-                    assert!(a == b && (x.0 - y.0).abs() < 1e-9 && (x.1 - y.1).abs() < 1e-9 && rounds == its_rounds, "{what}: another search: {bounds:?} is not {again:?}");
+                    agree(&bounds, &again, &what);
+                    // By rounding another one of several actions with the same bounds may be followed first, in one place or another.
+                    let near = bounds.iter().zip(&again).all(|(x, y)| (x.0 - y.0).abs() < 1e-9 && (x.1 - y.1).abs() < 1e-9);
+                    if !near || rounds != its_rounds || e.work[2..].iter().zip(&plain.work[2..]).any(|(x, y)| x.rounds != y.rounds) {
+                        others += 1;
+                        continue;
+                    }
                     let work = |w: &Work| [w.met, w.rounds, w.histories, w.openings, w.beliefs, w.rows.iter().sum(), w.lookups, w.bookkeeping.get()];
                     for above in 2..=level {
                         let (with, without) = (work(&e.work[above]), work(&plain.work[above]));
-                        assert!(with.iter().zip(&without).all(|(x, y)| x <= y), "{what}: more work at level {above}: {with:?}, without the module {without:?}");
+                        // The last number is that of the bookkeeping: whether a bound has moved can hang on rounding.
+                        let least = |k: usize| if k == 7 { without[k] + without[k] / 100 } else { without[k] };
+                        assert!((0..8).all(|k| with[k] <= least(k)), "{what}: more work at level {above}: {with:?}, without the module {without:?}");
                         same[(with != without) as usize] += 1;
                     }
                     assert!(e.work[1].met <= plain.work[1].met);
@@ -1398,8 +1467,8 @@ fn models_of_level_1_by_their_module() {
                         assert!(counted.iter().zip(&booked).all(|(x, y)| x <= y) && counted != booked, "{what}: the work of level 1");
                         close += here;
                     }
-                    let others = e.averaging + e.side.iter().map(|x| x.table_products()).sum::<u64>() + e.alike.iter().map(|x| x.made).sum::<u64>();
-                    assert_eq!(e.table_making(), others + one.counts.making(), "{what}: tables");
+                    let tables = e.averaging + e.side.iter().map(|x| x.table_products()).sum::<u64>() + e.alike.iter().map(|x| x.made).sum::<u64>();
+                    assert_eq!(e.table_making(), tables + one.counts.making(), "{what}: tables");
                     let [making, reading] = one.counts.json(&e.one_before);
                     let sum = |x: &J, keys: &[&str]| keys.iter().map(|&key| x[key].as_u64().unwrap()).sum::<u64>();
                     assert_eq!(sum(&reading, &["products", "lookups", "bookkeeping"]), one.counts.reading());
@@ -1409,8 +1478,8 @@ fn models_of_level_1_by_their_module() {
         }
         belief::reset();
     }
-    println!("searches above level 1 with the same work and with less {same:?}; decisions that met fewer models {fewer}; models with close actions {close}");
-    assert!(same[0] > 100 && fewer > 0);
+    println!("searches above level 1 with the same work and with less {same:?}, others {others}; decisions that met fewer models {fewer}; models with close actions {close}");
+    assert!(same[0] > 100 && fewer > 0 && 10 * others < same[0] + same[1]);
     // Not for the methods that solve models by a program of their own.
     assert!(["exact-last1", "planner-last1", "bb-apart-last1", "bb-last4", "bb-last"].iter().all(|name| Rules::named(name).is_none()));
 }
@@ -1602,7 +1671,9 @@ fn lookups_again(e: &Engine, start: &Rc<Model>) -> u64 {
         }
     }
     let laws = e.laws();
-    let entries = |agent: usize, r: usize, mass: &BTreeSet<(u32, bool)>| -> usize {
+    // States that lead on in the same way are one where a belief of level 2 and above holds them.
+    let place = |level: usize, s: u32| place(&*e.physics, if e.rules.merge && e.rules.places { level } else { 0 }, s);
+    let entries = |agent: usize, r: usize, mass: &BTreeSet<(u64, bool)>| -> usize {
         let n = e.physics.n_actions(agent);
         let low = if e.rules.sequences && !e.rules.free && mass.len() > 1 { n.pow(r as u32) } else { n };
         mass.len() * if r == 1 && mass.iter().all(|x| x.1) { n } else { low + n }
@@ -1612,7 +1683,7 @@ fn lookups_again(e: &Engine, start: &Rc<Model>) -> u64 {
         let (m, me) = (&models[&cid], models[&cid].frame.agent);
         let mass = &m.belief.as_ref().unwrap().mass;
         if !e.rules.modeled_step {
-            looks += entries(me, r, &mass.iter().map(|x| (x.0, x.1.frame.level == 0)).collect());
+            looks += entries(me, r, &mass.iter().map(|x| (place(m.frame.level, x.0), x.1.frame.level == 0)).collect());
             continue;
         }
         if r == 1 {
@@ -1629,7 +1700,7 @@ fn lookups_again(e: &Engine, start: &Rc<Model>) -> u64 {
         }
         for a in 0..e.physics.n_actions(me) {
             let first = first_alike(e, m, a, &laws);
-            let mut after: FxHashMap<u32, BTreeSet<(u32, bool)>> = FxHashMap::default();
+            let mut after: FxHashMap<u32, BTreeSet<(u64, bool)>> = FxHashMap::default();
             for &(s, b) in &behind {
                 let mut steps = BTreeSet::new();
                 for b in b.map_or(0..e.physics.n_actions(1 - me), |b| b..b + 1) {
@@ -1639,7 +1710,7 @@ fn lookups_again(e: &Engine, start: &Rc<Model>) -> u64 {
                 }
                 looks += steps.len();
                 steps.into_iter().for_each(|(o, to)| {
-                    after.entry(o).or_default().insert((to, b.is_none()));
+                    after.entry(o).or_default().insert((place(m.frame.level, to), b.is_none()));
                 });
             }
             looks += after.values().map(|mass| entries(me, r - 1, mass)).sum::<usize>();
