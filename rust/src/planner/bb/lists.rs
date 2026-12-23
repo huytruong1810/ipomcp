@@ -249,9 +249,6 @@ impl Move {
         let behind = &self.terms[after.terms.range()];
         weights.clear();
         weights.extend(behind.iter().map(|x| bases[x.0 as usize] * self.factors[x.1 as usize].0));
-        terms.clear();
-        terms.extend(weights.iter().zip(behind).map(|(w, x)| w * self.factors[x.1 as usize].1));
-        let probability = sum(terms);
         let scale = weights.iter().copied().fold(0.0, max);
         terms.clear();
         terms.extend(weights.iter().zip(behind).map(|(w, x)| w / scale * self.factors[x.1 as usize].1));
@@ -264,7 +261,7 @@ impl Move {
         let total = sum(totals);
         atoms.clear();
         atoms.extend(states.iter().zip(totals.iter()).map(|(&state, x)| Atom { state, other: 0, mass: x / total }));
-        (scale.is_finite() && atoms.iter().all(|x| x.mass > 0.0)).then_some(probability)
+        (scale.is_finite() && atoms.iter().all(|x| x.mass > 0.0)).then_some(total * scale)
     }
 }
 

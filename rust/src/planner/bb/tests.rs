@@ -130,9 +130,9 @@ impl Engine {
 
     /// The probability of an observation, the belief after it, and the list of states of that belief.
     pub(super) fn follows(&mut self, x: &mut Scratch, o: u32, (next, p, atoms): (Id, f64, &[Atom])) {
-        x.belief(o, false).unwrap();
-        let right = x.probability(o);
+        let right = x.belief(o, false).unwrap();
         assert!(p.to_bits() == right.to_bits() && atoms.len() == x.atoms.len(), "another probability, or other states behind an observation");
+        assert!((p - x.probability(o)).abs() <= 1e-14 * p, "the masses of a belief do not add up to the probability of its observation");
         assert!(atoms.iter().zip(&x.atoms).all(|(x, y)| (x.state, x.other, x.mass.to_bits()) == (y.state, y.other, y.mass.to_bits())), "another belief than that of the atoms");
         self.compare(next.level, next.k, x, o, false);
         let mind = self.mind(next);
@@ -1800,9 +1800,13 @@ fn count_again(e: &mut Engine, start: &Rc<Model>) -> u64 {
         asked.extend(first.keys().map(|x| x.0).filter(|cid| pooled(cid)));
     }
     assert_eq!(asked, e.paired(), "beliefs whose masses were added up");
-    // With a whole opening above level 1 the probability of every observation, from the same transitions as those of `outlooks`.
+    // With a whole opening one for the probability of every observation; or, if it is added up apart above level 1, the same transitions as in `outlooks`.
     let deep = |cid: &u32| models[cid].frame.level > 1;
-    let after = opened.keys().filter(|x| deep(&x.0) && !e.rules.enumerate).map(|(cid, a)| sum(cid, *a, false, &|to, j, me, _| seen((*cid, *a), to, j, me).len())).sum::<u64>();
+    let after = opened.iter().map(|((cid, a), after)| match deep(cid) && !e.rules.enumerate && !e.rules.read_off {
+        true => sum(cid, *a, false, &|to, j, me, _| seen((*cid, *a), to, j, me).len()),
+        false => after.len() as u64,
+    });
+    let after = after.sum::<u64>();
     // For the first bounds of a history above level 1 the masses that lie at the same physical state, those of the other agent's action apart if the
     // tables begin after the first step.
     let at_state = |cid: &u32| -> u64 {

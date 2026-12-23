@@ -20,8 +20,8 @@
 //!   vectors serve all of them, the last step from vectors; `-last0`, `-last2`, `-last3` in the same way.
 //! - `NAME-plain`: the same where what several products or beliefs above level 1 have in common is worked out again for each: observations of the other
 //!   agent that lead it to one model, the masses of physical state and other agent's action, own observations that tell the same, and physical states
-//!   that lead on in the same way (`Rules::together`, `pooled`, `alike`, `places`); and where a mass is multiplied by its reward even if that is zero
-//!   (`Rules::paying`).
+//!   that lead on in the same way (`Rules::together`, `pooled`, `alike`, `places`); where a mass is multiplied by its reward even if that is zero
+//!   (`Rules::paying`); and where the probability of an observation is added up beside the belief whose masses add up to it (`Rules::read_off`).
 //! - `s1` to `s5`, `planner`: the ladder, each step on top of the one before (`Rules::named`). The last is our planner with exact beliefs, as it was at
 //!   commit 90bdba5; `planner-timed` is the one of the timed program, which leaves out products that nothing asks for.
 //! - `exact`: the exact solver of `exact.rs` with its products counted.
@@ -116,6 +116,9 @@ pub struct Rules {
     /// A belief above level 1 holds one state for all physical states that lead on in the same way (`Side::first`), where it is given and where it moves
     /// on. Only with `merge`.
     places: bool,
+    /// Where the beliefs behind all observations of an action are formed at once, the probability of an observation is read off its belief: the masses add
+    /// up to it before they are divided. Else it is added up apart above level 1.
+    read_off: bool,
     /// Models of level 1 are solved by `level_one.rs`, this many of their last steps from vectors, else by the search here.
     last: Option<usize>,
     /// A habit that it had until commit 90bdba5: a new history gets the observation probabilities of all its actions. The timed program makes them for
@@ -128,7 +131,7 @@ impl Rules {
     /// same where what several products have in common is worked out again for each of them.
     pub fn named(method: &str) -> Option<Rules> {
         if let Some(name) = method.strip_suffix("-plain") {
-            return Rules::named(name).filter(|rules| rules.merge && !rules.enumerate).map(|rules| Rules { together: false, pooled: false, alike: false, paying: false, places: false, ..rules });
+            return Rules::named(name).filter(|rules| rules.merge && !rules.enumerate).map(|rules| Rules { together: false, pooled: false, alike: false, paying: false, places: false, read_off: false, ..rules });
         }
         if let Some((name, last)) = method.rsplit_once("-last") {
             let (last, rules) = ((0..4).find(|k| last == k.to_string())?, Rules::named(name)?);
@@ -157,6 +160,7 @@ impl Rules {
             alike: true,
             paying: true,
             places: true,
+            read_off: true,
             last: None,
             all_outlooks: false,
         };
@@ -1086,10 +1090,11 @@ impl Engine {
         let from = self.levels[level].afters.len();
         for k in 0..x.seen.len() {
             let seen = x.seen[k];
-            x.belief(seen, as_exact)?;
-            // At level 1 these are the products of the belief itself, and the exact solver adds up the belief's own.
-            self.count(level, OUTLOOK, if level > 1 && !as_exact { x.behind(seen) } else { 0 })?;
-            let p = if as_exact { x.whole(seen) } else { x.probability(seen) };
+            let whole = x.belief(seen, as_exact)?;
+            let apart = level > 1 && !as_exact && !self.rules.read_off;
+            self.count(level, OUTLOOK, if apart { x.behind(seen) } else { 1 })?;
+            // The exact solver adds the weights up once more, which gives the same but for rounding.
+            let p = if as_exact { x.whole(seen) } else if apart { x.probability(seen) } else { whole };
             let next = self.keep(level, &x, seen, as_exact);
             self.formed(Id { level, k: next }, kind);
             self.levels[level].afters.push(After { seen, next, p });
@@ -1104,6 +1109,7 @@ impl Engine {
     fn open_listed(&mut self, m: Id, a: usize, kind: usize, laid: &Move) -> Result<Run, Error> {
         let level = m.level;
         self.count(level, kind, laid.products)?;
+        self.count(level, OUTLOOK, laid.afters.len() as u64)?;
         let mut room = std::mem::take(&mut self.room);
         laid.weigh(&self.mind(m).atoms, self.at_random(), &mut room);
         #[cfg(test)]
@@ -1124,8 +1130,7 @@ impl Engine {
                 let mut x = std::mem::take(&mut self.scratch[level]);
                 self.pour(&mut x, m, a, None)?;
                 x.split(&self.steps[self.agent(m)].seen, self.levels[level].observations);
-                x.belief(after.seen, false)?;
-                let p = x.probability(after.seen);
+                let p = x.belief(after.seen, false)?;
                 let next = self.keep(level, &x, after.seen, false);
                 self.scratch[level] = x;
                 (next, p)

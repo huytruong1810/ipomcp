@@ -678,8 +678,9 @@ impl Scratch {
         from.zip(&self.layout.ends).map(|(from, to)| (to - from) as u64).filter(|&n| n > 1).sum()
     }
 
-    /// Makes the belief after `o` in `atoms` (`belief::from_groups`). `as_exact`: the likelihood is the last factor, as in the exact solver.
-    pub fn belief(&mut self, o: u32, as_exact: bool) -> Result<(), Error> {
+    /// Makes the belief after `o` in `atoms` (`belief::from_groups`) and gives what its weights add up to, the probability of `o`. `as_exact`: the
+    /// likelihood is the last factor, as in the exact solver.
+    pub fn belief(&mut self, o: u32, as_exact: bool) -> Result<f64, Error> {
         let Scratch { index, parts, units, behind, layout, terms, totals, atoms, .. } = self;
         let behind = &behind[o as usize];
         let whole = behind.len() == units.len();
@@ -725,7 +726,7 @@ impl Scratch {
                 return Err(Error::Other("FloatingPointError: Positive belief mass underflowed during normalization".into()));
             }
         }
-        Ok(())
+        Ok(total * scale)
     }
 
     /// The weights behind `o` one by one: next state, next model, weight.
