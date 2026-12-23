@@ -38,8 +38,20 @@ pub struct Prior {
 const WRITTEN: usize = 200;
 
 impl Prior {
-    /// `poisson-MEAN`, `geometric-FACTOR`, `heavy` (1 / (k + 1)^2), `only-LEVEL`.
+    /// `poisson-MEAN`, `geometric-FACTOR`, `heavy` (1 / (k + 1)^2), `only-LEVEL`; and any of these with `-to-LEVEL`: cut behind this level, the weights
+    /// of the others scaled to 1.
     pub fn named(name: &str) -> Result<Prior, String> {
+        if let Some((whole, last)) = name.rsplit_once("-to-") {
+            let last: usize = last.parse().ok().filter(|&k| k < WRITTEN).ok_or_else(|| format!("no level in {name:?}"))?;
+            let whole = Prior::named(whole)?;
+            let sum = fsum(whole.weights[..=last].iter().copied());
+            if sum <= 0.0 {
+                return Err(format!("nothing is left of {name:?}"));
+            }
+            let weights: Vec<f64> = (0..WRITTEN).map(|k| if k <= last { whole.weights[k] / sum } else { 0.0 }).collect();
+            let from = (0..=WRITTEN).map(|k| fsum(weights[k..].iter().copied())).collect();
+            return Ok(Prior { name: name.into(), weights, from });
+        }
         let number = |text: &str| text.parse::<f64>().map_err(|_| format!("no number in {name:?}"));
         let weights: Vec<f64> = if let Some(mean) = name.strip_prefix("poisson-") {
             let mean = number(mean)?;
@@ -781,7 +793,7 @@ pub mod problems {
         ("tiger-joint-v1", 2, 0, 0..6),
         ("tiger-joint-v2", 3, 0, 0..2),
         ("tiger-joint-v3", 2, 1, 0..6),
-        ("tiger-joint-v4", 2, 3, 0..6),
+        ("tiger-joint-v4", 2, 2, 0..6),
         ("uav-v1", 2, 0, 0..3),
         ("uav-v2", 2, 1, 0..3),
         ("pe-r2-v1", 2, 0, 0..4),

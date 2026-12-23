@@ -212,14 +212,14 @@ mod tests {
 
     /// By kind: level 0, the first levels that were not opened, drawn policies, minds that plan and take agent i for a drawn policy. Only the last two and real
     /// levels are something that a mind above level 0 can do.
-    fn fillings(form: Form, deeper: std::ops::RangeInclusive<usize>, drawn: u64) -> Vec<(usize, Filling)> {
+    fn fillings(form: Form, deeper: std::ops::RangeInclusive<usize>, drawn: u64, replies: u64) -> Vec<(usize, Filling)> {
         let mut out = Vec::new();
         if form != Form::Planner {
             out.push((0, Filling::Level(0)));
             out.extend((0..drawn).map(|k| (2, Filling::Drawn(k))));
         }
         out.extend(deeper.map(|level| (1, Filling::Level(level))));
-        out.extend((0..if form == Form::Planner { drawn } else { drawn / 5 }).map(|k| (3, Filling::Reply(k))));
+        out.extend((0..if form == Form::Planner { replies } else { replies / 5 }).map(|k| (3, Filling::Reply(k))));
         out
     }
 
@@ -253,7 +253,9 @@ mod tests {
                     let mut judge = Judge::new(&problem);
                     let next = |view: u32| Some(claims.next.iter().find(|x| x.0 == view).map_or(0, |x| x.1));
                     let mut found = [false; 4];
-                    for (kind, filling) in fillings(way.form, deepest..=last.min(deepest + 1), drawn) {
+                    // On tiger agent i has 18 different steps, and what a mind holds of a drawn policy grows as many times with each.
+                    let replies = if domain.starts_with("tiger") && steps > 1 { drawn / 10 } else { drawn };
+                    for (kind, filling) in fillings(way.form, deepest..=last.min(deepest + 1), drawn, replies) {
                         let q = judge.filled(prior, &next, &filling).unwrap();
                         if let Some(text) = wrong(&claims, &q) {
                             if !found.contains(&true) {
