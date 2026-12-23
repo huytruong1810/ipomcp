@@ -1,5 +1,5 @@
 //! `ipomcp search FILE ... --method NAME[,NAME ...] --known LIST [--limit PRODUCTS] [--memory KIB] [--out FILE] [--trace] [--again]
-//! [--clock]`: one JSON line for each problem file and method, with values and counts. `ipomcp search --make ...` writes problem files (`made.rs`).
+//! [--from-start] [--clock]`: one JSON line for each problem file and method, with values and counts. `ipomcp search --make ...` writes problem files (`made.rs`).
 //!
 //! - `rows`: products of nested beliefs (openings and updates). `lookups`: products of a mass at one physical state with one entry of a table.
 //!   `table_making`: products behind the tables over physical states. `--limit` holds for all three together; a run that reaches it, or the limit of
@@ -13,6 +13,9 @@
 //! - `--again`: after the decision everything is forgotten but what follows from the physics alone, that is its laws, their layouts for lists of
 //!   states (`lists.rs`) and the tables over physical states, and it is made once more, as a later decision would be. It has to come out the same,
 //!   with no product for tables. Its row stands under `again`.
+//! - `--from-start`: the row counts everything that agent i has worked out since the start of the game: its own updates by the method itself, with the
+//!   models of the other agent behind them, and the decision on top of them, the tables made once. The exact replay before is for the check of the
+//!   belief alone and is not counted, as always.
 //! - `--clock`: `cpu_seconds`, the processor time from the first step of the decision to the action that it takes, the making of the tables over
 //!   physical states included; the later decision has a clock of its own. Without the flag no clock is read.
 
@@ -41,8 +44,12 @@ pub fn main(argv: &[String]) -> Result<(), String> {
         memory: args.int("memory", i64::MAX) as u64,
         trace: args.has("trace"),
         again: args.has("again"),
+        from_start: args.has("from-start"),
         clock: args.has("clock"),
     };
+    if how.from_start && how.again {
+        return Err("--from-start and --again exclude each other: a later decision has no start".into());
+    }
     let mut methods = Vec::new();
     for name in args.str_or("method", "bb").split(',') {
         methods.push((name, Rules::named(name).ok_or_else(|| format!("unknown method {name:?}"))?));
@@ -69,6 +76,7 @@ pub(super) struct How {
     pub memory: u64,
     pub trace: bool,
     pub again: bool,
+    pub from_start: bool,
     pub clock: bool,
 }
 
@@ -112,6 +120,9 @@ pub(super) fn decision(problem: &Problem, method: &str, rules: Rules, how: How, 
     row.insert("support".into(), J::from(belief.mass.len()));
     row.insert("models".into(), J::from(belief.mass.iter().map(|x| x.1.cid).collect::<FxHashSet<u32>>().len()));
     row.insert("replay".into(), replay(&mut engine));
+    if how.from_start {
+        row.insert("from_start".into(), J::Bool(true));
+    }
     let first = outcome(&mut engine, problem, &model, how)?;
     if how.again && first["proven"] == true {
         engine.restart(Forget::Beliefs);
@@ -138,7 +149,11 @@ fn replay(engine: &mut Engine) -> J {
 fn outcome(engine: &mut Engine, problem: &Problem, model: &Rc<Model>, how: How) -> Result<Map<String, J>, String> {
     let (mut row, mut lines) = (Map::new(), Vec::new());
     let started = how.clock.then(cpu_seconds);
-    let (end, q, rounds) = engine.decide(model, how.trace.then_some(&mut lines));
+    let (end, q, rounds) = if how.from_start {
+        engine.decide_since(&build(&problem.physics, problem.level), &problem.history, how.trace.then_some(&mut lines))
+    } else {
+        engine.decide(model, how.trace.then_some(&mut lines))
+    };
     let taken = (!q.is_empty()).then(|| leader(&q));
     let seconds = started.map(|started| cpu_seconds() - started);
     let name = |a: usize| problem.physics.action_name(0, a).to_string();

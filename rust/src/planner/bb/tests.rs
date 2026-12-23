@@ -1294,6 +1294,43 @@ fn observations_that_lead_to_the_same_model_are_one() {
     assert!(saved["tiger"] > 1000 && saved["uav"] > 1000 && steps[0] > 4 * steps[1] && exact[0] > 4 * exact[1]);
 }
 
+/// A decision with everything since the start of the game is the one at the belief behind the history; i's own updates are counted with it, and no table
+/// is made twice.
+#[test]
+fn decisions_since_the_start_of_the_game() {
+    let mut searches = [0; 2];
+    for (name, level, horizon, steps) in [("tiger-joint-v1", 2, 3, 3), ("tiger-joint-v3", 3, 2, 1), ("uav-v2", 2, 3, 2), ("uav-v1", 3, 2, 1), ("pe-r5-v1", 2, 4, 3)] {
+        let physics = variants::physics(name).unwrap();
+        for case in cases(name, &physics, level, horizon, steps, 2) {
+            for method in ["bb", "bb-early", "hsvi", "hsvi-early", "s3-early", "exact", "hsvi-early-plain", "bb-early-last1", "hsvi-early-last2", "s3-early-last1"] {
+                let what = format!("{} {method}", case.name);
+                let ((mut alone, m), (mut since, _)) = (engine(&case, method), engine(&case, method));
+                let start = build(&physics, level);
+                let ((end, x, rounds), (other, y, its_rounds)) = (alone.decide(&m, None), since.decide_since(&start, &case.history, None));
+                assert!(end.is_ok() && other.is_ok());
+                agree(&x, &y, &what);
+                if since.one.is_none() {
+                    assert_eq!(count_again(&since, &start), since.spent, "{what}: products");
+                }
+                let near = x.iter().zip(&y).all(|(x, y)| (x.0 - y.0).abs() < 1e-9 && (x.1 - y.1).abs() < 1e-9);
+                let same = near && rounds == its_rounds;
+                searches[!same as usize] += 1;
+                if same {
+                    assert!(since.spent > alone.spent && since.table_making() >= alone.table_making(), "{what}: less than the decision alone");
+                    assert!(since.work[level].beliefs >= alone.work[level].beliefs + steps as u64, "{what}: i's own updates");
+                }
+                // With no history it is the decision alone.
+                let (mut again, m) = engine(&case, method);
+                let (_, z, _) = again.decide_since(&m, &[], None);
+                assert!(x == z && again.spent == alone.spent && again.table_making() == alone.table_making());
+            }
+        }
+        belief::reset();
+    }
+    println!("decisions with the same search as at the belief alone, with another {searches:?}");
+    assert!(searches[0] > 2 * searches[1]);
+}
+
 /// Two searches of one decision: the bounds of every action overlap, and the action that one takes may be best by the bounds of the other.
 fn agree(x: &[(f64, f64)], y: &[(f64, f64)], what: &str) {
     assert!(x.iter().zip(y).all(|(x, y)| max(x.0, y.0) <= min(x.1, y.1) + 1e-9), "{what}: {x:?} and {y:?} exclude each other");

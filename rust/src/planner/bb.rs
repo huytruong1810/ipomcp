@@ -1802,14 +1802,18 @@ impl Engine {
     /// i's model after its history, with every belief as the exact filter gives it.
     fn replay(&mut self, start: &Rc<Model>, history: &[(usize, u32)]) -> Result<Rc<Model>, Error> {
         let merge = std::mem::replace(&mut self.rules.merge, false);
-        let end = self.enter(start, &mut FxHashMap::default()).and_then(|(start, _)| {
-            history.iter().try_fold(start, |m, &(a, o)| {
-                let o = self.steps[self.agent(m)].place(o).expect("an observation of the agent");
-                Ok(Id { level: m.level, k: self.successor(m, a, o, HISTORY)? })
-            })
-        });
+        let end = self.after(start, history);
         self.rules.merge = merge;
         Ok(self.model(end?, &mut FxHashMap::default()))
+    }
+
+    /// The model behind the given one after own actions and observations while the episode goes on.
+    fn after(&mut self, start: &Rc<Model>, history: &[(usize, u32)]) -> Result<Id, Error> {
+        let (start, _) = self.enter(start, &mut FxHashMap::default())?;
+        history.iter().try_fold(start, |m, &(a, o)| {
+            let o = self.steps[self.agent(m)].place(o).expect("an observation of the agent");
+            Ok(Id { level: m.level, k: self.successor(m, a, o, HISTORY)? })
+        })
     }
 
     /// The model as an object of `belief.rs`. Its content numbers are its own, apart from those that count up there.
@@ -1890,10 +1894,15 @@ impl Engine {
     }
 
     /// i's decision at `m`; `trace` gets a line for the first bounds and one after every round. `Err(Budget)` is a run that reached the limit.
-    fn decide(&mut self, m: &Rc<Model>, mut trace: Option<&mut Vec<J>>) -> (Result<(), Error>, Vec<(f64, f64)>, u64) {
+    fn decide(&mut self, m: &Rc<Model>, trace: Option<&mut Vec<J>>) -> (Result<(), Error>, Vec<(f64, f64)>, u64) {
+        self.decide_since(m, &[], trace)
+    }
+
+    /// i's decision after its actions and observations since `start`: its own updates are part of the work, and nothing of them is made again.
+    fn decide_since(&mut self, start: &Rc<Model>, history: &[(usize, u32)], mut trace: Option<&mut Vec<J>>) -> (Result<(), Error>, Vec<(f64, f64)>, u64) {
         let n = self.plans[0].n;
-        let m = match self.enter(m, &mut FxHashMap::default()) {
-            Ok((m, _)) => m,
+        let m = match self.after(start, history) {
+            Ok(m) => m,
             Err(e) => return (Err(e), vec![], 0),
         };
         if self.rules.enumerate {
