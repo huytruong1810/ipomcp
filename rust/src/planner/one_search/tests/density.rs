@@ -214,8 +214,11 @@ fn follow(minds: &mut Minds, others: &mut Others, problem: &Problem, rng: &mut P
         }
         let total: f64 = row.iter().map(|x| x.1).sum();
         let mut left: FxHashMap<u32, f64> = FxHashMap::default();
-        row.iter().for_each(|&(s, w)| *left.entry(s).or_default() += w / total);
-        model.belief.as_ref().unwrap().mass.iter().for_each(|x| *left.entry(x.0).or_default() -= x.2);
+        // States that lead on alike are one in the cells (Pursuit-Evasion), but not in the model.
+        let side = &mut minds.side[1];
+        let mut one = |s: u32| side.onto(s);
+        row.iter().for_each(|&(s, w)| *left.entry(one(s)).or_default() += w / total);
+        model.belief.as_ref().unwrap().mass.iter().for_each(|x| *left.entry(one(x.0)).or_default() -= x.2);
         if left.values().any(|d| d.abs() > 1e-9) {
             return Err(format!("item {item}: the cell gives the model at {place:?} another belief, by {left:?}"));
         }
@@ -546,7 +549,7 @@ fn densities_where_two_actions_are_equally_good() {
 
 #[test]
 fn densities_between_aims() {
-    run_densities(&["tiger-joint-v1+own+friend 2 2 1 0-1", "uav-v4+own,post00x10+own,post22x10 2 2 1 0-1", "rc-cap4-v2+own,post0x10+own,post7x10 2 4 1 0-1", "rc-cap4-v1+own+post0x10+post7x10 3 3 1 0-0"]);
+    run_densities(&["tiger-joint-v1+own+friend 2 2 1 0-1", "uav-v4+own,post00x10+own,post22x10 2 2 1 0-1", "rc-cap4-v2+own,post0x10+own,post7x10 2 4 1 0-1", "rc-cap4-v1+own+post0x10+post7x10 3 3 1 0-0", "pe-r5-v1-exits+fear,cost,exit56x200+fear,cost,exit59x200 2 3 1 0-0"]);
 }
 
 #[test]

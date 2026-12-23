@@ -539,7 +539,7 @@ impl Side {
     }
 
     /// The state that stands for a next state. One that is looked at for the first time counts one.
-    fn onto(&mut self, state: u32) -> u32 {
+    pub fn onto(&mut self, state: u32) -> u32 {
         let Some(alike) = &self.alike else { return state };
         let (first, new) = alike.first(state);
         self.made += new as u64;
