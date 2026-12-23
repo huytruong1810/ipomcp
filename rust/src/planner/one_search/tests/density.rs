@@ -8,12 +8,14 @@
 //!   density: every round is held against them.
 //! - Where a part of the belief goes to an agent of which nothing is known, this agent is in truth one of several: every round has to be right for
 //!   each of them.
+//! - Single models in the place of the density go to the exact solver as they are.
 //!
-//! `DENSITY_CHECK="DOMAIN CORNERS HORIZON STEPS SEEDS [UNKNOWN];..."` (SEEDS as FIRST-LAST) runs other problems with `cargo test ... more_densities`.
+//! `DENSITY_CHECK="DOMAIN CORNERS HORIZON STEPS SEEDS [UNKNOWN [POINTS]];..."` (SEEDS as FIRST-LAST, POINTS as drawn:5, even:5, grid:4 or mean:1) runs
+//! other problems with `cargo test ... more_densities`.
 
 use super::super::aims::Aims;
 use super::super::cells::{vertex, Given, Simplex};
-use super::super::density::{anywhere, begin, config, decide, families, mixture, play, Family, Problem, LOSS};
+use super::super::density::{anywhere, begin, config, decide, families, mixture, play, Family, Points, Problem, LOSS};
 use super::*;
 
 /// The horizon-H problem of the other agent, solved exactly at single beliefs.
@@ -385,9 +387,9 @@ fn exact_values(problem: &Problem, pieces: &[Pieces], which: usize) -> Result<(V
 }
 
 /// The action that is proven; none if an unknown agent has too much of the belief for a proof.
-fn run(problem: &Problem, settle: bool, look: impl FnMut(&mut Minds, &Tree)) -> Result<(Minds, Option<usize>), String> {
+fn run(problem: &Problem, points: Option<Points>, settle: bool, look: impl FnMut(&mut Minds, &Tree)) -> Result<(Minds, Option<usize>), String> {
     let mut minds = Minds::new(&problem.physics, problem.horizon, GAMMA, config(settle));
-    let mut tree = begin(&mut minds, problem, None).map_err(|e| e.to_string())?;
+    let mut tree = begin(&mut minds, problem, points).map_err(|e| e.to_string())?;
     let end = decide(&mut minds, &mut tree, look);
     minds.check_corners(1).map_err(|e| format!("settled {settle}: {e}"))?;
     match end {
@@ -399,27 +401,36 @@ fn run(problem: &Problem, settle: bool, look: impl FnMut(&mut Minds, &Tree)) -> 
 }
 
 /// The checks of one problem: models followed through cells, and rounds held against the exact values.
-fn examine_density(problem: &Problem, seed: u64) -> Result<(u64, u64, u64), String> {
-    let mut others = Others::new(&problem.physics, problem.horizon);
-    let mut rng = PyRandom::from_text(&format!("follow/{seed}"));
+fn examine_density(problem: &Problem, points: Option<Points>, seed: u64) -> Result<(u64, u64, u64), String> {
     let (mut seen, mut rounds, mut proven) = (0, 0, 0);
-    for settle in [true, false] {
-        let (mut minds, _) = run(problem, settle, |_, _| {})?;
-        check_volumes(&minds)?;
-        for _ in 0..40 {
-            seen += follow(&mut minds, &mut others, problem, &mut rng)?;
+    let (pieces, left_open) = if let Some(points) = points {
+        let pieces = |(f, family): (usize, &Family)| -> Pieces {
+            let places = points.places(f, family.corners.len());
+            let part = 1.0 / places.len() as f64;
+            places.into_iter().map(|place| (place, part)).collect()
+        };
+        (problem.families.iter().enumerate().map(pieces).collect(), 0.0)
+    } else {
+        let mut others = Others::new(&problem.physics, problem.horizon);
+        let mut rng = PyRandom::from_text(&format!("follow/{seed}"));
+        for settle in [true, false] {
+            let (mut minds, _) = run(problem, None, settle, |_, _| {})?;
+            check_volumes(&minds)?;
+            for _ in 0..40 {
+                seen += follow(&mut minds, &mut others, problem, &mut rng)?;
+            }
         }
-    }
-    if problem.families[0].corners.len() > 3 {
-        return Ok((seen, rounds, proven));
-    }
-    let (pieces, left_open) = all_pieces(problem)?;
+        if problem.families[0].corners.len() > 3 {
+            return Ok((seen, rounds, proven));
+        }
+        all_pieces(problem)?
+    };
     let truths = (0..if problem.unknown > 0.0 { 4 } else { 1 }).map(|which| exact_values(problem, &pieces, which)).collect::<Result<Vec<_>, _>>()?;
     let pieces: usize = pieces.iter().map(|p| p.len()).sum();
     for settle in [true, false] {
         let mut wrong = None;
         let largest = Minds::new(&problem.physics, problem.horizon, GAMMA, config(settle)).largest[0];
-        let (_, chosen) = run(problem, settle, |minds, tree| {
+        let (_, chosen) = run(problem, points, settle, |minds, tree| {
             // What the search keeps from round to round is what a new start finds.
             if wrong.is_none() {
                 wrong = minds.check_kept(tree).err().map(|e| format!("settled {settle}: {e}"));
@@ -467,7 +478,7 @@ fn examine_density(problem: &Problem, seed: u64) -> Result<(u64, u64, u64), Stri
     Ok((seen, rounds, proven))
 }
 
-/// Runs lines "DOMAIN CORNERS HORIZON STEPS FIRST-LAST [UNKNOWN]" and panics at the end if anything was wrong.
+/// Runs lines "DOMAIN CORNERS HORIZON STEPS FIRST-LAST [UNKNOWN [POINTS]]" and panics at the end if anything was wrong.
 fn run_densities(lines: &[&str]) {
     let lines: Vec<String> = lines.iter().map(|x| x.to_string()).collect();
     let all = move || {
@@ -476,13 +487,23 @@ fn run_densities(lines: &[&str]) {
             let words: Vec<&str> = line.split_whitespace().collect();
             let number = |k: usize| words[k].parse::<usize>().unwrap();
             let (first, last) = words[4].split_once('-').unwrap();
+            let points = words.get(6).map(|x| {
+                let (kind, count) = x.split_once(':').unwrap();
+                let count = count.parse().unwrap();
+                match kind {
+                    "drawn" => Points::Drawn(count, 0),
+                    "even" => Points::Even(count, 0),
+                    "grid" => Points::Grid(count),
+                    _ => Points::Mean,
+                }
+            });
             let (mut here, mut seen, mut rounds, mut proven) = (0, 0, 0, 0);
             for seed in first.parse::<u64>().unwrap()..=last.parse::<u64>().unwrap() {
                 belief::reset();
                 let Some(mut problem) = problem_of(words[0], number(1), number(2), number(3), seed) else { continue };
                 problem.unknown = words.get(5).map_or(0.0, |x| x.parse().unwrap());
                 here += 1;
-                match examine_density(&problem, seed) {
+                match examine_density(&problem, points, seed) {
                     Ok((s, r, p)) => (seen, rounds, proven) = (seen + s, rounds + r, proven + p),
                     Err(text) => wrong.push(format!("{line}, seed {seed}: {text}")),
                 }
@@ -524,6 +545,21 @@ fn an_unknown_agent_beside_a_density() {
         "tiger-joint-v1+gain+fear 2 2 1 0-1 0.1",
         "uav-v4+own,post00x10+own,post22x10 2 2 0 0-0 0.05",
         "uav-v4+own,post00x10+own,post22x10 2 2 1 0-1 0.05",
+    ]);
+}
+
+#[test]
+fn single_models_in_the_place_of_a_density() {
+    run_densities(&[
+        "small 2 2 1 0-60 0 drawn:6",
+        "small 3 2 1 0-10 0 grid:3",
+        "blind 2 2 1 0-30 0 drawn:5",
+        "tiger-joint-v1 2 3 0 0-3 0 drawn:8",
+        "tiger-joint-v3 2 3 2 0-3 0 even:7",
+        "uav-v1 2 2 1 0-1 0 grid:4",
+        "tiger-joint-v1 2 3 1 0-3 0.05 drawn:4",
+        "uav-v4+own,post00x10+own,post22x10 2 2 1 0-1 0 grid:5",
+        "tiger-joint-v1+gain+fear 2 2 1 0-1 0 mean:1",
     ]);
 }
 

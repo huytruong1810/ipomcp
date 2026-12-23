@@ -308,6 +308,22 @@ pub enum Points {
     Mean,
 }
 
+impl Points {
+    /// Where the models of family `f` with `k` corners lie.
+    pub fn places(self, f: usize, k: usize) -> Vec<Vec<f64>> {
+        let rng = |count, draw| PyRandom::from_text(&format!("points/{f}/{count}{}", if draw == 0 { String::new() } else { format!("/{draw}") }));
+        match self {
+            Points::Drawn(count, draw) => {
+                let mut rng = rng(count, draw);
+                (0..count).map(|_| anywhere(&mut rng, k)).collect()
+            }
+            Points::Even(count, draw) => evenly(&mut rng(count, draw), k, count),
+            Points::Grid(steps) => grid(k, steps),
+            Points::Mean => vec![vec![1.0 / k as f64; k]],
+        }
+    }
+}
+
 /// The item of all models of a family.
 fn whole(minds: &mut Minds, family: &Family) -> Result<u32, Error> {
     let (n, k) = (minds.side[1].n, family.corners.len());
@@ -326,19 +342,9 @@ fn anybody(minds: &mut Minds, agent: usize) -> u32 {
 pub fn begin(minds: &mut Minds, problem: &Problem, points: Option<Points>) -> Result<Tree, Error> {
     let mut atoms: Vec<Atom> = Vec::new();
     for (f, family) in problem.families.iter().enumerate() {
-        let k = family.corners.len();
         match points {
             Some(points) => {
-                let rng = |count, draw| PyRandom::from_text(&format!("points/{f}/{count}{}", if draw == 0 { String::new() } else { format!("/{draw}") }));
-                let places = match points {
-                    Points::Drawn(count, draw) => {
-                        let mut rng = rng(count, draw);
-                        (0..count).map(|_| anywhere(&mut rng, k)).collect()
-                    }
-                    Points::Even(count, draw) => evenly(&mut rng(count, draw), k, count),
-                    Points::Grid(steps) => grid(k, steps),
-                    Points::Mean => vec![vec![1.0 / k as f64; k]],
-                };
+                let places = points.places(f, family.corners.len());
                 for x in &places {
                     let item = minds.point_item(1, mixture(&family.corners, x));
                     atoms.extend(family.prior.iter().map(|&(s, w)| (s, item, w / places.len() as f64)));
