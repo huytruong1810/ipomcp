@@ -272,3 +272,34 @@ impl Minds {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::exact::build;
+    use crate::planner::{one_search::Config, variants};
+
+    /// Two ways that bring the same lead to one history. They part when they bring other mass, also if it is as much, and lead to one again as soon
+    /// as the same has come by both.
+    #[test]
+    fn ways_part_and_meet_again() {
+        let physics = variants::physics("tiger-joint").unwrap();
+        let mut minds = Minds::new(&physics, 3, 0.9, Config::default());
+        let mut t = minds.root_of(&build(&physics, 2)).unwrap();
+        let item = t.nodes[0].entries[0].item;
+        // By the second way three times as much of everything. (The masses by state of the first one, those of the second one before that, one history?)
+        let steps = [([1.0, 0.0], [1.0, 0.0], true), ([0.5, 0.25], [0.25, 0.5], false), ([0.0, 0.25], [0.25, 0.0], true), ([0.25, 0.25], [0.25, 0.25], true)];
+        let mut histories = Vec::new();
+        for (first, second, one) in steps {
+            let atoms = |mass: [f64; 2], by: f64| (0..2).filter(|&s| mass[s as usize] > 0.0).map(|s| (s, item, by * mass[s as usize])).collect::<Vec<Atom>>();
+            minds.deliver(&mut t, 0, 0, vec![(0, atoms(first, 1.0)), (1, atoms(second, 3.0))]).unwrap();
+            let kids = &t.nodes[0].acts[0].kids;
+            assert_eq!((kids.len(), kids[0].1 == kids[1].1), (2, one), "after {first:?} and {second:?}");
+            assert!((kids[1].2 / kids[0].2 - 3.0).abs() < 1e-12, "the factors {} and {}", kids[0].2, kids[1].2);
+            let there: usize = t.nodes[1..].iter().filter(|node| !node.entries.is_empty()).count();
+            assert_eq!(there, if one { 1 } else { 2 }, "histories with mass after {first:?} and {second:?}");
+            histories.push(kids[0].1);
+        }
+        assert_eq!(histories[2], histories[3], "a history that the same goes on to");
+    }
+}
