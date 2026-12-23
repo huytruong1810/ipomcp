@@ -20,6 +20,7 @@ mod aims;
 mod cells;
 mod command;
 pub mod density;
+mod exits;
 mod floor;
 mod proof;
 mod replay;

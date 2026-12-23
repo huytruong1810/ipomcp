@@ -3,6 +3,9 @@
 //! `DOMAIN+AIM+AIM...` is the domain in which j's reward is the sum of what these aims pay, each times its weight. j knows its weights, they
 //! never change, and nothing that anybody sees depends on them. An aim is one of these, or the sum of several (`own,post7x10`):
 //! - `own`: what the domain pays;
+//! - `gain`, `fear`, `cost`: the three parts of it, what it pays where that is more than nothing, where it is the least that it ever pays, and
+//!   everywhere else; with a number behind (`cost20`) so many times as much. In Pursuit-Evasion: to arrive, to be seen, and a step more;
+//! - `exit<place>x<pay>`: so much where the domain pays more than nothing and j stands at this place, for games with several exits (`exits.rs`);
 //! - `post<place>x<pay>`: so much for each step after which j stands at this place (`post7x10`; in the UAV game row and column, `post02x10`);
 //! - `rest<pay>`: so much less for each step that takes j to another place;
 //! - `friend` and `foe`: what i gets, and its loss.
@@ -25,6 +28,10 @@ use crate::pyval::{s, V};
 
 enum Part {
     Own,
+    Gain(f64),
+    Fear(f64),
+    Cost(f64),
+    Exit(String, f64),
     Post(String, f64),
     Rest(f64),
     /// What i gets, times this.
@@ -43,13 +50,17 @@ pub struct Aims {
 /// The physics of a problem file: a variant of a domain, or one with several aims.
 pub fn physics(name: &str) -> Result<Rc<dyn Physics>, String> {
     let mut parts = name.split('+');
-    let inner = super::super::variants::physics(parts.next().unwrap())?;
+    let domain = parts.next().unwrap();
+    let inner = match domain.strip_suffix("-exits") {
+        Some(domain) => super::exits::physics(domain)?,
+        None => super::super::variants::physics(domain)?,
+    };
     let aim = |text: &str| text.split(',').map(part).collect::<Result<Vec<Part>, String>>();
     let aims = parts.map(|text| Ok((text.to_string(), aim(text)?))).collect::<Result<Vec<_>, String>>()?;
     if aims.is_empty() {
         return Ok(inner);
     }
-    if aims.iter().flat_map(|x| &x.1).any(|x| matches!(x, Part::Rest(_) | Part::Post(..))) && stands(&inner.state_value(inner.initial()[0].0)).is_none() {
+    if aims.iter().flat_map(|x| &x.1).any(|x| matches!(x, Part::Rest(_) | Part::Post(..) | Part::Exit(..))) && stands(&inner.state_value(inner.initial()[0].0)).is_none() {
         return Err(format!("{name}: j has no place"));
     }
     let end = |x: &String| format!("{x}, {name:?}");
@@ -64,14 +75,23 @@ fn part(text: &str) -> Result<Part, String> {
         "own" => Part::Own,
         "friend" => Part::Of(1.0),
         "foe" => Part::Of(-1.0),
-        _ => match (text.strip_prefix("post"), text.strip_prefix("rest")) {
-            (Some(rest), _) => {
-                let (place, pay) = rest.split_once('x').ok_or_else(bad)?;
+        _ => {
+            let times = |name: &str| text.strip_prefix(name).map(|x| if x.is_empty() { Ok(1.0) } else { number(x) });
+            if let Some(x) = times("gain") {
+                Part::Gain(x?)
+            } else if let Some(x) = times("fear") {
+                Part::Fear(x?)
+            } else if let Some(x) = times("cost") {
+                Part::Cost(x?)
+            } else if let Some(pay) = text.strip_prefix("rest") {
+                Part::Rest(number(pay)?)
+            } else if let Some((place, pay)) = text.strip_prefix("exit").and_then(|x| x.split_once('x')) {
+                Part::Exit(place.into(), number(pay)?)
+            } else {
+                let (place, pay) = text.strip_prefix("post").and_then(|x| x.split_once('x')).ok_or_else(bad)?;
                 Part::Post(place.into(), number(pay)?)
             }
-            (_, Some(pay)) => Part::Rest(number(pay)?),
-            _ => return Err(bad()),
-        },
+        }
     })
 }
 
@@ -117,10 +137,15 @@ impl Aims {
 
     fn pays(&self, part: &Part, from: u32, next: &Trans) -> f64 {
         let place = |state: u32| stands(&self.inner.state_value(state));
+        let (own, least) = (next.r[1], self.inner.reward_bounds(1).0);
         match part {
-            Part::Own => next.r[1],
+            Part::Own => own,
+            Part::Gain(times) => if own > 0.0 { times * own } else { 0.0 },
+            Part::Fear(times) => if own <= 0.0 && own == least { times * own } else { 0.0 },
+            Part::Cost(times) => if own <= 0.0 && own != least { times * own } else { 0.0 },
             Part::Of(sign) => sign * next.r[0],
             Part::Rest(pay) => if place(from) == place(next.to) { 0.0 } else { -pay },
+            Part::Exit(at, pay) => if own > 0.0 && place(next.to).as_ref() == Some(at) { *pay } else { 0.0 },
             Part::Post(at, pay) => if place(next.to).as_ref() == Some(at) && !self.inner.terminal(next.to) { *pay } else { 0.0 },
         }
     }
@@ -161,12 +186,14 @@ impl Physics for Aims {
         }
         let of = |part: &Part| match part {
             Part::Own => self.inner.reward_bounds(1),
+            Part::Gain(times) => (0.0, times * max(self.inner.reward_bounds(1).1, 0.0)),
+            Part::Fear(times) | Part::Cost(times) => (times * min(self.inner.reward_bounds(1).0, 0.0), 0.0),
             Part::Of(sign) => {
                 let (low, high) = self.inner.reward_bounds(0);
                 (min(sign * low, sign * high), max(sign * low, sign * high))
             }
             Part::Rest(pay) => (min(-pay, 0.0), max(-pay, 0.0)),
-            Part::Post(_, pay) => (min(*pay, 0.0), max(*pay, 0.0)),
+            Part::Exit(_, pay) | Part::Post(_, pay) => (min(*pay, 0.0), max(*pay, 0.0)),
         };
         let aim = |parts: &[Part]| parts.iter().map(of).fold((0.0, 0.0), |x, y| (x.0 + y.0, x.1 + y.1));
         self.aims.iter().map(|x| aim(&x.1)).reduce(|x, y| (min(x.0, y.0), max(x.1, y.1))).expect("an aim")

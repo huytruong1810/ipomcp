@@ -5,11 +5,14 @@
 //!   the true one and those nearest to it, every mixture equally likely; in the tiger problem, of the two places of the tiger. The steps so
 //!   far are drawn: j is drawn from the density and acts optimally, i's actions are random among those that cannot end the episode. The first
 //!   N different histories in the order of the seeds are kept.
-//! - `ipomcp density FILE.json ... [--out FILE.jsonl]` decides them from the start of the game with models of the past left open.
-//!   An action is returned once its loss is proven to be at most 1e-6 of the largest return that i can have. `--settle`: the control, every cell is cut and solved until no part
-//!   above 1e-7 of the prior is open. `--points N`: the density is replaced by N single models for each of its parts, drawn anew for each of
-//!   the numbers `--draw FIRST-LAST`; `--even`: they lie evenly, all moved by one draw. `--grid M`: they are the points of a grid with M steps. `--limit N`: a decision is given up at N products. `--values`: how much worse the other actions are, up to `--width` (1e-4) of
-//!   the largest return.
+//! - `ipomcp density FILE.json ... [--out FILE.jsonl]` decides them from the start of the game with models of the past left open. An action is
+//!   returned once its loss is proven to be at most 1e-6 of the largest return that i can have. `--limit N`: a decision is given up at N products.
+//!   `--settle`: the control, every cell is cut and solved until no part above 1e-7 of the prior is open.
+//!   `--points N`: the density is replaced by N single models for each of its parts, drawn anew for each of the numbers `--draw FIRST-LAST`; with
+//!   `--even` they lie evenly, all moved by one draw. `--grid M`: they are the points of a grid with M steps between two corners. `--mean`: the one in
+//!   the middle takes the place of all.
+//!   `--values`: how much worse the other actions are, up to `--width` (1e-4) of the largest return. `--map`: what is known about the first
+//!   actions of the other agent, to be drawn.
 //!
 //! "Solved" counts the beliefs at which the other agent's problem was solved, for every first action. No clock is read.
 
@@ -296,11 +299,19 @@ pub enum Points {
     Even(usize, usize),
     /// Those of a grid with so many steps from corner to corner.
     Grid(usize),
+    /// The one in the middle.
+    Mean,
+}
+
+/// The item of all models of a family.
+fn whole(minds: &mut Minds, family: &Family) -> Result<u32, Error> {
+    let (n, k) = (minds.side[1].n, family.corners.len());
+    let given: Given = family.corners.iter().map(|belief| (minds.floor[1].model(belief.clone(), n), 1.0)).collect();
+    minds.region(1, given, vec![((0..k).map(|c| vertex(k, c)).collect(), 1.0)])
 }
 
 /// The search for this problem, before its first round.
 pub fn begin(minds: &mut Minds, problem: &Problem, points: Option<Points>) -> Result<Tree, Error> {
-    let n = minds.side[1].n;
     let mut atoms: Vec<Atom> = Vec::new();
     for (f, family) in problem.families.iter().enumerate() {
         let k = family.corners.len();
@@ -314,6 +325,7 @@ pub fn begin(minds: &mut Minds, problem: &Problem, points: Option<Points>) -> Re
                     }
                     Points::Even(count, draw) => evenly(&mut rng(count, draw), k, count),
                     Points::Grid(steps) => grid(k, steps),
+                    Points::Mean => vec![vec![1.0 / k as f64; k]],
                 };
                 for x in &places {
                     let item = minds.point_item(1, mixture(&family.corners, x));
@@ -321,8 +333,7 @@ pub fn begin(minds: &mut Minds, problem: &Problem, points: Option<Points>) -> Re
                 }
             }
             None => {
-                let given: Given = family.corners.iter().map(|belief| (minds.floor[1].model(belief.clone(), n), 1.0)).collect();
-                let item = minds.region(1, given, vec![((0..k).map(|c| vertex(k, c)).collect(), 1.0)])?;
+                let item = whole(minds, family)?;
                 atoms.extend(family.prior.iter().map(|&(s, w)| (s, item, w)));
             }
         }
@@ -369,7 +380,7 @@ fn loss(minds: &Minds, t: &Tree, margin: &[f64], x: usize) -> f64 {
 /// One decision and its counts.
 fn row(problem: &Problem, args: &Args, draw: usize) -> Result<Map<String, J>, String> {
     let points = match (args.int("points", 0) as usize, args.int("grid", 0) as usize) {
-        (0, 0) => None,
+        (0, 0) => args.has("mean").then_some(Points::Mean),
         (0, steps) => Some(Points::Grid(steps)),
         (count, _) if args.has("even") => Some(Points::Even(count, draw)),
         (count, _) => Some(Points::Drawn(count, draw)),
@@ -417,6 +428,19 @@ fn row(problem: &Problem, args: &Args, draw: usize) -> Result<Map<String, J>, St
     // Every counter by itself, by level of the agent whose problem it is.
     let kinds = [("rows", c.rows), ("updates", c.updates), ("vectors", c.vectors), ("plans", c.plans), ("lookups", c.lookups), ("asked", c.asked), ("reads", c.reads), ("rounds", c.rounds)];
     out.insert("counted".into(), J::Object(kinds.iter().map(|(name, by_level)| (name.to_string(), J::from(by_level.to_vec()))).collect()));
+    if args.has("map") {
+        // By family: where it stands, and what is known about the first actions of the other agent over its mixtures.
+        let theirs = |set: u32| bits(set).map(|b| problem.physics.action_name(1, b)).collect::<Vec<_>>();
+        let mut maps = Vec::new();
+        for family in &problem.families {
+            let item = whole(&mut minds, family).map_err(|e| e.to_string())?;
+            let (simplices, solved) = minds.picture(item);
+            let simplices: Vec<J> = simplices.iter().map(|(done, set, corners)| json!([done, theirs(*set), corners.iter().map(|c| c.to_vec()).collect::<Vec<_>>()])).collect();
+            let at: Vec<J> = family.prior.iter().map(|x| problem.physics.state_value(x.0).to_json()).collect();
+            maps.push(json!({"at": at, "simplices": simplices, "solved": solved.iter().map(|x| x.to_vec()).collect::<Vec<_>>()}));
+        }
+        out.insert("map".into(), J::from(maps));
+    }
     if args.has("values") {
         // How much worse the other actions are, from a search of its own that rules none out: the smallest and the largest difference.
         let mut minds = Minds::new(&problem.physics, problem.horizon, GAMMA, Config { all: true, ..config(false) });
@@ -453,6 +477,7 @@ pub fn main(argv: &[String]) -> Result<(), String> {
             found.insert("setting".into(), J::from(if args.has("settle") { "settle" } else { "" }));
             found.insert("points".into(), J::from(args.get("points")));
             found.insert("grid".into(), J::from(args.get("grid")));
+            found.insert("mean".into(), J::from(args.has("mean")));
             found.insert("draw".into(), J::from(args.get("points").map(|_| draw)));
             writeln!(out, "{}", J::Object(found)).and_then(|_| out.flush()).map_err(|e| e.to_string())?;
         }

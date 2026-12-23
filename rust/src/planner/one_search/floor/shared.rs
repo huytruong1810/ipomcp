@@ -44,8 +44,8 @@ struct Solved {
     belief: Rc<[(u32, f64)]>,
     /// By first action: the upper value less that of the table, never above 0.
     less: Box<[f64]>,
-    /// By first action and state: the return of the plan, NaN where nobody has asked.
-    plans: Vec<Vec<f64>>,
+    /// By first action and state: the return of the plan, where somebody has asked.
+    plans: Vec<FxHashMap<u32, f64>>,
 }
 
 impl Shared {
@@ -149,7 +149,7 @@ impl Floor {
         shared.most.resize(side.n, 0.0);
         shared.most.iter_mut().zip(less.iter()).for_each(|(most, less)| *most = max(*most, -less));
         shared.order.insert(0, shared.solved.len() as u32);
-        shared.solved.push(Solved { point, belief: self.beliefs[p.belief as usize].support.clone(), less, plans: vec![Vec::new(); side.n] });
+        shared.solved.push(Solved { point, belief: self.beliefs[p.belief as usize].support.clone(), less, plans: vec![FxHashMap::default(); side.n] });
     }
 
     /// For a cell: the problem at a belief is solved for every first action, unless it has been before. The number of the solved model.
@@ -201,15 +201,11 @@ impl Floor {
     #[allow(clippy::too_many_arguments)]
     fn return_from(&self, shared: &mut Shared, side: &mut Side, counts: &mut Counts, k: u32, a: usize, s: u32) -> f64 {
         let solved = &shared.solved[k as usize];
-        if let Some(value) = solved.plans[a].get(s as usize).filter(|x| !x.is_nan()) {
-            return *value;
+        if let Some(&value) = solved.plans[a].get(&s) {
+            return value;
         }
         let value = self.follow(shared, side, counts, solved.point, a, s);
-        let plan = &mut shared.solved[k as usize].plans[a];
-        if plan.len() <= s as usize {
-            plan.resize(s as usize + 1, f64::NAN);
-        }
-        plan[s as usize] = value;
+        shared.solved[k as usize].plans[a].insert(s, value);
         value
     }
 

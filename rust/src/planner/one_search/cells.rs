@@ -350,6 +350,34 @@ fn closing(up: &[&[f64]], returns: &[Vec<f64>], possible: u32, near: f64, least:
     largest.1
 }
 
+/// Corners of a simplex.
+type Places = Vec<Place>;
+
+impl Minds {
+    /// What is known about the models of a cell and of whatever has taken its place, to be drawn: (whether they are settled, their possible first
+    /// actions, the corners) by simplex, and the places on the chart at which the other agent's problem was solved.
+    pub fn picture(&self, x: u32) -> (Vec<(bool, u32, Places)>, Places) {
+        let (mut found, mut solved, mut todo) = (Vec::new(), Vec::new(), vec![x]);
+        while let Some(x) = todo.pop() {
+            let item = &self.items[x as usize];
+            if let Some(parts) = &item.parts {
+                todo.extend(parts.iter().map(|part| part.0));
+            } else if let Kind::Cell(id) = item.kind {
+                let of = |s: &Simplex| (item.done, s.possible, s.corners.iter().map(|c| c.place.clone()).collect());
+                found.extend(self.cells[item.agent].cells[id as usize].simplices.iter().map(of));
+            }
+        }
+        if let Kind::Cell(id) = self.items[x as usize].kind {
+            let cells = &self.cells[self.items[x as usize].agent];
+            let corners = cells.charts[cells.cells[id as usize].chart].iter().flat_map(|tile| &tile.corners);
+            solved = corners.filter(|c| cells.known[&c.0].solved).map(|c| c.1.clone()).collect();
+            solved.sort_by(|x: &Place, y: &Place| x.partial_cmp(y).expect("numbers"));
+            solved.dedup();
+        }
+        (found, solved)
+    }
+}
+
 #[cfg(test)]
 impl Cells {
     pub fn simplices(&self, id: u32) -> &[Simplex] {
