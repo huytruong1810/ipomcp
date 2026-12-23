@@ -117,6 +117,8 @@ pub struct Level {
     /// The number of the agent's observations.
     pub observations: usize,
     pub minds: Vec<Mind>,
+    /// How many of them have been solved.
+    pub solved: u64,
     /// (physical state, action of the other agent, mass of both) for each model, by state and action.
     pub pairs: Vec<(u32, u32, f64)>,
     /// (observation, probability) and what follows it, for each model and action one after the other.
@@ -142,6 +144,7 @@ impl Level {
             n,
             observations: physics.all_observations(agent).len(),
             minds: Vec::new(),
+            solved: 0,
             pairs: Vec::new(),
             outlooks: Vec::new(),
             afters: Vec::new(),
@@ -181,6 +184,12 @@ impl Level {
             by_list: [0; 2],
         });
         self.minds.len() as u32 - 1
+    }
+
+    /// Forgets a model that `push` has made last and that nothing else points to.
+    pub fn drop_last(&mut self, k: u32) {
+        assert_eq!(self.minds.len(), k as usize + 1);
+        self.minds.pop();
     }
 
     /// The number of the belief `atoms`: that of the first one met which is the same, with `merge` up to rounding.

@@ -17,7 +17,9 @@
 //! - `s3-early`: the standard search whose models of j are solved by the same search one level down, not by enumeration. At level 2 it is `hsvi-early`
 //!   but for the models of level 1.
 //! - `NAME-last1`, for `bb-early`, `hsvi-early`, `s3-early` and others: the same with every model of level 1 solved by `level_one.rs`, whose tables and
-//!   vectors serve all of them, the last step from vectors; `-last0`, `-last2`, `-last3` in the same way.
+//!   vectors serve all of them, the last step from vectors; `-last0`, `-last2` and so on in the same way.
+//! - `NAME-again`, for `bb-early`, `hsvi-early` and `s3-early`: the same, but what is known by now about the models in a history is asked before any of them
+//!   is solved for it (`Rules::again`). Else a history keeps the bounds that it was made with, though its models have been solved for another one since.
 //! - `NAME-plain`: the same where what several products or beliefs above level 1 have in common is worked out again for each: observations of the other
 //!   agent that lead it to one model, the masses of physical state and other agent's action, own observations that tell the same, and physical states
 //!   that lead on in the same way (`Rules::together`, `pooled`, `alike`, `places`); where a mass is multiplied by its reward even if that is zero
@@ -120,6 +122,11 @@ pub struct Rules {
     /// that. Else it is added up apart: above level 1 where the beliefs behind all observations of an action are formed at once, and at every level for
     /// all observations of an action before the first of their beliefs.
     read_off: bool,
+    /// What is known by now about the models of a history is asked before any of them is solved for it. For those that are solved, for this history or for
+    /// another one, the first step of its bounds goes by their actions, for the others the tables stand in (`Engine::partly`). If its value moves by that,
+    /// the search chooses anew; and before it solves models it asks every other history of its plan that waits for some (`Engine::ask_plan`). Without this
+    /// rule the bounds of a history stay as they were made. Only with `early`, `merge` and `modeled_step`.
+    again: bool,
     /// Models of level 1 are solved by `level_one.rs`, this many of their last steps from vectors, else by the search here.
     last: Option<usize>,
     /// A habit that it had until commit 90bdba5: a new history gets the observation probabilities of all its actions. The timed program makes them for
@@ -129,7 +136,8 @@ pub struct Rules {
 
 impl Rules {
     /// `NAME-apart`: the same with equal histories kept apart. `NAME-last1`: the same with models of level 1 solved by `level_one.rs`. `NAME-plain`: the
-    /// same where what several products have in common is worked out again for each of them.
+    /// same where what several products have in common is worked out again for each of them. `NAME-again`: the same with `again`, for the forms with an
+    /// early end; it stands before the others.
     pub fn named(method: &str) -> Option<Rules> {
         if let Some(name) = method.strip_suffix("-plain") {
             return Rules::named(name).filter(|rules| rules.merge && !rules.enumerate).map(|rules| Rules { together: false, pooled: false, alike: false, paying: false, places: false, read_off: false, ..rules });
@@ -139,7 +147,10 @@ impl Rules {
             return (rules.merge && !rules.enumerate && !rules.habits).then_some(Rules { last: Some(last), ..rules });
         }
         if let Some(name) = method.strip_suffix("-apart") {
-            return Rules::named(name).map(|rules| Rules { merge: false, ..rules });
+            return Rules::named(name).filter(|rules| !rules.again).map(|rules| Rules { merge: false, ..rules });
+        }
+        if let Some(name) = method.strip_suffix("-again") {
+            return ["bb-early", "hsvi-early", "s3-early"].contains(&name).then(|| Rules { again: true, modeled_step: true, ..Rules::named(name).unwrap() });
         }
         let bb = Rules {
             enumerate: false,
@@ -162,6 +173,7 @@ impl Rules {
             paying: true,
             places: true,
             read_off: true,
+            again: false,
             last: None,
             all_outlooks: false,
         };
@@ -341,6 +353,14 @@ struct Tree {
     ways: Vec<(u32, u8, u32)>,
     /// With `Rules::merge`: histories by belief and steps to go.
     places: FxHashMap<(u32, u32), u32>,
+    /// With `Rules::again`: what the histories wait for whose models were not all solved when they were made; and whether the round is over, since another
+    /// history of its plan has moved.
+    waits: FxHashMap<u32, Waits>,
+    over: bool,
+    /// How often a history that was there has moved.
+    moves: u64,
+    #[cfg(test)]
+    told: bool,
     /// The search at work: its root, what it asks, its rounds so far.
     root: usize,
     whole_set: bool,
@@ -361,18 +381,29 @@ impl Tree {
         }
     }
 
-    /// Takes the branch `x` for the widest if its gap is larger: the probability times the gap of a child that is not solved.
-    fn wider(&self, widest: &mut (u32, f64), x: usize) {
+    /// The gap of a branch: the probability times that of its child, nothing if the child is solved.
+    fn gap(&self, x: usize) -> f64 {
         let b = &self.branches[x];
-        let gap = match self.nodes.get(b.child as usize) {
-            Some(child) if child.solved => return,
+        match self.nodes.get(b.child as usize) {
+            Some(child) if child.solved => 0.0,
             Some(child) => b.p * (child.hi - child.lo),
             None => b.hi - b.lo,
-        };
+        }
+    }
+
+    /// Takes the branch `x` for the widest if its gap is larger.
+    fn wider(&self, widest: &mut (u32, f64), x: usize) {
+        let gap = self.gap(x);
         if gap > widest.1 {
             *widest = (x as u32, gap);
         }
     }
+}
+
+/// The models of a history that are not solved, as far as it knows, and how many models of their level were solved when it was asked last.
+struct Waits {
+    open: Vec<u32>,
+    solved: u64,
 }
 
 /// `NodeBounds` of any table: the first bounds of a history, and per action the bounds on probability times value of every observation, by its number in
@@ -380,6 +411,8 @@ impl Tree {
 struct Start {
     q: Bounds,
     branches: Vec<Vec<(u32, f64, f64)>>,
+    /// With `Rules::again`, by own action: what it brings at least to repeat it.
+    repeated: [f64; MOST],
 }
 
 impl Start {
@@ -430,6 +463,8 @@ pub struct Engine {
     /// Our planner's bank, for its tolerances and, with its habits, its tables over physical states.
     base: Bank,
     plans: [Plan; 2],
+    /// By agent and steps to go what any plan brings at least and at most.
+    anything: [Vec<(f64, f64)>; 2],
     side: [Side; 2],
     published: [Published; 2],
     /// With `Rules::last`, below a level 2: what solves the models of level 1, and by its number of a belief the one here.
@@ -492,6 +527,10 @@ impl Engine {
             alike: Default::default(),
             lists: Lists::default(),
             plans: [plan(0), plan(1)],
+            anything: [0, 1].map(|agent| {
+                let (lo, hi) = physics.reward_bounds(agent);
+                (0..=horizon).map(|r| (0..r).fold(0.0, |x, _| 1.0 + GAMMA * x)).map(|x| (x * min(0.0, lo), x * max(0.0, hi))).collect()
+            }),
             base,
             side: [0, 1].map(|agent| Side::new(&physics, agent, GAMMA, horizon)),
             published: Self::published(&physics, rules),
@@ -665,6 +704,7 @@ impl Engine {
         }
         let law = if m.level == 1 && self.one.is_some() { self.solved(m)? } else { self.found(m)? };
         self.mind_mut(m).law = law;
+        self.levels[m.level].solved += 1;
         Ok(law)
     }
 
@@ -1384,17 +1424,22 @@ impl Engine {
         if let Some(x) = self.starts[m.level].get(&(m.k, r as u32)) {
             return Ok(x.clone());
         }
+        let start = Rc::new(if self.rules.modeled_step { self.stepped(m, r)? } else { Start { q: self.outside(m, r)?, branches: vec![], repeated: [0.0; MOST] } });
+        self.starts[m.level].insert((m.k, r as u32), start.clone());
+        Ok(start)
+    }
+
+    /// First bounds whose first step goes by the modeled actions of the other agent.
+    fn stepped(&mut self, m: Id, r: usize) -> Result<Start, Error> {
         let (agent, level, n, atoms) = (self.agent(m), m.level, self.levels[m.level].n, self.mind(m).atoms.clone());
-        let known = level == 1;
-        let start = if !self.rules.modeled_step {
-            Start { q: self.outside(m, r)?, branches: vec![] }
-        } else if r == 1 {
+        let (known, mut repeated) = (level == 1, [0.0; MOST]);
+        Ok(if r == 1 {
             let mut q = [(0.0, 0.0); MOST];
             for (a, q) in q[..n].iter_mut().enumerate() {
                 let x = self.reward(m, a)?;
-                *q = (x, x);
+                (*q, repeated[a]) = ((x, x), x);
             }
-            Start { q, branches: vec![] }
+            Start { q, branches: vec![], repeated }
         } else {
             // `Bank::node_bounds`: j's modeled actions now, the tables afterwards, the best line of the tables for each observation.
             let pairs = if self.pooled(level) { self.pairs(m)? } else { Run::NONE };
@@ -1450,7 +1495,7 @@ impl Engine {
                     });
                     after[k].1.push((s, w));
                 });
-                let mut each = Vec::with_capacity(after.len());
+                let (mut each, mut again) = (Vec::with_capacity(after.len()), 0.0);
                 for (o, mass) in after {
                     if mass.iter().all(|x| x.1 <= 0.0) {
                         continue;
@@ -1459,19 +1504,176 @@ impl Engine {
                     // The best of n, below and above, and their part in the sum over the observations.
                     self.read(level, 2 * n + 2);
                     let (lo, hi) = ends(&bounds[..n]);
+                    again += bounds[a].0;
                     each.push((o, lo, hi));
                 }
                 let reward = self.reward(m, a)?;
                 self.read(level, 1);
                 *q = (reward + self.gamma * fsum(each.iter().map(|b| b.1)), reward + self.gamma * fsum(each.iter().map(|b| b.2)));
+                repeated[a] = reward + self.gamma * again;
                 branches.push(each);
             }
             self.sums = sums;
-            Start { q, branches }
+            Start { q, branches, repeated }
+        })
+    }
+
+    // ------------------------------------------------------------ models that are solved elsewhere
+
+    /// `Rules::again`: the first bounds of a history from what is known about its models by now, and what it waits for. If none of them is solved it has the
+    /// value that the history above it gives and no bounds on its actions but those of the physics.
+    fn first_asked(&mut self, m: Id, r: usize) -> Result<(Bounds, Option<Waits>), Error> {
+        let (below, mut open) = (&self.levels[m.level - 1], self.models(m));
+        let (solved, all) = (below.solved, open.len());
+        open.retain(|&k| below.minds[k as usize].law == 0);
+        self.read(m.level, 1 + if solved > 0 { all } else { 0 });
+        let q = if open.is_empty() {
+            self.start(m, r)?.q
+        } else if open.len() < all {
+            self.partly(m, r)?
+        } else {
+            [self.anything[self.agent(m)][r]; MOST]
         };
-        let start = Rc::new(start);
-        self.starts[level].insert((m.k, r as u32), start.clone());
-        Ok(start)
+        Ok((q, if open.is_empty() { None } else { Some(Waits { open, solved }) }))
+    }
+
+    /// The different models in a belief.
+    fn models(&self, m: Id) -> Vec<u32> {
+        let mut models: Vec<u32> = self.mind(m).atoms.iter().map(|x| x.other).collect();
+        models.sort_unstable();
+        models.dedup();
+        models
+    }
+
+    /// Bounds of all actions at a belief of which some models are solved. For these the first step goes by their actions, for the others the tables stand in
+    /// from the first step on. An action is worth at most what it is worth to an agent that learns which of the two parts holds, and at least what it
+    /// brings to repeat it: of the tables below only that is one plan for both parts.
+    fn partly(&mut self, m: Id, r: usize) -> Result<Bounds, Error> {
+        let (level, n, atoms) = (m.level, self.levels[m.level].n, self.mind(m).atoms.clone());
+        let (solved, open): (Vec<Atom>, Vec<Atom>) = atoms.iter().partition(|x| self.levels[level - 1].minds[x.other as usize].law != 0);
+        let mut mass: Mass = Vec::with_capacity(open.len());
+        self.sums.clear(open.len());
+        open.iter().for_each(|x| self.sums.add(x.state as u64, x.mass));
+        let added = self.sums.each(|state, w| mass.push((state as u32, w)));
+        self.count(level, STATE, added as u64)?;
+        let mut q = self.by_tables(level, r, false, &mass)?;
+        let part = Id { level, k: self.levels[level].push(&solved) };
+        let start = self.stepped(part, r)?;
+        for (a, q) in q[..n].iter_mut().enumerate() {
+            // Repeating the action is added up over the observations and with the reward, and either end over the two parts.
+            self.read(level, start.branches.get(a).map_or(0, |x| x.len() + 1) + 4);
+            *q = (start.repeated[a] + q.0, start.q[a].1 + q.1);
+        }
+        self.levels[level].drop_last(part.k);
+        Ok(q)
+    }
+
+    /// Whether models have to be solved before the search can go on at a history.
+    fn waiting(&self, t: &Tree, k: usize) -> bool {
+        self.rules.again && t.waits.get(&(k as u32)).is_some_and(|x| !x.open.is_empty())
+    }
+
+    /// Asks which models of a history that waits have been solved since it was asked last, and makes its bounds again if there are any. Whether its value has
+    /// moved, at a root any bound.
+    fn ask_history(&mut self, t: &mut Tree, k: usize) -> Result<bool, Error> {
+        let (m, r) = (t.nodes[k].model, t.nodes[k].r);
+        let (below, x) = (&self.levels[m.level - 1], t.waits.get_mut(&(k as u32)).unwrap());
+        self.read(m.level, 1);
+        if std::mem::replace(&mut x.solved, below.solved) == below.solved {
+            return Ok(false);
+        }
+        let asked = x.open.len();
+        self.read(m.level, asked);
+        x.open.retain(|&k| below.minds[k as usize].law == 0);
+        let left = x.open.len();
+        if left == asked {
+            return Ok(false);
+        }
+        let q = if left == 0 { self.start(m, r)?.q } else { self.partly(m, r)? };
+        self.made_again(t, k, q)
+    }
+
+    /// New bounds of all actions at a history, within those that it has, and what is read off them. Whether its value has moved, at a root any bound.
+    fn made_again(&mut self, t: &mut Tree, k: usize, q: Bounds) -> Result<bool, Error> {
+        let agent = self.agent(t.nodes[k].model);
+        let (h, plan) = (&mut t.nodes[k], &self.plans[agent]);
+        let (before, mut moved) = (h.values(), false);
+        for a in 0..plan.n {
+            let new = tighten(h.q[a], q[a], plan.gap)?;
+            if new != h.q[a] {
+                h.set(a, new, false);
+                moved = true;
+            }
+        }
+        t.moved |= moved;
+        self.read_off(t, k)?;
+        Ok(t.nodes[k].values() != before || moved && k == t.root)
+    }
+
+    /// Asks the histories of the plan that wait for models. The plan: the best action at the root, that at every history behind it, and so on, as far as
+    /// actions were opened in earlier rounds. A child without a belief gets one, the widest first. Ends with the first history that moves, and says
+    /// whether there was one.
+    fn ask_plan(&mut self, t: &mut Tree, k: usize, asked: &mut FxHashSet<u32>) -> Result<bool, Error> {
+        if !asked.insert(k as u32) {
+            return Ok(false);
+        }
+        let (values, q, root) = (t.nodes[k].values(), t.nodes[k].q, k == t.root);
+        let moved = |h: &History| h.values() != values || root && h.q != q;
+        self.renew(t, k)?;
+        if moved(&t.nodes[k]) {
+            return Ok(true);
+        }
+        if t.nodes[k].solved {
+            return Ok(false);
+        }
+        if self.waiting(t, k) {
+            return self.ask_history(t, k);
+        }
+        let (a, level) = (t.nodes[k].choice as usize, t.nodes[k].model.level);
+        if t.nodes[k].opened & 1 << a == 0 || t.nodes[k].r == 1 {
+            return Ok(false);
+        }
+        let mut open: Vec<(f64, usize)> = t.nodes[k].branches[a].range().map(|x| (t.gap(x), x)).filter(|x| x.0 > 0.0).collect();
+        self.read(level, 2 * t.nodes[k].branches[a].len());
+        if self.rules.one_branch {
+            open.sort_by(|x, y| y.0.partial_cmp(&x.0).unwrap());
+        }
+        for (_, x) in open {
+            let child = t.branches[x].child;
+            if if child == NONE { self.enter_branch(t, k, a, x)? } else { self.ask_plan(t, child as usize, asked)? } {
+                self.back_up(t, k, a)?;
+                return Ok(true);
+            }
+        }
+        // Children that are new are read once.
+        self.back_up(t, k, a)?;
+        Ok(moved(&t.nodes[k]))
+    }
+
+    /// The search has come to a history that waits for models: they are solved, unless this history or another one of the plan has something new to say.
+    /// Whether the round ends here.
+    fn stand(&mut self, t: &mut Tree, k: usize) -> Result<bool, Error> {
+        let moved = self.ask_history(t, k)?;
+        if moved || !self.waiting(t, k) {
+            return Ok(moved);
+        }
+        if self.ask_plan(t, t.root, &mut FxHashSet::from_iter([k as u32]))? {
+            #[cfg(test)]
+            {
+                t.told = true;
+            }
+            (t.over, t.moved) = (true, true);
+            return Ok(true);
+        }
+        #[cfg(test)]
+        self.nothing_is_new(t);
+        let (m, r) = (t.nodes[k].model, t.nodes[k].r);
+        for other in std::mem::take(&mut t.waits.get_mut(&(k as u32)).unwrap().open) {
+            self.law(Id { level: m.level - 1, k: other })?;
+        }
+        t.moved = true;
+        let q = self.start(m, r)?.q;
+        self.made_again(t, k, q)
     }
 
     // ------------------------------------------------------------ the search
@@ -1496,18 +1698,23 @@ impl Engine {
             }
         }
         self.meet(m);
+        let mut waits = None;
         let q = if self.rules.merge && !self.rules.modeled_step {
             // Asked for once, since equal histories are one.
             let q = self.outside(m, r)?;
             #[cfg(test)]
-            self.starts[m.level].insert((m.k, r as u32), Rc::new(Start { q, branches: vec![] }));
+            self.starts[m.level].insert((m.k, r as u32), Rc::new(Start { q, branches: vec![], repeated: [0.0; MOST] }));
+            q
+        } else if self.rules.again && m.level > 1 {
+            let (q, open) = self.first_asked(m, r)?;
+            waits = open;
             q
         } else {
             self.start(m, r)?.q
         };
         self.work[m.level].histories += 1;
         let mut h = History::new(m, r, within, q);
-        if self.rules.modeled_step && r == 1 {
+        if self.rules.modeled_step && r == 1 && waits.is_none() {
             // The last step's rewards are exact, and the best of them is read.
             self.read(m.level, n);
             let best = largest(h.q[..n].iter().map(|x| x.0));
@@ -1541,7 +1748,11 @@ impl Engine {
         }
         self.look_ahead(&plan, &mut h, t.whole_set)?;
         t.nodes.push(h);
-        Ok(t.nodes.len() as u32 - 1)
+        let k = t.nodes.len() as u32 - 1;
+        if let Some(x) = waits {
+            t.waits.insert(k, x);
+        }
+        Ok(k)
     }
 
     /// The exact value of `a` with two steps to go: every belief after it is formed and its best reward taken.
@@ -1617,6 +1828,7 @@ impl Engine {
 
     /// Tells the histories above one that has moved which of their sums no longer hold.
     fn tell(&self, t: &mut Tree, k: usize) {
+        t.moves += 1;
         let (mut told, mut way) = (0, t.nodes[k].above);
         while way != NONE {
             let (above, a, next) = t.ways[way as usize];
@@ -1663,6 +1875,8 @@ impl Engine {
 
     /// One round below a history that is not solved (Algorithm 3).
     fn visit(&mut self, t: &mut Tree, k: usize) -> Result<(), Error> {
+        #[cfg(test)]
+        assert!(!t.told, "the round goes on after another history has moved");
         if std::mem::replace(&mut t.nodes[k].round, t.stamp) == t.stamp {
             // This round has been here on another way.
             return Ok(());
@@ -1672,6 +1886,9 @@ impl Engine {
             if t.nodes[k].solved {
                 return Ok(());
             }
+        }
+        if self.waiting(t, k) && self.stand(t, k)? {
+            return Ok(());
         }
         let a = if self.rules.merge { t.nodes[k].choice as usize } else { self.choose(&t.nodes[k], k == t.root)? };
         let (m, r) = (t.nodes[k].model, t.nodes[k].r);
@@ -1714,7 +1931,7 @@ impl Engine {
             self.read(level, branches.len());
             for x in branches.range() {
                 let child = t.branches[x].child as usize;
-                if !t.nodes[child].solved {
+                if !t.nodes[child].solved && !t.over {
                     self.visit(t, child)?;
                 }
             }
@@ -1728,21 +1945,28 @@ impl Engine {
             }
             if t.nodes[k].widest[a] != NONE {
                 let x = t.nodes[k].widest[a] as usize;
-                let Branch { seen, child, p, lo, hi } = t.branches[x];
-                if child != NONE {
-                    self.visit(t, child as usize)?;
-                } else {
-                    let (next, p) = self.entered(m, a, (seen, p))?;
-                    // What the first bounds of this history say about the new one, divided by its probability.
-                    self.read(level, 2);
-                    let child = self.begin(t, next, r - 1, (lo / p, hi / p))?;
-                    self.attach(t, k, a, child);
-                    (t.branches[x].child, t.branches[x].p) = (child, p);
+                if t.branches[x].child != NONE {
+                    self.visit(t, t.branches[x].child as usize)?;
+                } else if !self.enter_branch(t, k, a, x)? && self.waiting(t, t.branches[x].child as usize) {
+                    self.visit(t, t.branches[x].child as usize)?;
                 }
             }
         }
         t.nodes[k].opened |= 1 << a;
         self.back_up(t, k, a)
+    }
+
+    /// The child behind the branch `x` gets its belief and its first bounds. Whether they say more than those of this history, or it was there and moves by them.
+    fn enter_branch(&mut self, t: &mut Tree, k: usize, a: usize, x: usize) -> Result<bool, Error> {
+        let (m, r, Branch { seen, p, lo, hi, .. }) = (t.nodes[k].model, t.nodes[k].r, t.branches[x]);
+        let (next, p) = self.entered(m, a, (seen, p))?;
+        // What the first bounds of this history say about the new one, divided by its probability.
+        self.read(m.level, 2);
+        let (within, moves) = ((lo / p, hi / p), t.moves);
+        let child = self.begin(t, next, r - 1, within)?;
+        self.attach(t, k, a, child);
+        (t.branches[x].child, t.branches[x].p) = (child, p);
+        Ok(t.nodes[child as usize].values() != (within.0, within.1, false) || t.moves != moves)
     }
 
     /// The two values of `a` from its children (Algorithm 5), then the history's.
@@ -1854,7 +2078,11 @@ impl Engine {
 
     /// One round from the root. A round that changes nothing would be repeated for ever.
     fn round(&mut self, t: &mut Tree) -> Result<(), Error> {
-        t.moved = false;
+        (t.moved, t.over) = (false, false);
+        #[cfg(test)]
+        {
+            t.told = false;
+        }
         t.stamp += 1;
         self.visit(t, t.root)?;
         t.rounds += 1;
@@ -1911,7 +2139,7 @@ impl Engine {
         work.rounds += t.rounds;
         work.longest = work.longest.max(t.rounds);
         work.at_start += (t.rounds == 0) as u64;
-        if t.rounds == 0 && root.opened == 0 {
+        if root.opened == 0 {
             work.by_tables += 1;
         } else {
             work.searched += 1;
@@ -1921,9 +2149,10 @@ impl Engine {
 
     // ------------------------------------------------------------ i's decision
 
-    /// i's models after every beginning of its history, each belief as the exact filter gives it.
+    /// i's models after every beginning of its history, each belief as the exact filter gives it. (Without `again`, which needs equal histories to be one.)
     fn replay(&mut self, start: &Rc<Model>, history: &[(usize, u32)]) -> Result<Vec<Id>, Error> {
-        let merge = std::mem::replace(&mut self.rules.merge, false);
+        let rules = self.rules;
+        self.rules = Rules { merge: false, again: false, ..rules };
         let start = self.enter(start, &mut FxHashMap::default()).map(|x| x.0);
         let path = start.and_then(|start| {
             let mut path = vec![start];
@@ -1932,7 +2161,7 @@ impl Engine {
             }
             Ok(path)
         });
-        self.rules.merge = merge;
+        self.rules = rules;
         path
     }
 

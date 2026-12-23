@@ -8,7 +8,7 @@
 //! - `bookkeeping`: numbers read to bring intervals up to date, to drop actions, to choose where to go on and to see the end, which neither a product
 //!   nor a look-up counts. `scaled` and `equal`: what it takes to finish a new belief beside its products, two for each mass, which is added up with the
 //!   others and divided by their sum, and one, which is compared with that of an equal belief or kept. None of the three has a limit.
-//! - `models_met`; `models_by_tables`: their best actions are known from the tables at their own belief; `models_searched`: solved, with at least one
+//! - `models_met`; `models_by_tables`: their best actions are known from the first bounds at their own belief; `models_searched`: solved, with at least one
 //!   step of a search inside.
 //! - `level_one` and `level_one_making`, for methods that end with `-last0` to `-last9`: what `level_one.rs` has counted. Its making is part of
 //!   `table_making`, its reading of the other numbers of level 1; `models_by_module` are the models that it has solved.
