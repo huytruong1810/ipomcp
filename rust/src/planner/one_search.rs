@@ -109,7 +109,7 @@ pub struct Config {
     /// A model is looked at as soon as it is met. Else every action is possible for it until the first step of work on it, and none of its tables
     /// is read before.
     pub eager: bool,
-    /// The decision is made by whole models, in rounds that each begin anew: `batch.rs`.
+    /// The decision is made by whole models, in rounds: `batch.rs`.
     pub batch: bool,
     /// With `batch`: a model of level 2 or above is solved in the same way, else every model inside it is solved as soon as its mass has to go on.
     pub every_level: bool,

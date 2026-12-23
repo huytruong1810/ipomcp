@@ -6,13 +6,14 @@
 use std::collections::{BTreeMap, HashSet};
 
 use super::batch::{Batch, Size, Standing};
-use super::command::{known_digests, refuse_known};
+use super::command::{known_digests, refuse_known, replayed_exactly};
 use super::proof::Own;
 use super::*;
 use crate::num::argmax;
 use crate::belief::{self, Ctx};
 use crate::domains::{pe_goals, Joint, Native, PursuitEvasion, RunnerChaser, Tiger, Uav, PE_BLOCKED, PE_CHASER_STARTS, PE_RUNNER_STARTS};
 use crate::exact::{build, Exact, REFERENCE_BRANCHES};
+use crate::planner::made::history;
 use crate::planner::variants;
 use crate::pyval::V;
 use crate::rng::PyRandom;
@@ -475,7 +476,7 @@ fn alike(minds: &Minds, x: u32, y: u32) -> bool {
     x == y || (place(x) == place(y) && apart(minds, &belief(x), &belief(y)) <= 1e-11)
 }
 
-/// One decision in rounds from new starts: the verdict, agent i's belief, every history of every pass, the leads at the roots, the answer after every
+/// One decision in rounds: the verdict, agent i's belief, every history of every pass, the leads at the roots, the answer after every
 /// round, and the set of every model.
 fn examine_batches(physics: &Rc<dyn Physics>, horizon: usize, case: &Case, config: &Config, from_start: bool) -> Result<u64, String> {
     let mut judge = Judge::new(physics, horizon);
@@ -524,11 +525,11 @@ fn examine_batches(physics: &Rc<dyn Physics>, horizon: usize, case: &Case, confi
             return Err(format!("round {k} says {values:?}, {:?} and the values are {q:?}", round.standing));
         }
     }
-    // Every lead that the answer has taken in, against the values and against what agent i's lower policy leaves of it.
+    // Every lead that the answer has taken in, against the values; and it is what agent i's lower policy, as it is then, leaves of it.
     let own = q.len();
     for (k, [taken, again]) in minds.batch.taken.iter().enumerate() {
-        if let Some(j) = (0..own * own).find(|&j| j / own != j % own && taken[j] > min(q[j / own] - q[j % own], again[j]) + eps) {
-            return Err(format!("state {k} says that {} leads {} by at least {}, the lower policy by {}, and the values are {q:?}", j / own, j % own, taken[j], again[j]));
+        if let Some(j) = (0..own * own).find(|&j| j / own != j % own && (taken[j] > q[j / own] - q[j % own] + eps || (taken[j] - again[j]).abs() > eps)) {
+            return Err(format!("state {k} says that {} leads {} by at least {}, with the lower policy by {}, and the values are {q:?}", j / own, j % own, taken[j], again[j]));
         }
     }
     // A batch goes on as long as it has fewer models than were asked for or, with `Config::paid`, has cost less than its round before it.
@@ -578,6 +579,8 @@ fn examine_batches(physics: &Rc<dyn Physics>, horizon: usize, case: &Case, confi
         let mut g = std::mem::take(&mut minds.batch.graphs[level]);
         minds.audit(&mut g, (other(level), level))?;
     }
+    let rounds: Vec<_> = passes.iter().zip(&minds.batch.begins).filter(|x| x.0 .0 == decided).map(|((_, root, g), begin)| (*root, g, begin)).collect();
+    minds.audit_kept(decided.0, &rounds)?;
     if let Some(part) = config.threshold.filter(|_| decided.1 > 1) {
         let passes: Vec<_> = passes.iter().filter(|x| x.0 == decided).map(|x| (x.1, &x.2)).collect();
         minds.audit_likely(decided, &passes, part as f64)?;
@@ -779,6 +782,31 @@ fn small_domains_made_at_random() {
     run_lines(&["small 1 4 1 0-19", "small 2 2 1 0-59", "small 2 3 2 100-159", "small 2 4 1 200-209", "small 3 2 2 240-279", "small 3 3 1 300-307"]);
     // Where a wrong charge of the open mass has been seen to matter.
     run_lines(&["small 2 4 1 33-33", "small 2 3 1 331-331", "small 3 2 2 18-18"]);
+}
+
+/// A problem that `search --make` makes from this seed.
+fn made(domain: &str, level: usize, horizon: usize, steps: usize, seed: i64) -> (Rc<dyn Physics>, Case) {
+    let physics = physics_of(domain, 0);
+    let mut bank = Exact::new(physics.clone(), horizon, GAMMA, REFERENCE_BRANCHES, usize::MAX);
+    let other = build(&physics, level).belief.as_ref().unwrap().mass[0].1.clone();
+    let history = history(&mut bank, other, steps, seed).unwrap().unwrap();
+    let model = replayed_exactly(&physics, level, horizon, &history).unwrap();
+    (physics, Case { model, history, probability: 1.0 })
+}
+
+/// What the lower policy returns for the open mass holds for the plan as it was then. In these decisions a history is read again after that, and with the old
+/// returns a lead would be too large.
+#[test]
+fn returns_are_worked_out_again_for_a_changed_plan() {
+    let run = || {
+        let batch = Config { batch: true, record: true, last: Some(1), ..Config::default() };
+        for (domain, steps, seed, part) in [("tiger-joint-v1", 4, 990006, 3), ("tiger-joint-v3", 3, 990032, 8), ("tiger-joint-v4", 3, 990004, 4)] {
+            belief::reset();
+            let (physics, case) = made(domain, 2, 3, steps, seed);
+            examine(&physics, 3, &case, &Config { threshold: Some(part), ..batch.clone() }, false).unwrap();
+        }
+    };
+    std::thread::Builder::new().stack_size(256 << 20).spawn(run).unwrap().join().unwrap();
 }
 
 #[test]

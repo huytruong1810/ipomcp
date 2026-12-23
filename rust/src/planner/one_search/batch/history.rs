@@ -1,7 +1,8 @@
 //! The histories of the search by batches: their mass, their bounds by the tables and by what has gone on.
 //!
-//! Every round begins with the root alone. Histories of one round with the same mass are one, and so are states that lead on in the same way
-//! (`Side::first`). What the tables say about a unit of mass is worked out once in a decision for the same states, steps to go and possible actions
+//! A round goes on with the histories of the round before it; where a model stands open that has been solved since, what went on from there is forgotten
+//! (`Minds::look_over`), and if that is the root, the round begins with the root alone. Histories with the same mass are one, and so are states that lead on
+//! in the same way (`Side::first`). What the tables say about a unit of mass is worked out once in a decision for the same states, steps to go and possible actions
 //! (`Unit`). Masses are multiplied by rewards that are not zero alone (`lists.rs`): in the expected reward of an action that goes on, and at the last
 //! step, where the tables hold the expected rewards.
 //!
@@ -23,6 +24,8 @@ use super::Meets;
 use crate::num::{argmax, max};
 #[cfg(test)]
 use super::super::Kind;
+#[cfg(test)]
+use super::Begin;
 #[cfg(test)]
 use crate::num::min;
 
@@ -65,6 +68,11 @@ pub(super) struct Story {
     /// solved since the history was read.
     shares: Option<Vec<(u32, f64)>>,
     pub old: bool,
+    /// The round in which it was made, or the last one that has looked it over.
+    pub round: u32,
+    /// For the checks: the round in which its mass went on first.
+    #[cfg(test)]
+    since: u32,
     /// Models that are not told apart here, since all of them are solved before their mass goes on.
     unsolved: Vec<u32>,
     pub atoms: Rc<[Atom]>,
@@ -99,8 +107,10 @@ pub struct Graph {
     pub(super) stories: Vec<Story>,
     /// By steps to go and mass.
     index: FxHashMap<(usize, u64), Vec<u32>>,
-    /// `Config::threshold`: by open model the histories where it stands.
+    /// By open model the histories where it stands.
     left: FxHashMap<u32, Vec<u32>>,
+    /// The number of the round.
+    pub round: u32,
     /// The pairs of a state and a model at histories with one step to go. None are counted with two steps in all: there the models after the first are
     /// made from this mass.
     last: usize,
@@ -196,9 +206,10 @@ impl Minds {
         self.counts.nodes[level] += 1;
         g.last += if r == 1 && self.horizon > 2 { atoms.len() } else { 0 };
         let mut story = Story::new(r, self.side[agent].n, atoms);
+        story.round = g.round;
         self.take_in(who, &mut story, came, meets);
         let n = g.stories.len() as u32;
-        if meets == Meets::Leave && self.config.threshold.is_some() {
+        if matches!(meets, Meets::Look | Meets::Leave) && !self.config.likeliest {
             let open: BTreeSet<u32> = story.open_models().collect();
             open.into_iter().for_each(|x| g.left.entry(x).or_default().push(n));
         }
@@ -450,6 +461,10 @@ impl Minds {
         self.counts.reads[level] += many.iter().filter(|&&many| many > 1).sum::<u64>();
         kids.iter().for_each(|&(kid, _)| g.stories[kid as usize].above.push((n, a)));
         let story = &mut g.stories[n as usize];
+        #[cfg(test)]
+        {
+            story.since = if story.opened == 0 { g.round } else { story.since };
+        }
         (story.kids[a], story.seen[a], story.reward[a]) = (kids, seen, reward);
         story.opened |= 1 << a;
         story.stale |= 1 << a;
@@ -577,7 +592,7 @@ impl Minds {
     pub(super) fn charge(&mut self, g: &mut Graph, who: (usize, usize), root: u32) {
         let (agent, level) = who;
         let (own, others) = (self.side[agent].n, self.side[agent].others);
-        let mut order: Vec<(usize, u32)> = (0..g.stories.len() as u32).map(|n| (g.stories[n as usize].r, n)).collect();
+        let mut order: Vec<(usize, u32)> = (0..g.stories.len() as u32).map(|n| (g.stories[n as usize].r, n)).filter(|x| !g.stories[x.1 as usize].atoms.is_empty()).collect();
         order.sort_unstable();
         // Of every history: has anything gone on there?
         let (mut known, mut read) = (Returns::default(), order.len());
@@ -730,6 +745,9 @@ impl Story {
             list: None,
             shares: None,
             old: false,
+            round: 0,
+            #[cfg(test)]
+            since: 0,
             unsolved: Vec::new(),
             atoms,
             by_law: Vec::new(),
@@ -795,17 +813,49 @@ impl Story {
 }
 
 impl Graph {
-    /// The next round has no history yet.
-    pub(super) fn new_round(&mut self) {
-        self.stories.clear();
-        self.index.clear();
-        self.left.clear();
-        self.stale.clear();
+    /// The next round, with the histories of the last one or with none.
+    pub(super) fn new_round(&mut self, kept: bool) {
+        self.round += 1;
+        if !kept {
+            self.stories.clear();
+            self.index.clear();
+            self.left.clear();
+            self.stale.clear();
+        }
     }
 
-    /// A model that stood open is solved.
-    pub fn solved(&mut self, x: u32) {
-        self.left.remove(&x).into_iter().flatten().for_each(|n| self.stories[n as usize].old = true);
+    /// A model that stood open is solved. At how many histories it did.
+    pub fn solved(&mut self, x: u32) -> usize {
+        let left = self.left.remove(&x).unwrap_or_default();
+        left.iter().for_each(|&n| self.stories[n as usize].old = true);
+        left.len()
+    }
+
+    /// Nothing has gone on from a history any more.
+    pub(super) fn forget_what_went(&mut self, n: u32) {
+        let story = &mut self.stories[n as usize];
+        let own = story.lo.len();
+        let kids = std::mem::replace(&mut story.kids, vec![Vec::new(); own]);
+        story.seen = vec![Vec::new(); own];
+        (story.opened, story.stale) = (0, 0);
+        story.cells.iter_mut().for_each(|cell| cell.returns.clear());
+        for (a, kids) in kids.into_iter().enumerate() {
+            kids.into_iter().for_each(|(kid, _)| self.stories[kid as usize].above.retain(|x| *x != (n, a)));
+        }
+    }
+
+    /// Histories that no plan from the root can reach any more are let go.
+    pub(super) fn sweep(&mut self, root: u32) {
+        let reached: FxHashSet<u32> = self.reached([root]).into_iter().collect();
+        self.index.values_mut().for_each(|all| all.retain(|n| reached.contains(n)));
+        self.stale.retain(|x| reached.contains(&x.1));
+        for (n, story) in self.stories.iter_mut().enumerate().filter(|x| !x.1.atoms.is_empty()) {
+            if reached.contains(&(n as u32)) {
+                story.above.retain(|x| reached.contains(&x.0));
+            } else {
+                *story = Story::new(1, 0, Rc::from([]));
+            }
+        }
     }
 
     /// Between two searches: if more than `most` pairs of a state and a model stand at histories with one step to go, these histories are let go. Those
@@ -986,6 +1036,52 @@ impl Minds {
 
 #[cfg(test)]
 impl Minds {
+    /// The histories of the two plans that begin with these own actions and go on with the largest upper values, each with its weight.
+    fn in_plans(&self, g: &Graph, agent: usize, root: u32, pair: Option<(usize, usize)>) -> Vec<(u32, f64)> {
+        let mut plans: BTreeMap<(Reverse<usize>, u32), Vec<(usize, f64)>> = BTreeMap::new();
+        plans.insert((Reverse(g.stories[root as usize].r), root), pair.iter().flat_map(|&(x, b)| [(x, 1.0), (b, 1.0)]).collect());
+        let mut all = Vec::new();
+        while let Some(((_, n), from)) = plans.pop_first() {
+            all.push((n, if n == root { 1.0 } else { from.iter().map(|x| x.1).sum() }));
+            for (a, weight) in from {
+                for &(kid, p) in &g.stories[n as usize].kids[a] {
+                    let below = &g.stories[kid as usize];
+                    if below.value().1 > below.value().0 + self.even[agent] {
+                        plans.entry((Reverse(below.r), kid)).or_default().push((below.act_up, weight * self.gamma * p));
+                    }
+                }
+            }
+        }
+        all
+    }
+
+    /// All passes of a decision by rounds: the root, the histories, the own actions with which the two plans begin, and the models that were solved when the
+    /// round began. None of these models stands open at a history of the two plans; and a history that had gone on before was looked over, after which every
+    /// model that stands open there was less likely than the round asks for.
+    pub fn audit_kept(&self, agent: usize, passes: &[(u32, &Graph, &Begin)]) -> Result<(), String> {
+        for (k, &(root, g, (pair, known))) in passes.iter().enumerate() {
+            for (n, _) in self.in_plans(g, agent, root, *pair).into_iter().filter(|_| pair.is_some()) {
+                let story = &g.stories[n as usize];
+                if let Some(x) = story.open_models().find(|&x| known.get(x as usize) == Some(&true)) {
+                    return Err(format!("round {k} begins with model {x} solved and leaves it open at history {n}"));
+                }
+                if n == root || story.opened == 0 || story.since == g.round || story.cells.is_empty() {
+                    continue;
+                }
+                let Some(&(_, _, weight)) = self.batch.looked_over.iter().find(|x| (x.0, x.1) == (g.round, n)) else {
+                    return Err(format!("round {k} keeps history {n} and does not look it over"));
+                };
+                if let Some((least, _, unsolved)) = self.batch.ends.get(k) {
+                    let share = |x: u32| story.atoms.iter().filter(|y| y.1 == x).map(|y| y.2).sum::<f64>();
+                    if let Some(x) = story.open_models().find(|&x| unsolved[x as usize] && weight * share(x) >= least + 1e-12) {
+                        return Err(format!("round {k} solves models from {least} on and leaves model {x} with {} at history {n}, which it keeps", weight * share(x)));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// `Config::threshold`, all passes of a decision (root, histories): the probability of every round; the models that it solves are at least so likely
     /// where they stand, and of those that nothing has gone on from it leaves none open in its two plans that is; what is left was not looked at.
     pub fn audit_likely(&self, (agent, level): (usize, usize), passes: &[(u32, &Graph)], part: f64) -> Result<(), String> {
@@ -1021,12 +1117,9 @@ impl Minds {
                 }
             }
             // What the two plans leave open.
-            let mut plans: BTreeMap<(Reverse<usize>, u32), Vec<(usize, f64)>> = BTreeMap::new();
-            plans.insert((Reverse(g.stories[root as usize].r), root), pair.iter().flat_map(|&(x, b)| [(x, 1.0), (b, 1.0)]).collect());
             (before, left) = (*least, 0.0);
-            while let Some(((_, n), from)) = plans.pop_first() {
-                let story = &g.stories[n as usize];
-                let (weight, shares) = (if n == root { 1.0 } else { from.iter().map(|x| x.1).sum() }, shares(g, n));
+            for (n, weight) in self.in_plans(g, agent, root, *pair) {
+                let (story, shares) = (&g.stories[n as usize], shares(g, n));
                 for x in story.open_models() {
                     let likely = weight * shares[&x];
                     if !unsolved[x as usize] && story.opened == 0 {
@@ -1036,14 +1129,6 @@ impl Minds {
                         return Err(format!("round {k} solves models from {least} on and leaves model {x} with {likely} at history {n}"));
                     }
                     left = if unsolved[x as usize] { max(left, likely) } else { left };
-                }
-                for (a, weight) in from {
-                    for &(kid, p) in &story.kids[a] {
-                        let below = &g.stories[kid as usize];
-                        if below.value().1 > below.value().0 + self.even[agent] {
-                            plans.entry((Reverse(below.r), kid)).or_default().push((below.act_up, weight * self.gamma * p));
-                        }
-                    }
                 }
             }
             if k == 0 {
