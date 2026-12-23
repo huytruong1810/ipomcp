@@ -428,9 +428,9 @@ impl Minds {
                 self.weigh(t, x, b);
                 for stranger in &d.strangers {
                     let ends = t.past.ends_of(stranger.item, since);
-                    // `weigh` holds the difference of the smaller number, b, less the larger one.
-                    parts[b * n + x] += ends[2];
-                    parts[x * n + b] -= ends[3];
+                    // As in `Past::part`: what is held is the difference of the smaller number, x, less the larger one.
+                    parts[x * n + b] += ends[2];
+                    parts[b * n + x] -= ends[3];
                 }
             }
             let most = fsum(d.strangers.iter().map(|x| t.past.ends_of(x.item, since)[1]));
