@@ -1871,7 +1871,7 @@ fn lookups_again(e: &Engine, start: &Rc<Model>) -> u64 {
 }
 
 /// The products behind the table of sequences: for each state with more than one step to go, own action and law of the next state one for every
-/// sequence of the later actions and every next state. The best line of one state is the best of all its lines.
+/// sequence of the later actions and every next state, and one for the reward. The best line of one state is the best of all its lines.
 #[test]
 fn sequences_counted_a_second_time() {
     let mut cases: Vec<(Rc<dyn Physics>, usize)> = (0..100).map(|seed| (random(seed), 4)).collect();
@@ -1905,10 +1905,11 @@ fn sequences_counted_a_second_time() {
                     };
                     let laws: Vec<_> = (0..others).map(law).collect();
                     open.extend(laws.iter().flat_map(|x| x.keys().map(|&to| (r - 1, to))));
+                    let with_reward = |n: usize| if n > 0 { n + 1 } else { 0 };
                     let sizes: usize = if known {
-                        laws.iter().flat_map(|x| x.keys()).collect::<BTreeSet<_>>().len()
+                        with_reward(laws.iter().flat_map(|x| x.keys()).collect::<BTreeSet<_>>().len())
                     } else {
-                        (0..others).filter(|&b| laws.iter().position(|x| *x == laws[b]) == Some(b)).map(|b| laws[b].len()).sum()
+                        (0..others).filter(|&b| laws.iter().position(|x| *x == laws[b]) == Some(b)).map(|b| with_reward(laws[b].len())).sum()
                     };
                     products += sizes * n.pow(r as u32 - 1);
                 }

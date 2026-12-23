@@ -1,13 +1,14 @@
 //! The tables of the published branch and bound over physical states (JAIR 59, section 5.1): the lower values of all fixed sequences of own actions,
 //! and both tables as printed. They are made like those of `state_tables.rs`: every entry once, when it is first needed, and without products that
-//! cannot change it. A table of sequences holds n^r entries for each state with r steps to go.
+//! cannot change it. A table of sequences holds n^r entries for each state with r steps to go. What they take is counted by the rule of
+//! `state_tables.rs`.
 
 use std::rc::Rc;
 
 use indexmap::IndexMap;
 use rustc_hash::FxHashMap;
 
-use super::super::state_tables::{largest, Later, Side};
+use super::super::state_tables::{largest, Later, Made, Side};
 use super::minds::sum;
 use crate::num::{fsum, max, min, pow};
 use crate::physics::Physics;
@@ -76,7 +77,8 @@ impl Published {
             for (a, row) in all.chunks_exact_mut(rest).enumerate() {
                 for (reward, law) in side.moves(state, a, known) {
                     let next: Vec<(f64, Rc<Lines>)> = law.iter().map(|&(s, p)| (p, self.lines(side, r - 1, s, known))).collect();
-                    self.made += (rest * next.len()) as u64;
+                    // The reward is one of the numbers added up, unless every move ends the game.
+                    self.made += if next.is_empty() { 0 } else { (rest * (1 + next.len())) as u64 };
                     let (reward, gamma) = (reward - side.pad(r), side.gamma);
                     // One loop for each number of next states: most entries of this table have one or two.
                     match &next[..] {
@@ -134,7 +136,9 @@ impl Published {
                 self.made += seen.len() as u64;
                 rows.extend(seen.into_iter().map(|(o, l)| (o, s, most * l)));
             }
-            Extremes { least, least_ended: fsum(least_ended), most: Later::new(rows, &[]), most_ended: fsum(most_ended) }
+            let most = Later::new(rows, &[]);
+            self.made += most.made.all();
+            Extremes { least, least_ended: fsum(least_ended), most, most_ended: fsum(most_ended) }
         });
         let x = Rc::new(each.collect::<Vec<_>>());
         self.extremes.insert(state, x.clone());
@@ -164,15 +168,18 @@ impl Published {
                 let x = &extremes[a];
                 let next: Vec<(f64, Rc<Printed>)> = x.least.iter().map(|&(s, p)| (p, self.printed(side, physics, r - 1, s))).collect();
                 let rest = n.pow(r as u32 - 1);
-                self.made += (rest * next.len()) as u64;
+                // The reward, the products, and the one with what an ended game is worth.
+                let ways = next.len() + (x.least_ended > 0.0) as usize;
+                self.made += if ways > 0 { (rest * (1 + ways)) as u64 } else { 0 };
                 for k in 0..rest {
                     low.push(worst - self.shift + gamma * fsum(next.iter().map(|(p, v)| p * v.low.all[k]).chain([x.least_ended * ended])));
                 }
-                let (later, products) = x.most.best(0.0, |s| {
+                let mut made = Made::default();
+                let later = x.most.best(0.0, &mut made, |s| {
                     let v = self.printed(side, physics, r - 1, s);
                     (v.high.clone(), v.best)
                 });
-                self.made += products;
+                self.made += made.all() + 2 + (x.most_ended > 0.0) as u64;
                 high.push(best - self.shift + gamma * (later + x.most_ended * ended));
             }
         }

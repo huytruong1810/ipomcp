@@ -1221,7 +1221,7 @@ impl LevelOne {
 }
 
 /// What it counts to add up `n` numbers.
-fn all_of(n: usize) -> u64 {
+pub(super) fn all_of(n: usize) -> u64 {
     if n > 1 { n as u64 } else { 0 }
 }
 
