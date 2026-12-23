@@ -707,6 +707,12 @@ pub fn main(argv: &[String]) -> Result<(), String> {
                 write("no problem", json!({}), Ok(Map::new()))?;
                 continue;
             };
+            if args.has("digests") {
+                for line in digests(&problem).map_err(|e| e.to_string())? {
+                    writeln!(out, "{line}").map_err(|e| e.to_string())?;
+                }
+                continue;
+            }
             refuse(&problem, &known)?;
             let physics = &problem.physics;
             let history: Vec<J> = problem.history.iter().map(|&(a, o)| json!([physics.action_name(0, a), physics.obs_value(o).to_json()])).collect();
@@ -737,6 +743,28 @@ pub fn main(argv: &[String]) -> Result<(), String> {
     // Enumeration recurses as deep as the horizon times the level.
     std::thread::scope(|scope| std::thread::Builder::new().stack_size(512 << 20).spawn_scoped(scope, run).expect("a thread").join())
         .map_err(|_| "a decision panicked".to_string())?
+}
+
+/// Agent i's beliefs if the other agent is at one level for sure, for the levels of `refuse`: those before each own step and the one of the decision, a
+/// line for each in the form of a list of known beliefs. Nothing is decided.
+fn digests(problem: &Problem) -> Result<Vec<String>, Error> {
+    let (mut judge, mut lines, steps) = (Judge::new(problem), Vec::new(), problem.history.len());
+    for level in 0..=if steps == 0 { 3 } else { 2 } {
+        let mut now = judge.at_start(level);
+        for n in 0..=steps {
+            let said = if n == steps { "decided here" } else { "passed through on the way to a later decision" };
+            let digest = belief::digest_of(&now);
+            lines.push(format!("{}\t{}\t{}\t{digest}\t{said}: levels of the other agent, {steps} steps, seed {}", problem.domain, level + 1, problem.horizon, problem.seed));
+            let Some(&(a, o)) = problem.history.get(n) else { break };
+            let model = judge.own(now);
+            now = match belief::update(&mut judge.bank, &model, a, o, Some(false)) {
+                Ok(next) => next.belief,
+                Err(Error::Unsupported(_)) => break,
+                Err(e) => return Err(e),
+            };
+        }
+    }
+    Ok(lines)
 }
 
 /// No belief of the study: agent i's belief if the other agent is at one level for sure, for the levels that the study has.
@@ -802,4 +830,18 @@ pub mod problems {
     ];
     /// More of them, which take the exact solver too long.
     pub const LONG: (&str, usize, usize, std::ops::Range<u64>) = ("tiger-joint-v2", 3, 0, 2..6);
+
+    /// Prints the beliefs that the checks meet, for the lists of what no later draw may use.
+    #[test]
+    #[ignore]
+    fn beliefs_of_the_checks() {
+        for (domain, horizon, steps, seeds) in PROBLEMS.into_iter().chain([LONG]).filter(|x| x.0 != "small") {
+            for seed in seeds {
+                crate::belief::reset();
+                if let Some(problem) = problem(domain, horizon, steps, seed) {
+                    super::digests(&problem).unwrap().iter().for_each(|line| println!("{line}, a check"));
+                }
+            }
+        }
+    }
 }
