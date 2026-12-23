@@ -177,7 +177,7 @@ impl Floor {
             let average = side.average(s, a);
             reward += p * average.reward;
             *if search { &mut counts.rows[1] } else { &mut counts.updates[1] } += average.own;
-            counts.added[1] += (average.reward != 0.0) as u64;
+            counts.added[1] += average.added + (average.reward != 0.0) as u64;
             flat.extend(average.rows.iter().map(|&(o, t, w)| (o, t, p * w)));
         }
         flat.sort_unstable_by_key(|x| (x.0, x.1));
@@ -353,6 +353,8 @@ impl Floor {
         }
         let p = &mut self.points[point as usize];
         counts.reads[1] += (4 * to.len() + 2 * p.lo.len()) as u64;
+        // The reward is one of the numbers in both sums.
+        counts.added[1] += if reward != 0.0 { 2 } else { 0 };
         p.wide[a] = wide;
         p.learn(a, lo, up);
     }

@@ -461,8 +461,9 @@ fn row(problem: &Problem, args: &Args, draw: usize) -> Result<Map<String, J>, St
     out.insert("work".into(), J::from(c.work()));
     out.insert("reads".into(), J::from(c.reads.iter().sum::<u64>()));
     // The rule of counting of the comparisons: the work, the bookkeeping, what neither holds, and the making of the tables over physical states.
-    out.insert("everything".into(), J::from(c.all() + minds.table_products().iter().sum::<u64>()));
+    out.insert("everything".into(), J::from(c.all() + minds.table_counts().iter().sum::<u64>()));
     out.insert("table_products".into(), J::from(minds.table_products().to_vec()));
+    out.insert("table_counts".into(), J::from(minds.table_counts().to_vec()));
     out.insert("histories".into(), J::from(tree.nodes.len()));
     // Every counter by itself, by level of the agent whose problem it is.
     let kinds = [("rows", c.rows), ("updates", c.updates), ("vectors", c.vectors), ("plans", c.plans), ("lookups", c.lookups), ("asked", c.asked), ("reads", c.reads), ("scaled", c.scaled), ("equal", c.equal), ("added", c.added), ("rounds", c.rounds)];

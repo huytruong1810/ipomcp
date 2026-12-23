@@ -12,7 +12,9 @@
 //! All numbers of one kind stand in one list, a row for each state, so that an entry asks for no memory of its own.
 //!
 //! `table_products` counts one for every expected reward and one for every product of a probability with a likelihood, with the share of an action
-//! of level 0, or with a later entry.
+//! of level 0, or with a later entry. `table_counts` has also what is added up without being such a product and what is compared: of numbers that are
+//! added up to one all count, of one that stands alone none; so does every number that is compared to find beliefs and laws that are equal, or next
+//! actions that are never needed. The largest and the smallest of a row do not count.
 //! Transitions and observation laws themselves belong to the physics and are not counted.
 //!
 //! Beyond the last step an upper entry is moved up and a lower one down by `PAD` of the largest return, which is more than rounding can move it:
@@ -29,6 +31,19 @@ pub(super) mod tests;
 
 /// 64 units in the last place, for each step.
 const PAD: f64 = 1.0 / (1u64 << 46) as f64;
+
+/// What tables take beside the products.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct More {
+    /// Numbers added up that are no products.
+    pub added: u64,
+    pub compared: u64,
+}
+
+/// What it counts to add up `n` numbers.
+pub(super) fn all_of(n: usize) -> u64 {
+    if n > 1 { n as u64 } else { 0 }
+}
 
 /// One joint action at one state: the expected reward and the successors that do not end the episode.
 pub struct Event {
@@ -53,6 +68,8 @@ pub struct Average {
     pub rows: Box<[(u32, u32, f64)]>,
     /// The products behind it, as `Event::own` counts them, over all actions of the other agent.
     pub own: u64,
+    /// The probabilities of one observation and one next state that were added up.
+    pub added: u64,
 }
 
 /// Bounds on the return from one state with r steps to go, by (own first action, the other's first action): `[a * others + b]`.
@@ -164,6 +181,7 @@ pub struct Side {
     /// What an entry is moved outward by, by steps to go.
     pads: Vec<f64>,
     made: u64,
+    more: More,
     paper: Paper,
 }
 
@@ -203,15 +221,22 @@ pub(super) fn largest(values: impl IntoIterator<Item = f64>) -> f64 {
 }
 
 /// The same states with the same weights, up to rounding; `scale` is what the weights of `x` and of `y` are multiplied with first.
-fn same_law(x: &[(u32, f64)], y: &[(u32, f64)], scale: (f64, f64)) -> bool {
+fn same_law(x: &[(u32, f64)], y: &[(u32, f64)], scale: (f64, f64), more: &mut More) -> bool {
     let near = |a: f64, b: f64| (a - b).abs() <= 8.0 * f64::EPSILON * a;
-    x.len() == y.len() && x.iter().zip(y).all(|(a, b)| a.0 == b.0 && near(a.1 * scale.0, b.1 * scale.1))
+    let mut same = |(a, b): (&(u32, f64), &(u32, f64))| {
+        more.compared += 1;
+        a.0 == b.0 && near(a.1 * scale.0, b.1 * scale.1)
+    };
+    x.len() == y.len() && x.iter().zip(y).all(&mut same)
 }
 
 /// Terms of the same state added up, sorted by state, at the end of `out`.
-fn merge(terms: &mut [(u32, f64)], out: &mut Vec<(u32, f64)>) {
+fn merge(terms: &mut [(u32, f64)], out: &mut Vec<(u32, f64)>, more: &mut More) {
     terms.sort_unstable_by_key(|x| x.0);
-    out.extend(terms.chunk_by(|x, y| x.0 == y.0).map(|x| (x[0].0, total(x.len(), |k| x[k].1))));
+    out.extend(terms.chunk_by(|x, y| x.0 == y.0).map(|x| {
+        more.added += all_of(x.len());
+        (x[0].0, total(x.len(), |k| x[k].1))
+    }));
 }
 
 impl<'a> Beliefs<'a> {
@@ -220,14 +245,22 @@ impl<'a> Beliefs<'a> {
         from.zip(self.ends).map(move |(from, &to)| &self.shared[from as usize..to as usize])
     }
 
-    fn same(self, other: Beliefs) -> bool {
-        let all = || self.shared().all(|x| other.shared().any(|y| same_law(x, y, (1.0, 1.0))));
-        self.ends.len() == other.ends.len() && same_law(self.alone, other.alone, (1.0, 1.0)) && all()
+    fn same(self, other: Beliefs, more: &mut More) -> bool {
+        self.ends.len() == other.ends.len()
+            && same_law(self.alone, other.alone, (1.0, 1.0), more)
+            && self.shared().all(|x| other.shared().any(|y| same_law(x, y, (1.0, 1.0), more)))
     }
 
     /// The best that can be made of them, and the products taken. `value` gives a state's upper bounds by the next own action and the best of them;
     /// differences up to `slack` do not count when two next actions are compared. `terms` and `values` are written over.
-    fn best<T: AsRef<[f64]>>(self, slack: f64, terms: &mut Vec<f64>, values: &mut Vec<f64>, mut value: impl FnMut(u32) -> (T, f64)) -> (f64, u64) {
+    fn best<T: AsRef<[f64]>>(
+        self,
+        slack: f64,
+        terms: &mut Vec<f64>,
+        values: &mut Vec<f64>,
+        more: &mut More,
+        mut value: impl FnMut(u32) -> (T, f64),
+    ) -> (f64, u64) {
         terms.clear();
         terms.extend(self.alone.iter().map(|&(s, w)| w * value(s).1));
         let mut products = terms.len();
@@ -235,7 +268,12 @@ impl<'a> Beliefs<'a> {
             values.clear();
             belief.iter().for_each(|x| values.extend_from_slice(value(x.0).0.as_ref()));
             let n = values.len() / belief.len();
-            let as_good = |a: usize, b: usize| values.chunks_exact(n).all(|q| q[a] + slack >= q[b]);
+            let mut as_good = |a: usize, b: usize| {
+                values.chunks_exact(n).all(|q| {
+                    more.compared += 1;
+                    q[a] + slack >= q[b]
+                })
+            };
             let mut left: u32 = (1 << n) - 1;
             for b in 0..n {
                 if (0..n).any(|a| a != b && left >> a & 1 == 1 && as_good(a, b)) {
@@ -245,6 +283,8 @@ impl<'a> Beliefs<'a> {
             products += left.count_ones() as usize * belief.len();
             terms.push(largest((0..n).filter(|a| left >> a & 1 == 1).map(|a| total(belief.len(), |k| belief[k].1 * values[k * n + a]))));
         }
+        // The best behind each of these beliefs is a sum already; its place in this one counts too.
+        more.added += if terms.len() > 1 { self.ends.len() as u64 } else { 0 };
         (total(terms.len(), |k| terms[k]), products as u64)
     }
 }
@@ -254,19 +294,20 @@ impl Later {
     /// From (observation, next state, weight) and, where the weights are probabilities, those of the next states.
     pub(super) fn new(rows: Vec<(u32, u32, f64)>, to: &[(u32, f64)]) -> Later {
         let mut paper = Paper { rows, to: to.to_vec(), ..Paper::default() };
-        paper.sort_out();
+        paper.sort_out(&mut More::default());
         Later { alone: paper.alone.into(), shared: paper.shared.into(), ends: paper.ends.into() }
     }
 
     /// `Beliefs::best`.
     pub(super) fn best<T: AsRef<[f64]>>(&self, slack: f64, value: impl FnMut(u32) -> (T, f64)) -> (f64, u64) {
-        Beliefs { alone: &self.alone, shared: &self.shared, ends: &self.ends }.best(slack, &mut Vec::new(), &mut Vec::new(), value)
+        let beliefs = Beliefs { alone: &self.alone, shared: &self.shared, ends: &self.ends };
+        beliefs.best(slack, &mut Vec::new(), &mut Vec::new(), &mut More::default(), value)
     }
 }
 
 impl Paper {
     /// What `rows` leave to believe about the next state, whose probabilities are in `to`.
-    fn sort_out(&mut self) {
+    fn sort_out(&mut self, more: &mut More) {
         let Paper { rows, pairs, to, alone, shared, ends, seen, kinds, .. } = self;
         [&mut *alone, shared, seen].into_iter().for_each(Vec::clear);
         ends.clear();
@@ -278,13 +319,14 @@ impl Paper {
             pairs.clear();
             pairs.extend(behind.iter().map(|x| (x.1, x.2)));
             let from = seen.len();
-            merge(pairs, seen);
+            merge(pairs, seen, more);
             let belief = &seen[from..];
             if belief.len() == 1 {
                 alone.extend(seen.pop());
                 continue;
             }
-            let known = kinds.iter().filter(|x| x.2).find(|x| same_law(&seen[x.0.clone()], belief, (belief[0].1, seen[x.0.start].1))).map(|x| x.1);
+            let alike = |x: &&(Range<usize>, usize, bool)| same_law(&seen[x.0.clone()], belief, (belief[0].1, seen[x.0.start].1), more);
+            let known = kinds.iter().filter(|x| x.2).find(alike).map(|x| x.1);
             kinds.push((from..seen.len(), known.unwrap_or(n), known.is_none()));
             n += known.is_none() as usize;
         }
@@ -294,23 +336,20 @@ impl Paper {
             for k in 0..all().next().map_or(0, <[_]>::len) {
                 pairs.clear();
                 pairs.extend(all().map(|x| x[k]));
+                more.added += all_of(pairs.len());
                 shared.push((pairs[0].0, total(pairs.len(), |k| pairs[k].1)));
             }
             ends.push(shared.len() as u32);
         }
         pairs.clear();
         pairs.append(alone);
-        merge(pairs, alone);
+        merge(pairs, alone, more);
         for x in alone.iter_mut().filter(|x| shared.iter().all(|y| y.0 != x.0)) {
             // Every observation gives this state away.
             if let Some(all) = to.iter().find(|y| y.0 == x.0) {
                 x.1 = all.1;
             }
         }
-    }
-
-    fn beliefs(&self) -> Beliefs<'_> {
-        Beliefs { alone: &self.alone, shared: &self.shared, ends: &self.ends }
     }
 }
 
@@ -372,8 +411,8 @@ impl Places {
     }
 
     /// The number of these beliefs and of this law among those of the state whose line is being written.
-    fn entry(&mut self, new: &Place, beliefs: Beliefs, law: &[(u32, f64)]) -> (u32, u32) {
-        let known = self.laters[new.laters.start..].iter().position(|x| self.beliefs(x).same(beliefs));
+    fn entry(&mut self, new: &Place, beliefs: Beliefs, law: &[(u32, f64)], more: &mut More) -> (u32, u32) {
+        let known = self.laters[new.laters.start..].iter().position(|x| self.beliefs(x).same(beliefs, more));
         let later = known.unwrap_or_else(|| {
             let (from, end) = (self.pairs.len(), self.ends.len());
             self.pairs.extend(beliefs.alone.iter().chain(beliefs.shared));
@@ -387,7 +426,7 @@ impl Places {
             }
             self.laters.len() - 1 - new.laters.start
         });
-        let known = self.moves[new.moves.start..].iter().position(|x| same_law(&self.pairs[x.clone()], law, (1.0, 1.0)));
+        let known = self.moves[new.moves.start..].iter().position(|x| same_law(&self.pairs[x.clone()], law, (1.0, 1.0), more));
         let moves = known.unwrap_or_else(|| {
             self.moves.push(self.pairs.len()..self.pairs.len() + law.len());
             self.pairs.extend_from_slice(law);
@@ -426,6 +465,7 @@ impl Side {
             kept: [0, 1].map(|_| entries.map(|_| by_steps(horizon, Vec::new))),
             pads,
             made: 0,
+            more: More::default(),
             paper: Paper::default(),
         }
     }
@@ -437,6 +477,11 @@ impl Side {
     /// The products behind all entries made so far.
     pub fn table_products(&self) -> u64 {
         self.made
+    }
+
+    /// All that these entries have taken: products, and numbers added up and compared.
+    pub fn table_counts(&self) -> u64 {
+        self.made + self.more.added + self.more.compared
     }
 
     /// What rounding may explain in an entry with r steps to go.
@@ -492,8 +537,13 @@ impl Side {
         let own = (self.others + rows.len()) as u64;
         rows.retain(|x| x.2 > 0.0);
         rows.sort_unstable_by_key(|x| (x.0, x.1));
-        let rows = rows.chunk_by(|x, y| (x.0, x.1) == (y.0, y.1)).map(|x| (x[0].0, x[0].1, total(x.len(), |k| x[k].2))).collect();
-        let x = Rc::new(Average { reward, rows, own });
+        let mut added = 0;
+        let rows = rows.chunk_by(|x, y| (x.0, x.1) == (y.0, y.1)).map(|x| {
+            added += all_of(x.len());
+            (x[0].0, x[0].1, total(x.len(), |k| x[k].2))
+        });
+        let rows = rows.collect();
+        let x = Rc::new(Average { reward, rows, own, added });
         self.averages[state as usize].as_mut().unwrap()[a] = Some(x.clone());
         x
     }
@@ -571,11 +621,11 @@ impl Side {
                 }
             }
             to.clear();
-            merge(pairs, to);
+            merge(pairs, to, &mut self.more);
             if to.len() > 1 {
                 self.sights(a, known);
                 self.made += self.paper.rows.len() as u64;
-                self.paper.sort_out();
+                self.paper.sort_out(&mut self.more);
             } else {
                 // With one next state every observation gives it away.
                 let Paper { alone, shared, ends, to, .. } = &mut self.paper;
@@ -583,8 +633,8 @@ impl Side {
                 shared.clear();
                 ends.clear();
             }
-            let places = &mut self.places[known as usize];
-            let entry = places.entry(&new, self.paper.beliefs(), &self.paper.to);
+            let (places, Paper { alone, shared, ends, to, .. }) = (&mut self.places[known as usize], &self.paper);
+            let entry = places.entry(&new, Beliefs { alone, shared, ends }, to, &mut self.more);
             places.entries.push(entry);
         }
         let places = &mut self.places[known as usize];
@@ -605,7 +655,7 @@ impl Side {
         for i in place.map_or(0..0, |p| self.places[k].of[p].next.clone()) {
             self.upper(r - 1, self.places[k].next[i], known);
         }
-        let Side { uppers, places, paper: Paper { later, terms, values, .. }, .. } = self;
+        let Side { uppers, places, more, paper: Paper { later, terms, values, .. }, .. } = self;
         let (below, here) = uppers[k].split_at_mut(r);
         let row = here[0].add(state);
         let (entries, best) = here[0].row_mut(row).split_at_mut(n * width);
@@ -618,14 +668,18 @@ impl Side {
             later.clear();
             for x in &places.laters[place.laters.clone()] {
                 // At most n - 1 actions are left out one after the other: together less than half of the pad.
-                let (best, products) = places.beliefs(x).best(self.pads[r] / (2 * n) as f64, terms, values, |s| {
+                let (best, products) = places.beliefs(x).best(self.pads[r] / (2 * n) as f64, terms, values, more, |s| {
                     let below = &below.of(s)[n * width..];
                     (&below[..n], below[n])
                 });
                 self.made += products;
                 later.push(self.gamma * best + self.pads[r]);
             }
-            entries.iter_mut().zip(&places.entries[place.entries..]).for_each(|(x, k)| *x += later[k.0 as usize]);
+            for (x, &(k, law)) in entries.iter_mut().zip(&places.entries[place.entries..]) {
+                *x += later[k as usize];
+                // The reward and what comes later, unless every move ends the game.
+                more.added += if places.moves[place.moves.start + law as usize].is_empty() { 0 } else { 2 };
+            }
         }
         best.iter_mut().zip(entries.chunks_exact(width)).for_each(|(x, by_other)| *x = largest(by_other.iter().copied()));
         best[n] = largest(best[..n].iter().copied());
@@ -664,10 +718,11 @@ impl Side {
         for entry in own.clone().filter(|_| place.is_some()) {
             // Entries with the same law of the next state share what comes later.
             let places = &self.places[k];
+            let law = &places.pairs[places.law(place.unwrap(), entry)];
+            self.more.added += if law.is_empty() { 0 } else { 2 };
             let x = match places.twin(place.unwrap(), own.start, entry) {
                 Some(twin) => later[twin - own.start],
                 None => {
-                    let law = &places.pairs[places.law(place.unwrap(), entry)];
                     self.made += law.len() as u64;
                     self.gamma * total(law.len(), |i| law[i].1 * below[r - 1].of(law[i].0)[all + a]) - self.pads[r]
                 }

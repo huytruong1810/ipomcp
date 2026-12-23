@@ -388,6 +388,11 @@ impl Minds {
         [0, 1].map(|k| self.side[k].table_products())
     }
 
+    /// The same with what the tables added up and compared besides.
+    pub fn table_counts(&self) -> [u64; 2] {
+        [0, 1].map(|k| self.side[k].table_counts())
+    }
+
     /// Before every step of any search: is the cap reached? All that is proven so far stays proven.
     fn allowed(&mut self) -> Result<(), Error> {
         self.steps += 1;

@@ -221,7 +221,8 @@ impl Spot {
             self.parts.iter_mut().zip(at).for_each(|(p, w)| *p = max(0.0, *p - whole * w));
             self.parts[k] = whole;
             (self.tile, self.slip, self.seen) = (next[k], f64::NAN, 0);
-            products += 2 * at.len();
+            // The divisions, the products, and what these are taken from.
+            products += 3 * at.len();
         }
         products
     }
@@ -270,6 +271,9 @@ fn divide<'a>(corners: impl Iterator<Item = &'a Place> + Clone, at: &[f64]) -> (
     (point, part.into_iter().enumerate().filter(|x| x.1 > 0.0).collect())
 }
 
+/// The division and the three numbers beside it in `crossing`.
+const CROSSING: u64 = 4;
+
 /// Where a linear function is 0 between the corners of its largest and its smallest value, as a mixture of the corners.
 fn crossing(value: &[f64]) -> Vec<f64> {
     let (k, l) = (argmax(value.iter().copied()).unwrap(), argmin(value.iter().copied()).unwrap());
@@ -290,10 +294,11 @@ fn sliver(over: &[f64], near: f64) -> Option<Vec<f64>> {
 }
 
 /// Where the best plans of two corners meet, each as far ahead of the other as possible at some corner. `returns` by corner and plan.
-fn meeting(returns: &[Vec<f64>], near: f64) -> Option<Vec<f64>> {
+fn meeting(returns: &[Vec<f64>], near: f64, reads: &mut u64) -> Option<Vec<f64>> {
     let mut best: Vec<usize> = returns.iter().map(|r| argmax(r.iter().copied()).unwrap()).collect();
     best.sort_unstable();
     best.dedup();
+    *reads += returns.iter().map(|r| r.len()).sum::<usize>() as u64 + (best.len() * (best.len() - 1) * returns.len()) as u64 + CROSSING;
     let mut widest: Option<(f64, Vec<f64>)> = None;
     for (i, &p) in best.iter().enumerate() {
         for &q in &best[i + 1..] {
@@ -310,8 +315,11 @@ fn meeting(returns: &[Vec<f64>], near: f64) -> Option<Vec<f64>> {
 
 /// Where the best plan of a corner meets the upper value of an action, so that the action is out on about as large a part as possible, if on
 /// more than `least`. `up` by corner and action.
-fn leaving(up: &[&[f64]], returns: &[Vec<f64>], possible: u32, near: f64, least: f64) -> Option<Vec<f64>> {
+fn leaving(up: &[&[f64]], returns: &[Vec<f64>], possible: u32, near: f64, least: f64, reads: &mut u64) -> Option<Vec<f64>> {
     let mut widest = (least, None);
+    // For each corner its best plan; for each action the two ends of a difference at every corner, their place in a sum, and what part one sum is.
+    let by_corner = returns[0].len() + possible.count_ones() as usize * (3 * up.len() + 3);
+    *reads += (up.len() * by_corner) as u64 + CROSSING;
     for best in returns.iter().map(|r| argmax(r.iter().copied()).unwrap()) {
         for y in bits(possible) {
             let over: Vec<f64> = up.iter().zip(returns).map(|(up, r)| r[best] - up[y]).collect();
@@ -327,8 +335,10 @@ fn leaving(up: &[&[f64]], returns: &[Vec<f64>], possible: u32, near: f64, least:
 
 /// The part around a corner where the best plan there returns more than the upper values of all actions but one, so that it is closed, if it is
 /// more than `least` of the simplex: a cut that makes it, one of at most K - 1. `up` by corner and action.
-fn closing(up: &[&[f64]], returns: &[Vec<f64>], possible: u32, near: f64, least: f64) -> Option<Vec<f64>> {
+fn closing(up: &[&[f64]], returns: &[Vec<f64>], possible: u32, near: f64, least: f64, reads: &mut u64) -> Option<Vec<f64>> {
     let mut largest = (least, None);
+    // Each difference is one of three numbers.
+    *reads += (up.len() * (returns[0].len() + 3 * possible.count_ones() as usize)) as u64;
     for (k, best) in returns.iter().map(|r| argmax(r.iter().copied()).unwrap()).enumerate() {
         // Behind the cut the plan is ahead by more than rounding.
         let over = |l: usize, y: usize| returns[l][best] - up[l][y] - 2.0 * near;
@@ -336,7 +346,8 @@ fn closing(up: &[&[f64]], returns: &[Vec<f64>], possible: u32, near: f64, least:
         if (possible & !out).count_ones() != 1 {
             continue;
         }
-        // How far the part goes towards each other corner.
+        // How far the part goes towards each other corner: two differences, a division and the two numbers in it; and the parts multiplied.
+        *reads += (9 * (up.len() - 1) * out.count_ones() as usize + up.len()) as u64;
         let far = |l: usize| bits(out).map(|y| (over(k, y), over(l, y))).map(|(here, there)| if there < 0.0 { here / (here - there) } else { 1.0 }).fold(1.0, min);
         let far: Vec<f64> = (0..up.len()).map(|l| if l == k { 1.0 } else { far(l) }).map(|x| if x > 1.0 - 1e-9 { 1.0 } else { x }).collect();
         let part: f64 = far.iter().product();
@@ -558,6 +569,7 @@ impl Minds {
             return Err(undecided());
         }
         let simplices = &mut self.cells[agent].cells[id].simplices;
+        self.counts.reads[1] += simplices.len() as u64;
         let widest = argmax(simplices.iter().map(|s| s.volume)).unwrap();
         let corner = match simplices[widest].ask {
             Some(k) => simplices[widest].corners[k].clone(),
@@ -685,7 +697,7 @@ impl Minds {
 
     /// What is known at the corners of a simplex, and with that about its inside.
     fn look_inside(&mut self, agent: usize, cell: usize, x: &mut Simplex, latest: bool) -> Next {
-        let (n, near, chart) = (self.side[agent].n, self.near(agent), self.cells[agent].cells[cell].chart);
+        let (near, chart) = (self.near(agent), self.cells[agent].cells[cell].chart);
         let live: Vec<usize> = (0..x.corners.len()).filter(|&k| x.corners[k].weight > 0.0).collect();
         live.iter().for_each(|&k| self.read(agent, chart, &x.corners[k], latest));
         self.counts.reads[1] += live.len() as u64;
@@ -712,8 +724,8 @@ impl Minds {
             plans.iter().map(one).collect::<Vec<f64>>()
         };
         let returns: Vec<Vec<f64>> = spots.iter().zip(&around).map(returned).collect();
-        self.counts.asked[1] += ((plans.len() - 1) * around.iter().map(|a| a.len()).sum::<usize>()) as u64;
-        self.counts.reads[1] += (plans.len() * live.len() * n) as u64;
+        self.counts.asked[1] += ((plans.len() - 1) * around.iter().map(|a| a.len() + 1).sum::<usize>()) as u64;
+        let mut read = 0;
         let up: Vec<&[f64]> = spots.iter().map(|s| &s.up[..]).collect();
         let (corners, small) = (0..live.len(), self.small());
         let (mut possible, mut level) = (x.possible, None);
@@ -721,12 +733,15 @@ impl Minds {
             let mut around = None;
             let out = (0..plans.len()).any(|p| {
                 let over: Vec<f64> = corners.clone().map(|k| returns[k][p] - up[k][y]).collect();
+                read += 2 * live.len();
                 if around.is_none() && over.iter().all(|&d| d >= -near) {
                     let part_of_volume = |at: &[f64]| {
                         let of = |k: usize| at[k] / x.corners[live[k]].weight;
                         of(argmax(over.iter().copied()).unwrap()) / corners.clone().map(of).sum::<f64>()
                     };
                     around = sliver(&over, near).filter(|at| part_of_volume(at) * x.volume < small);
+                    // The place of the cut, and what part of the volume is left there.
+                    read += 6 + live.len();
                 }
                 over.iter().all(|&d| d > near)
             });
@@ -736,6 +751,7 @@ impl Minds {
                 level = level.or(around);
             }
         }
+        self.counts.reads[1] += read as u64;
         assert!(possible != 0, "An action is always left");
         x.possible = possible;
         let whole = |cut: Vec<f64>| {
@@ -747,6 +763,8 @@ impl Minds {
             return whole(cut);
         }
         let top: Vec<f64> = up.iter().map(|up| bits(possible).fold(f64::NEG_INFINITY, |m, y| max(m, up[y]))).collect();
+        // The largest upper value at each corner, which plan reaches it everywhere, and what lies between it and the best plan there.
+        self.counts.reads[1] += (live.len() * (possible.count_ones() as usize + 2 * plans.len() + 2)) as u64;
         let first = |p: usize| self.cells[agent].plans[plans[p]].1;
         let everywhere = |y: usize| (0..plans.len()).any(|p| first(p) == y && corners.clone().all(|k| returns[k][p] >= top[k] - near));
         if possible.count_ones() == 1 || bits(possible).all(everywhere) {
@@ -759,11 +777,11 @@ impl Minds {
             return Next::Open;
         }
         let cut = match x.ask {
-            Some(_) => {
-                self.counts.reads[1] += (live.len() * live.len() * possible.count_ones() as usize) as u64;
-                closing(&up, &returns, possible, near, WORTH)
-            }
-            None => meeting(&returns, near).or_else(|| leaving(&up, &returns, possible, near, 0.0)),
+            Some(_) => closing(&up, &returns, possible, near, WORTH, &mut self.counts.reads[1]),
+            None => match meeting(&returns, near, &mut self.counts.reads[1]) {
+                None => leaving(&up, &returns, possible, near, 0.0, &mut self.counts.reads[1]),
+                found => found,
+            },
         };
         cut.map_or(Next::Open, whole)
     }
@@ -773,7 +791,7 @@ impl Minds {
         // A part of a belief counts the more, the less likely the corner's history was.
         let parts: Vec<f64> = x.corners.iter().zip(at).map(|(c, &w)| if w > 0.0 { w / c.weight } else { 0.0 }).collect();
         let (place, pieces) = divide(x.corners.iter().map(|c| &c.place), &parts);
-        self.counts.asked[1] += (at.len() * (at.len() + 2)) as u64;
+        self.counts.asked[1] += (at.len() * (at.len() + 3)) as u64;
         let given = self.cells[agent].cells[cell].given.clone();
         let corner = self.corner(agent, &given, place);
         let total: f64 = at.iter().sum();
@@ -784,7 +802,8 @@ impl Minds {
             // The values are convex, so they lie below the mixture of those at the corners, which may be in tiles where more is known.
             let off: f64 = (0..spot.position.len()).map(|d| (mixed(&|s| s.position[d]) - spot.position[d]).abs()).sum();
             spot.up = (0..spot.up.len()).map(|y| mixed(&|s| s.up[y]) + off * self.largest[agent]).collect();
-            self.counts.asked[1] += (between.len() * (spot.position.len() + spot.up.len()) + at.len()) as u64;
+            let (length, n) = (spot.position.len(), spot.up.len());
+            self.counts.asked[1] += (at.len() + between.len() * (1 + length + n) + 2 * length + n) as u64;
             // If the corners are in one tile, so is the new one.
             if between.iter().all(|s| s.0.tile == between[0].0.tile) {
                 spot.tile = between[0].0.tile;
@@ -808,7 +827,7 @@ impl Minds {
         let mut products = spot.descend(tiles);
         if spot.slip.is_nan() {
             spot.slip = self.slip(agent, spot.off(&tiles[spot.tile]));
-            products += spot.parts.len() * spot.position.len();
+            products += (spot.parts.len() + 2) * spot.position.len();
         }
         self.survey(agent, chart, spot.tile, latest);
         let cells = &self.cells[agent];
@@ -823,7 +842,7 @@ impl Minds {
             let returns = tile.plans.iter().map(|p| spot.mixed(p.returns.iter().copied()) - spot.slip).collect::<Vec<f64>>();
             let best = argmax(returns.iter().copied()).expect("a plan");
             (spot.best, spot.reach) = (tile.plans[best].name, returns[best]);
-            products += spot.parts.len() * (spot.up.len() + tile.plans.len());
+            products += (spot.parts.len() + 1) * (spot.up.len() + tile.plans.len());
         }
         self.counts.asked[1] += products as u64;
     }
@@ -960,6 +979,7 @@ impl Minds {
         let (corners, mut plans): (Vec<u32>, _) = (x.corners.iter().map(|c| c.0).collect(), std::mem::take(&mut x.plans));
         corners.iter().for_each(|&b| self.learn_at(agent, b, latest));
         let mut changed = newer(&self.cells[agent].known, &corners, changed_last);
+        self.counts.reads[1] += corners.len() as u64;
         for name in from..known {
             let returns = corners.iter().map(|&b| self.plan_at(agent, name, b)).collect();
             let plan = Plan { name, first: self.cells[agent].plans[name].1, returns };
@@ -993,7 +1013,8 @@ impl Minds {
         x.lead.dedup();
         let out = |y: usize| plans.iter().any(|p| all.clone().all(|c| p.returns[c] - at[c].up[y] > wide));
         x.possible = (0..n).filter(|&y| !out(y)).fold(0, |m, y| m | 1 << y);
-        self.counts.reads[1] += (corners.len() * (n * plans.len() + n + plans.len())) as u64;
+        // The largest upper value and the best plan at each corner, their difference, and that between every plan and every upper value.
+        self.counts.reads[1] += (corners.len() * (2 * n * plans.len() + n + plans.len() + 2)) as u64;
         x.plans = plans;
         cells.now += 1;
         x.changed = cells.now;
@@ -1017,12 +1038,15 @@ impl Minds {
             let reach: Vec<f64> = returns.iter().map(|r| r.iter().copied().fold(f64::NEG_INFINITY, max)).collect();
             let room: Vec<f64> = x.corners.iter().zip(&reach).map(|(c, reach)| cells.known[&c.0].top() - reach).collect();
             let shares: Vec<f64> = room.iter().zip(&spot.parts).map(|(room, w)| w * room).collect();
+            // At each corner the largest upper value, the best plan, their difference, its share and that of the plan's return; the two numbers beside
+            // the sums.
+            self.counts.reads[1] += (room.len() * (self.side[agent].n + returns[0].len() + 4) + 2) as u64;
             let widest = argmax(shares.iter().copied()).unwrap();
             if room[widest] > near && shares.iter().sum::<f64>() >= spot.mixed(reach.iter().copied()) - spot.slip - spot.reach {
                 return Some(x.corners[widest].0);
             }
             let (tile, parts) = (spot.tile, spot.parts.clone());
-            match meeting(&returns, near).filter(|_| !x.known && x.volume >= self.small()) {
+            match meeting(&returns, near, &mut self.counts.reads[1]).filter(|_| !x.known && x.volume >= self.small()) {
                 Some(meeting) => _ = self.cut_tile(agent, chart, tile, &meeting),
                 None => {
                     let belief = self.cut_tile(agent, chart, tile, &parts);
@@ -1055,7 +1079,7 @@ impl Minds {
         let slip = self.slip(agent, 0.0);
         let cells = &mut self.cells[agent];
         let above: Vec<f64> = (0..self.side[agent].n).map(|y| corners.iter().zip(at).map(|(c, w)| w / total * cells.known[&c.0].up[y]).sum::<f64>() + slip).collect();
-        self.counts.asked[1] += ((above.len() + 1) * at.len()) as u64;
+        self.counts.asked[1] += ((above.len() + 3) * at.len() + 2 * above.len()) as u64;
         let known = cells.known.get_mut(&belief).unwrap();
         if above.iter().zip(&known.up).any(|(above, up)| above < up) {
             known.up.iter_mut().zip(&above).for_each(|(up, &above)| *up = min(*up, above));
@@ -1116,6 +1140,7 @@ impl Minds {
         for &(s, p) in self.floor[agent].support(belief).iter() {
             let average = self.side[agent].average(s, action);
             self.counts.updates[1] += average.own;
+            self.counts.added[1] += average.added;
             flat.extend(average.rows.iter().map(|&(o, t, w)| (o, t, p * w)));
         }
         flat.sort_unstable_by_key(|x| (x.0, x.1));

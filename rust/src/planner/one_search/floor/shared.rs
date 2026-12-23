@@ -105,7 +105,7 @@ impl Floor {
         if ratio > 0.0 {
             for y in bits(v.possible) {
                 self.points[point as usize].learn(y, f64::NEG_INFINITY, table[y] + ratio * solved.less[y]);
-                counts.asked[1] += 1;
+                counts.asked[1] += 2;
                 counts.reads[1] += 2 * side.n as u64;
             }
             v = self.verdict(side.gamma, counts, point, rounding);
@@ -147,6 +147,8 @@ impl Floor {
             shared.follows.insert((point, a as u8), p.below[a].is_some());
         }
         let less: Box<[f64]> = p.up.iter().zip(table.iter()).map(|(up, table)| min(0.0, up - table)).collect();
+        // The difference, and the largest that any model has for this action.
+        counts.reads[1] += 3 * side.n as u64;
         shared.most.resize(side.n, 0.0);
         shared.most.iter_mut().zip(less.iter()).for_each(|(most, less)| *most = max(*most, -less));
         shared.order.insert(0, shared.solved.len() as u32);
@@ -167,8 +169,8 @@ impl Floor {
     /// over states.
     pub fn tell(&self, counts: &mut Counts, first: usize, belief: &[(u32, f64)], table: &[f64], up: &mut [f64]) {
         let shared = self.shared.as_ref().expect("the solved models");
-        let mut asked = up.len();
-        // A ratio up to this one lowers no value, whichever model it comes from.
+        // A ratio up to this one lowers no value, whichever model it comes from: for each action a division and the two numbers above it.
+        let mut asked = 3 * up.len();
         let useless = |up: &[f64]| (0..up.len()).filter(|&y| shared.most[y] > 0.0).map(|y| (table[y] - up[y]) / shared.most[y]).fold(f64::INFINITY, min);
         let mut least = useless(up);
         for solved in shared.solved[first..].iter().rev() {
@@ -183,7 +185,7 @@ impl Floor {
             if ratio > least {
                 up.iter_mut().enumerate().for_each(|(y, value)| *value = min(*value, table[y] + ratio * solved.less[y]));
                 least = useless(up);
-                asked += 2 * up.len();
+                asked += 5 * up.len();
             }
         }
         counts.asked[1] += asked as u64;
@@ -225,6 +227,7 @@ impl Floor {
         let opening = self.beliefs[p.belief as usize].opened[a].as_ref().expect("a known update");
         let average = side.average(s, a);
         counts.plans[1] += average.own;
+        counts.added[1] += average.added;
         let mut later = 0.0;
         for &(o, to, w) in average.rows.iter() {
             later += w * match opening.by_observation.binary_search_by_key(&o, |x| x.0) {
