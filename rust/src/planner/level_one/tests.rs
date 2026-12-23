@@ -309,6 +309,26 @@ fn vectors_that_are_left_out_are_not_missed() {
     assert_eq!((one.counts.compared, one.counts.kept), (9 + 6 + 1 + 3, 2));
 }
 
+/// Plans behind a move are put together one group of observations after the other. Every number of them is a sum of two, and both count.
+#[test]
+fn sums_of_crossed_plans_are_counted() {
+    let physics = variants::physics("tiger-joint-v1").unwrap();
+    let [mut one, mut by_hand] = [0, 1].map(|_| LevelOne::new(&physics, 1, GAMMA, 3, 2));
+    let list = one.list(vec![0, 1, 2]);
+    // On three places two plans behind one group and three behind another one, each of them the best one somewhere.
+    let (two, three) = (vec![4.0, 0.0, 0.0, 0.0, 4.0, 0.0], vec![0.0, 0.0, 2.0, 1.0, 1.0, 0.0, 0.0, 2.0, 1.0]);
+    let open = [&two, &three].map(|x| Vectors { width: 3, numbers: x.clone() }).into();
+    one.returns.insert((list, 0, 2), Rc::new(Returns { fixed: vec![0.5, 0.0, 0.0], open }));
+    let plans = one.plans_with(list, 0, 2).unwrap();
+    let first = by_hand.useful(vec![4.5, 0.0, 0.0, 0.5, 4.0, 0.0], 3);
+    let crossed: Vec<f64> = first.each().flat_map(|x| three.chunks_exact(3).flat_map(move |y| x.iter().zip(y).map(|(x, y)| x + y))).collect();
+    assert_eq!((first.len(), crossed.len()), (2, 18));
+    assert_eq!(plans.numbers, by_hand.useful(crossed, 3).numbers);
+    // Two vectors of three numbers, then six.
+    assert_eq!(one.counts.compared, by_hand.counts.compared + 2 * (2 * 3 + 6 * 3));
+    assert_eq!(one.counts.kept, by_hand.counts.kept);
+}
+
 /// The work that the stores show: every number in them was worked out once. Six sums: the averaged law; the probabilities added up for it; both tables
 /// and the vectors; the beliefs; what was read with a belief to solve minds; the probabilities of the beliefs formed behind others.
 fn recount(one: &LevelOne) -> [u64; 6] {

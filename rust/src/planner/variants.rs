@@ -1,5 +1,6 @@
 //! The domains with other sensor numbers or start cells, for programs under development, and problem files that name them. States, actions,
-//! observations, rewards, horizon and discount are the study's. The reasons for the numbers stand in VARIANTS.md beside the made problems.
+//! observations, rewards, horizon and discount are the study's, but for the larger squares of `uav-gN`. The reasons for the numbers stand in
+//! VARIANTS.md beside the made problems.
 
 use std::path::Path;
 use std::rc::Rc;
@@ -38,6 +39,11 @@ pub fn physics(name: &str) -> Result<Rc<dyn Physics>, String> {
         "rc-cap7-v7" => chase("cap7", 46, 3),
         "rc-cap7-v8" => chase("cap7", 46, 5),
         _ => {
+            // uav-g3, uav-g4 ...: the UAV game on a square of this side.
+            if let Some(side) = name.strip_prefix("uav-g") {
+                let side = side.parse().ok().filter(|side| (3..=9).contains(side)).ok_or_else(|| format!("unknown side {name:?}"))?;
+                return Ok(tables(Uav { rows: side, cols: side, start: (side - 1, 0), uav_accuracy: 0.80, target_accuracy: 0.65, ..Uav::default() }, name));
+            }
             // pe-r2-v1 ... pe-r59-v2: the study's six starts of the runner, another start of the chaser.
             let Some((runner, variant)) = name.strip_prefix("pe-r").and_then(|x| x.split_once("-v")) else { return make_physics(name) };
             let chaser = match variant {
