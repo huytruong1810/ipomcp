@@ -46,7 +46,9 @@ fn examine(name: &str, corners: usize, horizon: usize, most: usize, seed: u64) -
         truths.push((q, best, LOSS * largest + slack));
     }
     let args = |text: &str| Args::parse(&text.split_whitespace().map(str::to_string).collect::<Vec<_>>());
-    for (text, settle, fall) in [("", false, None), ("--threshold 4", false, Some(Fall::new(4.0, false))), ("--threshold 1e300 --every", false, Some(Fall::new(1e300, true))), ("--settle", true, None)] {
+    let joined = ["--joined", "--joined --threshold 2 --joined-steps 1", "--joined --threshold 1e300 --every --earliest", "--joined --threshold 1e300 --joined-least 1 --leader-first", "--joined --settle", "--joined --settle --joined-open widest"];
+    let older = [("", false, None), ("--threshold 4", false, Some(Fall::new(4.0, false))), ("--threshold 1e300 --every", false, Some(Fall::new(1e300, true))), ("--settle", true, None)];
+    for (text, settle, fall) in older.into_iter().chain(joined.map(|text| (text, false, None))) {
         let found = row(after(&game.history), &args(&format!("--game {text}")), None)?;
         let steps = found["game"].as_array().unwrap();
         if steps.len() != truths.len() {
@@ -61,13 +63,16 @@ fn examine(name: &str, corners: usize, horizon: usize, most: usize, seed: u64) -
             }
             before = now;
         }
+        if text.starts_with("--joined") {
+            continue;
+        }
         let (minds, _) = run(&start, None, settle, fall, |_, _| {})?;
         let alone = minds.counts.all() + minds.table_counts().iter().sum::<u64>();
         if steps[0]["everything"] != alone {
             return Err(format!("{text}: the first decision counts {}, by itself {alone}", steps[0]["everything"]));
         }
     }
-    for (text, points) in [("--mean", Points::Mean), ("--grid 1", Points::Grid(1)), ("--grid 3", Points::Grid(3)), ("--grid 3 --threshold 4", Points::Grid(3))] {
+    for (text, points) in [("--mean", Points::Mean), ("--grid 1", Points::Grid(1)), ("--grid 3", Points::Grid(3)), ("--grid 3 --threshold 4", Points::Grid(3)), ("--mean --joined", Points::Mean), ("--grid 3 --joined", Points::Grid(3)), ("--grid 3 --joined --settle", Points::Grid(3))] {
         let mut truth = Vec::new();
         for steps in 0..game.best.len() {
             let problem = after(&game.history[..steps]);

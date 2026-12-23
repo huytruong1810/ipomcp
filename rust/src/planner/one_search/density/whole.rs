@@ -10,6 +10,7 @@
 //!   these models can explain what was seen, the row ends there (`impossible`).
 
 use super::*;
+use crate::planner::one_search::joined::{Opening, KINDS};
 
 /// Actions whose difference is not told from 0 up to this part of the largest return are equally good.
 pub const TIE: f64 = 1e-4;
@@ -120,6 +121,55 @@ pub fn make(args: &Args) -> Result<(), String> {
     Ok(())
 }
 
+/// What `--joined` and its options ask for: which models are solved, and when they are joined.
+pub fn joining(args: &Args) -> Result<(Rule, Shape), String> {
+    let rule = if args.has("settle") { Rule::Met } else { Rule::Falling { by: args.float("threshold", 4.0), every: args.has("every") } };
+    let opening = match args.str_or("joined-open", "cheapest") {
+        "all" => Opening::All,
+        "widest" => Opening::Widest,
+        "cheapest" => Opening::Cheapest,
+        x => return Err(format!("bad --joined-open {x}")),
+    };
+    Ok((rule, Shape { steps: args.int("joined-steps", 3) as usize, least: args.int("joined-least", 2) as usize, opening, earliest: args.has("earliest"), leader_first: args.has("leader-first") }))
+}
+
+/// The same for the row.
+pub fn shape_of(args: &Args) -> J {
+    joining(args).map_or(J::Null, |(_, shape)| json!({"steps": shape.steps, "least": shape.least, "opening": format!("{:?}", shape.opening).to_lowercase(), "earliest": shape.earliest, "leader_first": shape.leader_first}))
+}
+
+/// What only the search with joined models has to tell: what the action of the last comparison can lose, by how much at least it is better than those that were
+/// left, where agent i's own work went, and how much of its belief is open.
+fn tell(search: &Joined, minds: &Minds, name: impl Fn(usize) -> String) -> Map<String, J> {
+    let (now, past) = search.open_parts(minds);
+    let (least, most) = search.last.2;
+    let margins: Vec<J> = search.last.1.iter().map(|&(y, m)| json!([name(y), m / if m < 0.0 { least } else { most }])).collect();
+    let own: Map<String, J> = KINDS.iter().zip(search.spent).map(|(k, v)| (k.to_string(), J::from(v))).collect();
+    let told = json!({"loss": search.loss, "margins": margins, "own": own, "rounds": search.rounds, "layouts": search.layouts, "histories": search.histories(),
+                      "open_now": now / most, "open_in_the_past": past / most});
+    told.as_object().unwrap().clone()
+}
+
+/// One decision of the search with joined models, by agent i that has decided nothing before: `density FILE --joined`. The returned action.
+pub fn decision(minds: &mut Minds, problem: &Problem, args: &Args, points: Option<Points>, out: &mut Map<String, J>) -> Result<usize, String> {
+    if problem.unknown > 0.0 {
+        return Err("--joined has no place for an agent of which nothing is known (--unknown)".into());
+    }
+    let (rule, shape) = joining(args)?;
+    let mut search = begin_joined(minds, problem, points, rule, shape).map_err(|e| e.to_string())?;
+    let moved = problem.history.iter().try_for_each(|&(a, o)| search.step(minds, a, o));
+    let end = moved.and_then(|_| search.decide(minds, LOSS)).map_or_else(|e| e.to_string(), |_| "decision".into());
+    let name = |a: usize| problem.physics.action_name(0, a).to_string();
+    let margin = search.last.1.iter().map(|x| x.1).fold(f64::INFINITY, crate::num::min) / search.last.2.1;
+    out.extend(tell(&search, minds, name));
+    out.insert("proven".into(), J::from(search.loss <= LOSS));
+    out.insert("end".into(), J::from(end));
+    out.insert("returned_action".into(), J::from(name(search.last.0)));
+    out.insert("possible_actions".into(), J::from(bits(search.possible()).map(name).collect::<Vec<_>>()));
+    out.insert("margin".into(), J::from(margin));
+    Ok(search.last.0)
+}
+
 /// `density FILE --game`: the whole game with one store.
 pub fn row(problem: Problem, args: &Args, points: Option<Points>) -> Result<Map<String, J>, String> {
     let physics = problem.physics.clone();
@@ -128,12 +178,26 @@ pub fn row(problem: Problem, args: &Args, points: Option<Points>) -> Result<Map<
         minds.cap = Cap { products: limit.parse().map_err(|_| format!("bad --limit {limit}"))?, ..Cap::NONE };
     }
     let mut sets = Minds::new(&physics, problem.horizon, GAMMA, Config { settle_first: false, ..asked(args) });
+    let mut joined = None;
+    if args.has("joined") {
+        let (rule, shape) = joining(args)?;
+        joined = Some(begin_joined(&mut minds, &problem, points, rule, shape).map_err(|e| e.to_string())?);
+    }
     let (history, mut now, mut game) = (problem.history.clone(), problem, Vec::new());
     for steps in 0..=history.len() {
         now.history = history[..steps].to_vec();
-        let mut tree = begin(&mut minds, &now, points).map_err(|e| e.to_string())?;
-        tree.fall = args.get("threshold").map(|_| Fall::new(args.float("threshold", 0.0), args.has("every")));
-        let (leader, loss, end) = decide(&mut minds, &mut tree, |_, _| {});
+        let (leader, loss, end) = if let Some(search) = &mut joined {
+            // Agent i's belief goes on with every move; the older search works it out again from the start.
+            let moved = now.history.last().map_or(Ok(()), |&(a, o)| search.step(&mut minds, a, o));
+            match moved.and_then(|_| search.decide(&mut minds, LOSS)) {
+                Ok((leader, loss)) => (leader, loss, Ok(())),
+                Err(e) => (0, f64::INFINITY, Err(e)),
+            }
+        } else {
+            let mut tree = begin(&mut minds, &now, points).map_err(|e| e.to_string())?;
+            tree.fall = args.get("threshold").map(|_| Fall::new(args.float("threshold", 0.0), args.has("every")));
+            decide(&mut minds, &mut tree, |_, _| {})
+        };
         let impossible = matches!(&end, Err(Error::Unsupported(why)) if why == IMPOSSIBLE);
         if !impossible {
             end.map_err(|e| format!("after {steps} steps: {e}"))?;
@@ -143,6 +207,9 @@ pub fn row(problem: Problem, args: &Args, points: Option<Points>) -> Result<Map<
         let mut step = json!({"returned_action": physics.action_name(0, leader), "proven": loss <= LOSS, "solved": minds.floor[1].solved() as u64 + minds.cells[1].fronts.solved,
                               "everything": c.all() + tables.iter().sum::<u64>(), "scaled": c.scaled.iter().sum::<u64>(), "equal": c.equal.iter().sum::<u64>(),
                               "levels": (1..5).map(of).collect::<Vec<u64>>(), "tables": tables.to_vec()});
+        if let Some(search) = &joined {
+            step.as_object_mut().unwrap().extend(tell(search, &minds, |y| physics.action_name(0, y).to_string()));
+        }
         if impossible {
             step["returned_action"] = J::Null;
             step["impossible"] = J::from(true);

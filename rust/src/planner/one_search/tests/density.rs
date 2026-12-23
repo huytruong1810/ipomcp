@@ -9,14 +9,18 @@
 //! - Where a part of the belief goes to an agent of which nothing is known, this agent is in truth one of several: every round has to be right for
 //!   each of them.
 //! - Single models in the place of the density go to the exact solver as they are.
+//! - The search with joined models (`joined.rs`) decides after every move, in many forms: every comparison of two own actions is held against the
+//!   exact values, and so is the probability of what the agent has seen.
 //!
 //! `DENSITY_CHECK="DOMAIN CORNERS HORIZON STEPS SEEDS [UNKNOWN [POINTS [THRESHOLD]]];..."` (SEEDS as FIRST-LAST, POINTS as drawn:5, even:5, grid:4 or
-//! mean:1, all for the density itself, THRESHOLD as the factor by which it falls) runs other problems with `cargo test ... more_densities`.
+//! mean:1, all for the density itself, THRESHOLD as the factor by which it falls) runs other problems with `cargo test ... more_densities`, and with
+//! `cargo test ... more_joined_models` for the search with joined models, which reads no further than POINTS.
 
 use super::super::aims::Aims;
 use super::super::cells::{vertex, Given, Simplex};
 use super::super::tree::Fall;
-use super::super::density::{anywhere, begin, config, decide, families, mixture, play, Family, Points, Problem, LOSS};
+use super::super::density::{anywhere, begin, begin_joined, config, decide, families, mixture, play, Family, Points, Problem, IMPOSSIBLE, LOSS};
+use super::super::joined::{Joined, Opening, Rule, Shape};
 use super::*;
 
 mod whole;
@@ -496,8 +500,110 @@ fn examine_density(problem: &Problem, points: Option<Points>, fall: Option<Fall>
     Ok((seen, rounds, proven))
 }
 
+/// Forms of the search with joined models: the one that the paper uses, both kinds of solving everything, and others that change with the seed.
+fn joined_forms(seed: u64) -> Vec<(Rule, Shape)> {
+    let shape = |j: usize| {
+        let k = seed as usize + j;
+        Shape { steps: 1 + k % 3, least: 1 + k / 3 % 3, opening: [Opening::Cheapest, Opening::All, Opening::Widest][k % 3], earliest: k % 2 == 1, leader_first: k % 5 < 2 }
+    };
+    let falling = |by, every| Rule::Falling { by, every };
+    let standard = Shape { steps: 3, least: 2, opening: Opening::Cheapest, earliest: false, leader_first: false };
+    vec![
+        (falling(4.0, false), standard),
+        (falling(1e300, true), standard),
+        (Rule::Met, standard),
+        (falling(4.0, false), shape(1)),
+        (falling(1e300, seed % 2 == 0), Shape { earliest: true, ..shape(2) }),
+        (falling(2.0, seed % 3 == 0), shape(3)),
+        (Rule::Met, shape(4)),
+    ]
+}
+
+/// The comparisons of the last decision: nowhere is an own action called better than another one by more than it is, and the probability of what the agent has
+/// seen lies between its ends. `slack` as a part of the largest return.
+fn check_joined(search: &Joined, q: &[f64], probability: f64, largest: f64, slack: f64) -> Result<(), String> {
+    for (round, (x, margins, (least, most))) in search.all.iter().enumerate() {
+        if *least > probability + slack || *most < probability - slack {
+            return Err(format!("comparison {round}: what was seen has the probability {probability}, not between {least} and {most}"));
+        }
+        for (b, claimed) in margins {
+            let true_one = (q[*x] - q[*b]) * probability;
+            if *claimed > true_one + slack * largest {
+                return Err(format!("comparison {round}: margin of {x} over {b} is {claimed}, but only {true_one} is true"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The search with joined models on one problem: agent i decides at the start and after every move with one store, and it decides after all moves alone. The
+/// number of comparisons and of proofs.
+fn examine_joined(problem: &Problem, points: Option<Points>, seed: u64) -> Result<(u64, u64), String> {
+    let (pieces, left_open) = match points {
+        Some(points) => {
+            let pieces = |(f, family): (usize, &Family)| -> Pieces {
+                let places = points.places(f, family.corners.len());
+                let part = 1.0 / places.len() as f64;
+                places.into_iter().map(|place| (place, part)).collect()
+            };
+            (problem.families.iter().enumerate().map(pieces).collect(), 0.0)
+        }
+        None => all_pieces(problem)?,
+    };
+    let after = |steps: usize| Problem {
+        name: problem.name.clone(),
+        physics: problem.physics.clone(),
+        horizon: problem.horizon,
+        families: problem.families.iter().map(|f| Family { prior: f.prior.clone(), corners: f.corners.clone() }).collect(),
+        history: problem.history[..steps].to_vec(),
+        unknown: 0.0,
+    };
+    let truths: Vec<_> = (0..=problem.history.len()).map(|steps| exact_values(&after(steps), &pieces, 0)).collect();
+    let (mut comparisons, mut proven) = (0, 0);
+    let forms = joined_forms(seed).into_iter().enumerate().flat_map(|x| [(x, false), (x, true)]).filter(|x| !x.1 || !problem.history.is_empty());
+    for ((form, (rule, shape)), alone) in forms {
+        let mut minds = Minds::new(&problem.physics, problem.horizon, GAMMA, config(rule == Rule::Met));
+        let largest = minds.largest[0];
+        let mut search = begin_joined(&mut minds, problem, points, rule, shape).map_err(|e| e.to_string())?;
+        for (steps, truth) in truths.iter().enumerate() {
+            let told = |text: String| format!("form {form} of joined models after {steps} moves{}: {text}", if alone { " alone" } else { "" });
+            let moved = if steps == 0 { Ok(()) } else { search.step(&mut minds, problem.history[steps - 1].0, problem.history[steps - 1].1) };
+            if alone && steps < problem.history.len() {
+                moved.map_err(|e| told(e.to_string()))?;
+                continue;
+            }
+            let end = moved.and_then(|_| search.decide(&mut minds, LOSS));
+            let (q, probability) = match truth {
+                Ok(truth) => truth,
+                // With single models what was seen may be impossible, for the agent or for one of them. The search may not have met it.
+                Err(e) if points.is_some() && e.starts_with(NO_VALUES) => break,
+                Err(e) => return Err(e.clone()),
+            };
+            check_joined(&search, q, *probability, largest, EPS + 4.0 * left_open).map_err(told)?;
+            comparisons += search.all.len() as u64;
+            let best = q.iter().fold(f64::NEG_INFINITY, |m, &v| m.max(v));
+            match end {
+                Ok((x, loss)) if loss <= LOSS && best - q[x] <= LOSS * largest + (EPS + 4.0 * left_open) * largest / probability => proven += 1,
+                Ok((x, loss)) => return Err(told(format!("action {x} is returned with a loss of {loss} and loses {}", best - q[x]))),
+                Err(Error::Unsupported(why)) if why == IMPOSSIBLE && *probability < EPS => break,
+                Err(e) => return Err(told(e.to_string())),
+            }
+        }
+    }
+    Ok((comparisons, proven))
+}
+
 /// Runs lines "DOMAIN CORNERS HORIZON STEPS FIRST-LAST [UNKNOWN [POINTS [THRESHOLD [every]]]]" and panics at the end if anything was wrong.
 fn run_densities(lines: &[&str]) {
+    run_lines(lines, false);
+}
+
+/// The same lines for the search with joined models.
+fn run_joined(lines: &[&str]) {
+    run_lines(lines, true);
+}
+
+fn run_lines(lines: &[&str], joined: bool) {
     let lines: Vec<String> = lines.iter().map(|x| x.to_string()).collect();
     let all = move || {
         let (mut problems, mut wrong) = (0, Vec::new());
@@ -522,7 +628,8 @@ fn run_densities(lines: &[&str]) {
                 let Some(mut problem) = problem_of(words[0], number(1), number(2), number(3), seed) else { continue };
                 problem.unknown = words.get(5).map_or(0.0, |x| x.parse().unwrap());
                 here += 1;
-                match examine_density(&problem, points, fall, seed) {
+                let found = if joined { examine_joined(&problem, points, seed).map(|(rounds, proven)| (0, rounds, proven)) } else { examine_density(&problem, points, fall, seed) };
+                match found {
                     Ok((s, r, p)) => (seen, rounds, proven) = (seen + s, rounds + r, proven + p),
                     Err(text) if points.is_some() && text.starts_with(NO_VALUES) => none += 1,
                     Err(text) => wrong.push(format!("{line}, seed {seed}: {text}")),
@@ -642,6 +749,39 @@ fn a_threshold_for_every_part() {
         "uav-v4+own,post00x10+own,post22x10 2 2 1 0-1 0 grid:5 4 every",
         "tiger-joint-v3 2 3 2 0-3 0 even:7 4 every",
     ]);
+}
+
+#[test]
+fn joined_models() {
+    run_joined(&[
+        "small 2 2 1 0-59",
+        // Here a mistake shows that the others do not notice: open mass with different possible actions taken for the same.
+        "small 2 2 1 182-182",
+        "small 2 2 1 271-271",
+        "small 2 2 1 351-351",
+        "small 2 3 2 0-9",
+        "small 3 2 1 0-9",
+        "blind 2 2 0 0-19",
+        "blind 2 3 1 0-14",
+        "tiger-joint-v1 2 3 0 0-1",
+        "tiger-joint-v3 2 2 2 0-3",
+        "tiger-joint-v1+own+friend 2 2 1 0-1",
+        "tiger-joint-v2+gain,cost+fear,cost 2 3 1 0-1",
+        "uav-v4+own,post00x10+own,post22x10 2 2 1 0-1",
+        "pe-r5-v1-exits+fear,cost,exit56x200+fear,cost,exit59x200 2 3 1 0-0",
+    ]);
+}
+
+#[test]
+fn joined_models_where_single_ones_take_the_place_of_a_density() {
+    run_joined(&["small 2 2 1 0-60 0 drawn:6", "small 2 3 2 0-9 0 even:5", "small 3 2 1 0-10 0 grid:3", "blind 2 2 1 0-30 0 drawn:5", "tiger-joint-v1 2 3 1 0-3 0 drawn:8", "tiger-joint-v1+gain+fear 2 2 1 0-1 0 mean:1",
+                 "uav-v4+own,post00x10+own,post22x10 2 2 1 0-1 0 grid:5"]);
+}
+
+#[test]
+fn more_joined_models() {
+    let Ok(lines) = std::env::var("DENSITY_CHECK") else { return };
+    run_joined(&lines.split(';').collect::<Vec<_>>());
 }
 
 #[test]

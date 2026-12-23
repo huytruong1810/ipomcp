@@ -22,6 +22,7 @@ mod command;
 pub mod density;
 mod exits;
 mod floor;
+mod joined;
 mod proof;
 mod replay;
 mod sum;

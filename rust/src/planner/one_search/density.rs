@@ -21,6 +21,11 @@
 //!   probability of an open part, divided by C. A part that makes no difference to the two plans is passed over; with `--every` it is not.
 //!   `--at-once`: where the weights of aims are unknown, the other agent's problem is solved for all of them at once (`cells/fronts.rs`), and with
 //!   `--vectors K` the last K steps for all beliefs with the same places as well.
+//!   `--joined`: the search of `joined.rs`, in which solved models that act alike are one. It solves models by the falling probability of `--threshold C
+//!   [--every]` (4 if none is given), or with `--settle` every model that it meets. Models are joined from `--joined-steps J` (3) steps to go on, where at least
+//!   `--joined-least M` (2) of them meet. With `--settle`, `--joined-open all|widest|cheapest` says which histories go on in a round (`Opening`). With
+//!   `--earliest` only those of the likely models are solved in a round that the two plans meet first, with `--leader-first` those of the rival's plan only if
+//!   the leader's plan has none.
 //! - Whole games: `density/whole.rs`.
 //!
 //! "Solved" counts the beliefs at which the other agent's problem was solved, for every first action. No clock is read.
@@ -36,6 +41,7 @@ use serde_json::{json, Map, Value as J};
 
 use super::aims::{self, Aims};
 use super::cells::{vertex, Given, Place};
+use super::joined::{Joined, Rule, Shape};
 use super::tree::Fall;
 use super::{bits, undecided, Atom, Cap, Config, Item, Kind, Minds, Tree};
 use crate::belief::Error;
@@ -50,7 +56,7 @@ pub mod whole;
 /// The loss up to which an action counts as best, as a part of the largest return that i can have. Two equally good actions could not be told
 /// apart at the tolerance of the single models, since cells that are too small to be cut stay open.
 pub const LOSS: f64 = 1e-6;
-const IMPOSSIBLE: &str = "what the agent has seen is impossible with these models";
+pub const IMPOSSIBLE: &str = "what the agent has seen is impossible with these models";
 
 /// (state, probability), sorted by state.
 type Support = Vec<(u32, f64)>;
@@ -356,8 +362,8 @@ fn anybody(minds: &mut Minds, agent: usize) -> u32 {
     minds.items.len() as u32 - 1
 }
 
-/// The search for this problem, before its first round.
-pub fn begin(minds: &mut Minds, problem: &Problem, points: Option<Points>) -> Result<Tree, Error> {
+/// Agent i's belief at the start of the game: by item its mass over the states.
+fn believed(minds: &mut Minds, problem: &Problem, points: Option<Points>) -> Result<Vec<(u32, Support)>, Error> {
     let mut atoms: Vec<Atom> = Vec::new();
     for (f, family) in problem.families.iter().enumerate() {
         match points {
@@ -385,8 +391,20 @@ pub fn begin(minds: &mut Minds, problem: &Problem, points: Option<Points>) -> Re
         atoms.extend(problem.families.iter().flat_map(|f| f.prior.iter()).map(|&(s, w)| (s, item, w * problem.unknown)));
     }
     minds.counts.updates[2] += if points.is_some() || problem.unknown > 0.0 { atoms.len() as u64 } else { 0 };
-    let mass = minds.gathered(2, atoms).1.into_iter().map(|(item, mass)| (problem.history.len(), item, mass)).collect();
+    Ok(minds.gathered(2, atoms).1)
+}
+
+/// The search for this problem, before its first round.
+pub fn begin(minds: &mut Minds, problem: &Problem, points: Option<Points>) -> Result<Tree, Error> {
+    let mass = believed(minds, problem, points)?.into_iter().map(|(item, mass)| (problem.history.len(), item, mass)).collect();
     minds.plant_later(0, 2, problem.history.clone(), mass)
+}
+
+/// The search with joined models (`joined.rs`) at the start of the game, before agent i's first move.
+pub fn begin_joined(minds: &mut Minds, problem: &Problem, points: Option<Points>, rule: Rule, shape: Shape) -> Result<Joined, Error> {
+    assert!(problem.unknown == 0.0, "an agent of which nothing is known has no place among joined models");
+    let belief = believed(minds, problem, points)?;
+    Joined::new(minds, rule, shape, belief)
 }
 
 pub fn config(settle: bool) -> Config {
@@ -445,20 +463,14 @@ fn points_of(args: &Args, draw: usize) -> Option<Points> {
     }
 }
 
-/// One decision and its counts.
-fn row(problem: &Problem, args: &Args, draw: usize) -> Result<Map<String, J>, String> {
-    let points = points_of(args, draw);
-    let mut minds = Minds::new(&problem.physics, problem.horizon, GAMMA, asked(args));
-    if let Some(limit) = args.get("limit") {
-        minds.cap = Cap { products: limit.parse().map_err(|_| format!("bad --limit {limit}"))?, ..Cap::NONE };
-    }
-    let mut tree = begin(&mut minds, problem, points).map_err(|e| e.to_string())?;
+/// The decision of the search in `tree.rs`, and what this search alone can tell. The returned action.
+fn searched(minds: &mut Minds, problem: &Problem, args: &Args, points: Option<Points>, out: &mut Map<String, J>) -> Result<usize, String> {
+    let mut tree = begin(minds, problem, points).map_err(|e| e.to_string())?;
     tree.fall = args.get("threshold").map(|_| Fall::new(args.float("threshold", 0.0), args.has("every")));
-    let (leader, loss, end) = decide(&mut minds, &mut tree, |_, _| {});
+    let (leader, loss, end) = decide(minds, &mut tree, |_, _| {});
     let action = |a: usize| problem.physics.action_name(0, a);
     let names = |set: u32| J::from(bits(set).map(action).collect::<Vec<_>>());
     let (arrived, n) = (tree.arrived, minds.side[0].n);
-    let mut out = Map::new();
     out.insert("proven".into(), J::from(loss <= LOSS));
     let end = match end {
         Ok(()) => "decision".into(),
@@ -471,7 +483,6 @@ fn row(problem: &Problem, args: &Args, draw: usize) -> Result<Map<String, J>, St
     out.insert("possible_actions".into(), names(tree.verdict.possible));
     let margin = bits(tree.verdict.possible).filter(|&b| b != leader).map(|b| tree.proven[leader * n + b]).fold(f64::INFINITY, crate::num::min);
     out.insert("margin".into(), J::from(margin / minds.reach(&tree).1));
-    out.insert("solved".into(), J::from(minds.floor[1].solved() as u64 + minds.cells[1].fronts.solved));
     // The part whose cells or models are still open: of the mass that has come to a history, and of the mass of the past.
     let waits = |item: u32, mass: &[(u32, f64)]| if minds.items[item as usize].done { 0.0 } else { mass.iter().map(|x| x.1).sum() };
     let open = |h: usize| -> f64 { tree.nodes[h].entries.iter().map(|e| waits(e.item, &e.mass)).sum() };
@@ -483,6 +494,21 @@ fn row(problem: &Problem, args: &Args, draw: usize) -> Result<Map<String, J>, St
         by_step[problem.horizon - tree.nodes[h as usize].r..].iter_mut().for_each(|x| *x += mass);
     }
     out.insert("open_by_step".into(), J::from(by_step));
+    out.insert("histories".into(), J::from(tree.nodes.len()));
+    Ok(leader)
+}
+
+/// One decision and its counts.
+fn row(problem: &Problem, args: &Args, draw: usize) -> Result<Map<String, J>, String> {
+    let points = points_of(args, draw);
+    let mut minds = Minds::new(&problem.physics, problem.horizon, GAMMA, asked(args));
+    if let Some(limit) = args.get("limit") {
+        minds.cap = Cap { products: limit.parse().map_err(|_| format!("bad --limit {limit}"))?, ..Cap::NONE };
+    }
+    let mut out = Map::new();
+    let leader = if args.has("joined") { whole::decision(&mut minds, problem, args, points, &mut out)? } else { searched(&mut minds, problem, args, points, &mut out)? };
+    let (action, n) = (|a: usize| problem.physics.action_name(0, a), minds.side[0].n);
+    out.insert("solved".into(), J::from(minds.floor[1].solved() as u64 + minds.cells[1].fronts.solved));
     let cells = |done: bool| minds.items.iter().filter(|x| matches!(x.kind, Kind::Cell(_)) && x.parts.is_none() && x.done == done).count();
     out.insert("cells_closed".into(), J::from(cells(true)));
     out.insert("cells_open".into(), J::from(cells(false)));
@@ -497,7 +523,6 @@ fn row(problem: &Problem, args: &Args, draw: usize) -> Result<Map<String, J>, St
     out.insert("everything".into(), J::from(c.all() + minds.table_counts().iter().sum::<u64>()));
     out.insert("table_products".into(), J::from(minds.table_products().to_vec()));
     out.insert("table_counts".into(), J::from(minds.table_counts().to_vec()));
-    out.insert("histories".into(), J::from(tree.nodes.len()));
     // Every counter by itself, by level of the agent whose problem it is.
     let kinds = [("rows", c.rows), ("updates", c.updates), ("vectors", c.vectors), ("plans", c.plans), ("lookups", c.lookups), ("asked", c.asked), ("reads", c.reads), ("scaled", c.scaled), ("equal", c.equal), ("added", c.added), ("rounds", c.rounds)];
     out.insert("counted".into(), J::Object(kinds.iter().map(|(name, by_level)| (name.to_string(), J::from(by_level.to_vec()))).collect()));
@@ -558,6 +583,9 @@ pub fn main(argv: &[String]) -> Result<(), String> {
             let threshold = args.get("threshold").map(|by| format!("threshold {by}{}", if args.has("every") { ", every part" } else { "" }));
             let setting = if args.has("settle") { "settle" } else { threshold.as_deref().unwrap_or("") };
             found.insert("setting".into(), J::from(if args.has("at-once") { format!("{setting}, all weights at once") } else { setting.into() }));
+            if args.has("joined") {
+                found.insert("joined".into(), whole::shape_of(&args));
+            }
             found.insert("points".into(), J::from(args.get("points")));
             found.insert("grid".into(), J::from(args.get("grid")));
             found.insert("mean".into(), J::from(args.has("mean")));
