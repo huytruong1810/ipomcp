@@ -101,7 +101,7 @@ pub(in crate::planner) fn random(seed: i64) -> Rc<dyn Physics> {
 // ---------------------------------------------------------------- the numbers
 
 /// By steps to go: the states that any actions of both agents can reach from the start of the game.
-fn layers(physics: &Rc<dyn Physics>, horizon: usize) -> Vec<BTreeSet<u32>> {
+pub(in crate::planner) fn layers(physics: &Rc<dyn Physics>, horizon: usize) -> Vec<BTreeSet<u32>> {
     let mut out = vec![BTreeSet::new(); horizon + 1];
     out[horizon] = physics.initial().iter().filter(|x| x.1 > 0.0).map(|x| x.0).collect();
     for r in (1..horizon).rev() {
@@ -485,7 +485,8 @@ impl Physics for Apart {
 /// Every start of the study and every variant: with one entry for the states that lead on in the same way both tables tell of every state, with any number
 /// of steps to go, for every action of one agent and of both, the same returns to the last bit as with an entry for each state. Against level 0 alone,
 /// where three moves of four can lead to one entry, 0.75 v is rounded once more than three times 0.25 v: there up to two units in the last place for each
-/// step, of the 64 that a bound is moved outward. Where there are no such states, nothing is made otherwise either.
+/// step, of the 64 that a bound is moved outward. Where there are no such states, nothing is made otherwise either. Nothing is made for a state that has
+/// been made for the first of its kind, and what is seen on arrival is what the state itself shows, not the first of its kind.
 #[test]
 fn one_entry_for_all_that_lead_on_alike() {
     let mut names: Vec<(String, usize)> = PE_RUNNER_STARTS.iter().flat_map(|r| PE_CHASER_STARTS.map(|c| (format!("pe-r{r}-c{c}"), 6))).collect();
@@ -500,6 +501,7 @@ fn one_entry_for_all_that_lead_on_alike() {
         let (apart, layers): (Rc<dyn Physics>, _) = (Rc::new(Apart(physics.clone())), layers(&physics, horizon));
         for agent in 0..2 {
             let (mut one, mut each) = (Side::new(&physics, agent, GAMMA, horizon), Side::new(&apart, agent, GAMMA, horizon));
+            let mut few = Side::new(&physics, agent, GAMMA, horizon);
             let mut same = |x: &[f64], y: &[f64], what: &str, r: usize, s: u32, known: bool| {
                 assert_eq!(x.len(), y.len());
                 for (x, y) in x.iter().zip(y).map(|(&x, &y)| (x, y)) {
@@ -523,12 +525,33 @@ fn one_entry_for_all_that_lead_on_alike() {
                     let (x, y) = (one.pair(r, s), each.pair(r, s));
                     same(x.up, y.up, "the most by both actions", r, s, false);
                     same(x.lo, y.lo, "the least by both actions", r, s, false);
+                    let first = one.first(s);
+                    for known in [false, true] {
+                        few.best(r, first, known);
+                        few.repeated(r, first, known);
+                        few.rewards(first, known);
+                    }
+                    few.pair(r, first);
                 }
             }
+            let looked = |side: &Side| side.firsts.iter().filter(|&&x| x > 0).count() as u64 * name.starts_with("pe") as u64;
+            assert_eq!(one.table_products() - looked(&one), few.table_products() - looked(&few), "{name}: products for a state whose kind was known");
             let made = [one.table_products(), each.table_products()];
             assert!(if name.starts_with("pe") { 2 * made[0] < made[1] } else { made[0] == made[1] }, "{name}: {made:?} products");
             fewer[0] += made[0];
             fewer[1] += made[1];
+            let (n, others) = (one.n, one.others);
+            for (&s, x) in layers.iter().flatten().flat_map(|s| (0..n * others).map(move |x| (s, x))) {
+                let (a, b) = (x / others, x % others);
+                one.laws(s, a, b, false);
+                let mut right = Vec::new();
+                for t in physics.transition(s, one.joint(a, b)).iter().filter(|t| t.p > 0.0 && !physics.terminal(t.to)) {
+                    let to = one.first(t.to);
+                    right.extend(physics.observe(t.to, one.joint(a, b), agent).iter().map(|&(o, l)| (o, to, t.p * l)));
+                }
+                one.sights(a, false, true);
+                assert_eq!(one.paper.rows, right, "{name}: what is seen on arrival");
+            }
         }
     }
     println!("{compared} numbers compared, {rounded} rounded otherwise, by at most {furthest} units; products {fewer:?}");

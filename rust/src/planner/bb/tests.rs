@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 
 use indexmap::IndexMap;
 
-use super::super::state_tables::tests::random;
+use super::super::state_tables::tests::{layers, random};
 use super::super::{made, variants, Planner};
 use super::*;
 use crate::belief::Groups;
@@ -1543,6 +1543,22 @@ fn sequences_counted_a_second_time() {
             }
             assert_eq!(published.made, products as u64, "{} agent {agent}, level 0 {known}", physics.name());
         }
+    }
+    // Nothing is made for a state that has been made for another one that leads on in the same way, whoever asks.
+    let (physics, horizon) = (variants::physics("pe-r2-v1").unwrap(), 4);
+    let layers = layers(&physics, horizon);
+    for (agent, known) in [(0, false), (0, true), (1, false), (1, true)] {
+        let mut side = Side::new(&physics, agent, GAMMA, horizon);
+        let (mut all, mut few, mut others) = (Published::new(0.0), Published::new(0.0), 0);
+        for (r, &s) in (1..=horizon).rev().flat_map(|r| layers[r].iter().map(move |s| (r, s))) {
+            let first = side.first(s);
+            others += (first != s) as usize;
+            assert_eq!(all.lines(&mut side, r, s, known).all, few.lines(&mut side, r, first, known).all);
+            if !known {
+                assert_eq!(all.printed(&mut side, &physics, r, s).low.all, few.printed(&mut side, &physics, r, first).low.all);
+            }
+        }
+        assert!(all.made == few.made && others > 100, "agent {agent}: {} products, {} for one state of each kind, {others} others", all.made, few.made);
     }
 }
 
