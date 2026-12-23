@@ -105,7 +105,8 @@ impl Floor {
         if ratio > 0.0 {
             for y in bits(v.possible) {
                 self.points[point as usize].learn(y, f64::NEG_INFINITY, table[y] + ratio * solved.less[y]);
-                counts.asked[1] += 2;
+                counts.asked[1] += 1;
+                counts.added[1] += 1;
                 counts.reads[1] += 2 * side.n as u64;
             }
             v = self.verdict(side.gamma, counts, point, rounding);
@@ -148,7 +149,7 @@ impl Floor {
         }
         let less: Box<[f64]> = p.up.iter().zip(table.iter()).map(|(up, table)| min(0.0, up - table)).collect();
         // The difference, and the largest that any model has for this action.
-        counts.reads[1] += 3 * side.n as u64;
+        counts.added[1] += 3 * side.n as u64;
         shared.most.resize(side.n, 0.0);
         shared.most.iter_mut().zip(less.iter()).for_each(|(most, less)| *most = max(*most, -less));
         shared.order.insert(0, shared.solved.len() as u32);
