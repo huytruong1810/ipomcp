@@ -1,5 +1,6 @@
-//! `ipomcp search FILE ... --method NAME[,NAME ...] --known LIST [--limit PRODUCTS] [--memory KIB] [--out FILE] [--trace] [--again]
-//! [--from-start] [--clock]`: one JSON line for each problem file and method, with values and counts. `ipomcp search --make ...` writes problem files (`made.rs`).
+//! `ipomcp search FILE ... --method NAME[,NAME ...] --known LIST [--limit PRODUCTS] [--memory KIB] [--out FILE] [--trace]
+//! [--again | --from-start | --game] [--clock]`: one JSON line for each problem file and method, with values and counts. `ipomcp search --make ...` writes
+//! problem files (`made.rs`).
 //!
 //! - `rows`: products of nested beliefs (openings and updates). `lookups`: products of a mass at one physical state with one entry of a table.
 //!   `table_making`: products behind the tables over physical states. `--limit` holds for all three together; a run that reaches it, or the limit of
@@ -9,7 +10,7 @@
 //!   others and divided by their sum, and one, which is compared with that of an equal belief or kept. None of the three has a limit.
 //! - `models_met`; `models_by_tables`: their best actions are known from the tables at their own belief; `models_searched`: solved, with at least one
 //!   step of a search inside.
-//! - `level_one` and `level_one_making`, for methods that end with `-last0` to `-last3`: what `level_one.rs` has counted. Its making is part of
+//! - `level_one` and `level_one_making`, for methods that end with `-last0` to `-last9`: what `level_one.rs` has counted. Its making is part of
 //!   `table_making`, its reading of the other numbers of level 1; `models_by_module` are the models that it has solved.
 //! - `--again`: after a proven decision everything is forgotten but what follows from the physics alone, that is its laws, their layouts for lists of
 //!   states (`lists.rs`) and the tables over physical states, and it is made once more, as a later decision would be. It has to come out the same,
@@ -18,6 +19,13 @@
 //! - `--from-start`: the row counts everything that agent i has worked out since the start of the game: its own updates by the method itself, with the
 //!   models of the other agent behind them, and the decision on top of them, the tables made once. The exact replay before is for the check of the
 //!   belief alone and is not counted, as always.
+//! - `--game`: a decision at every belief of agent i from the start of the game to the end of the history, each after the exact update that leads to its
+//!   belief. The tables are made once, and nothing that has been worked out is forgotten in between: the best actions of every model at every level and
+//!   what its search or the module holds, the beliefs, the histories of agent i too, by belief and steps to go, and the layouts. `game` holds a line for
+//!   each decision: `steps` before it, its belief, its verdict, and every count twice, in `decision` for the update and the decision alone and in `so_far`
+//!   since the start. The counts of the row are those of the whole game; its verdict is that of the last decision made, and `proven` and `rounds` are about
+//!   all of them. `everything` adds up `rows`, `vector_rows`, `lookups`, `table_making`, `bookkeeping`, `scaled` and `equal`. The limits hold for the whole
+//!   game, which ends with the first decision that reaches one. Every belief on the way is looked up in LIST, and a game with one of them is refused.
 //! - `--clock`: `cpu_seconds`, the processor time from the first step of the decision to the action that it takes, the making of the tables over
 //!   physical states included; the later decision has a clock of its own. Without the flag no clock is read.
 
@@ -25,11 +33,12 @@ use std::io::Write;
 use std::path::Path;
 use std::rc::Rc;
 
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde_json::{json, Map, Value as J};
 
 use super::super::{made, plausible_sets, variants};
-use super::{leader, work_json, Engine, Forget, Rules};
+use super::minds::Id;
+use super::{leader, work_json, Engine, Forget, Found, Rules};
 use crate::belief::{self, Error, Model};
 use crate::exact::{build, TIE_TOLERANCE};
 use crate::num::max;
@@ -47,14 +56,19 @@ pub fn main(argv: &[String]) -> Result<(), String> {
         trace: args.has("trace"),
         again: args.has("again"),
         from_start: args.has("from-start"),
+        game: args.has("game"),
         clock: args.has("clock"),
     };
-    if how.from_start && how.again {
-        return Err("--from-start and --again exclude each other: a later decision has no start".into());
+    if [how.again, how.from_start, how.game].iter().filter(|&&x| x).count() > 1 {
+        return Err("only one of --again, --from-start and --game: a later decision has no start, and a game has all of them".into());
     }
     let mut methods = Vec::new();
     for name in args.str_or("method", "bb").split(',') {
-        methods.push((name, Rules::named(name).ok_or_else(|| format!("unknown method {name:?}"))?));
+        let rules = Rules::named(name).ok_or_else(|| format!("unknown method {name:?}"))?;
+        if how.game && !rules.merge {
+            return Err(format!("--game: {name} keeps equal beliefs apart and finds nothing of an earlier decision"));
+        }
+        methods.push((name, rules));
     }
     let mut out: Box<dyn Write> = match args.get("out") {
         None => Box::new(std::io::stdout()),
@@ -79,6 +93,7 @@ pub(super) struct How {
     pub trace: bool,
     pub again: bool,
     pub from_start: bool,
+    pub game: bool,
     pub clock: bool,
 }
 
@@ -102,8 +117,9 @@ pub(super) fn decision(problem: &Problem, method: &str, rules: Rules, how: How, 
     known.refuse(stated)?;
     let mut engine = Engine::new(physics.clone(), problem.level, problem.horizon, rules, how.limit);
     engine.memory = how.memory;
-    let model = match engine.replay(&build(&physics, problem.level), &problem.history) {
-        Ok(model) => model,
+    let start = build(&physics, problem.level);
+    let path = match engine.replay(&start, &problem.history) {
+        Ok(path) => path,
         Err(Error::Budget(what)) => {
             row.insert("replay".into(), replay(&mut engine));
             row.insert("end".into(), J::from("unfinished in the replay"));
@@ -113,23 +129,31 @@ pub(super) fn decision(problem: &Problem, method: &str, rules: Rules, how: How, 
         }
         Err(e) => return Err(e.to_string()),
     };
-    let belief = model.belief.clone().unwrap();
-    let digest = belief::digest_of(&belief).to_string();
-    known.refuse(&digest)?;
+    let (wanted, mut made) = (if how.game { &path[..] } else { &path[problem.history.len()..] }, FxHashMap::default());
+    let models: Vec<Rc<Model>> = wanted.iter().map(|&m| engine.model(m, &mut made)).collect();
+    let digests: Vec<String> = models.iter().map(|m| belief::digest_of(m.belief.as_ref().unwrap()).to_string()).collect();
+    digests.iter().try_for_each(|digest| known.refuse(digest))?;
+    let (model, digest) = (models.last().unwrap(), digests.last().unwrap());
     if stated != digest {
         return Err(format!("the replay ends in the belief {digest}, not in the one of the file"));
     }
-    row.insert("support".into(), J::from(belief.mass.len()));
-    row.insert("models".into(), J::from(belief.mass.iter().map(|x| x.1.cid).collect::<FxHashSet<u32>>().len()));
+    row.extend(size(model));
     row.insert("replay".into(), replay(&mut engine));
+    if how.game {
+        row.extend(game(&mut engine, problem, &models, &digests, how)?);
+        return Ok(row);
+    }
     if how.from_start {
         row.insert("from_start".into(), J::Bool(true));
     }
-    let first = outcome(&mut engine, problem, &model, how)?;
+    let decide = |engine: &mut Engine, trace: Option<&mut Vec<J>>| {
+        if how.from_start { engine.decide_since(&start, &problem.history, trace) } else { engine.decide(model, trace) }
+    };
+    let first = outcome(&mut engine, problem, how, true, decide, counted)?;
     if how.again && first["proven"] == true {
         engine.restart(Forget::Beliefs);
         (engine.limit, engine.memory) = (u64::MAX, u64::MAX);
-        let again = outcome(&mut engine, problem, &model, how)?;
+        let again = outcome(&mut engine, problem, how, true, decide, counted)?;
         let ((right, most), (same, counts)) = (apart(&first), apart(&again));
         if same != right || again["table_making"] != 0 || counts.iter().zip(&most).any(|(x, most)| x > most) {
             return Err("the same decision came out in another way with the tables of the first".into());
@@ -165,15 +189,97 @@ fn replay(engine: &mut Engine) -> J {
     json!({"rows": rows, "lookups": looks, "table_making": tables, "bookkeeping": bookkeeping, "scaled": scaled, "equal": equal, "levels": levels})
 }
 
-/// One decision and its counts.
-fn outcome(engine: &mut Engine, problem: &Problem, model: &Rc<Model>, how: How) -> Result<Map<String, J>, String> {
+/// How many atoms the belief of a model has, and how many different models of the other agent.
+fn size(m: &Model) -> [(String, J); 2] {
+    let mass = &m.belief.as_ref().unwrap().mass;
+    [("support".into(), J::from(mass.len())), ("models".into(), J::from(mass.iter().map(|x| x.1.cid).collect::<FxHashSet<u32>>().len()))]
+}
+
+/// What has been counted since the count began.
+fn counted(engine: &Engine) -> Map<String, J> {
+    let ([rows, looks, bookkeeping, scaled, equal], levels) = work_json(&engine.work, engine.one.is_some());
+    let mut row = Map::new();
+    row.insert("rows".into(), J::from(rows));
+    row.insert("vector_rows".into(), J::from(0));
+    row.insert("lookups".into(), J::from(looks));
+    row.insert("table_making".into(), J::from(engine.table_making()));
+    row.insert("bookkeeping".into(), J::from(bookkeeping));
+    row.insert("scaled".into(), J::from(scaled));
+    row.insert("equal".into(), J::from(equal));
+    row.insert("levels".into(), levels);
+    if let Some(one) = &engine.one {
+        let [making, reading] = one.counts.json(&engine.one_before);
+        row.insert("level_one".into(), reading);
+        row.insert("level_one_making".into(), making);
+    }
+    row
+}
+
+/// The same with the sum of all columns.
+pub(super) fn all_counted(engine: &Engine) -> Map<String, J> {
+    let mut row = counted(engine);
+    let all = ["rows", "vector_rows", "lookups", "table_making", "bookkeeping", "scaled", "equal"].iter().map(|&key| row[key].as_u64().unwrap()).sum::<u64>();
+    row.insert("everything".into(), J::from(all));
+    row
+}
+
+/// What has been counted between two readings. The longest search of a decision cannot be told from them and is left out.
+fn between(before: &J, after: &J) -> J {
+    match (before, after) {
+        (J::Array(x), J::Array(y)) => x.iter().zip(y).map(|(x, y)| between(x, y)).collect(),
+        (J::Object(x), J::Object(y)) => y.iter().filter(|(key, _)| *key != "longest_search").map(|(key, y)| (key.clone(), if key == "level" { y.clone() } else { between(&x[key], y) })).collect(),
+        _ => J::from(after.as_u64().unwrap() - before.as_u64().unwrap()),
+    }
+}
+
+/// i's decisions at all beliefs of a game, `beliefs` and their `digests`, with everything kept that has been worked out.
+fn game(engine: &mut Engine, problem: &Problem, beliefs: &[Rc<Model>], digests: &[String], how: How) -> Result<Map<String, J>, String> {
+    let (mut lines, mut rounds, mut so_far) = (Vec::new(), 0, J::Object(all_counted(engine)));
+    let mut at: Option<Id> = None;
+    let mut end = Map::new();
+    for (steps, belief) in beliefs.iter().enumerate() {
+        let decide = |engine: &mut Engine, trace: Option<&mut Vec<J>>| {
+            let m = match at {
+                None => engine.enter(belief, &mut FxHashMap::default()).map(|x| x.0),
+                Some(before) => engine.after(before, problem.history[steps - 1]),
+            };
+            at = m.as_ref().ok().copied();
+            engine.decide_at(m, trace)
+        };
+        let counts = |engine: &Engine| {
+            let now = J::Object(all_counted(engine));
+            let alone = between(&so_far, &now);
+            so_far = now.clone();
+            Map::from_iter([("decision".to_string(), alone), ("so_far".to_string(), now)])
+        };
+        let found = outcome(engine, problem, how, steps == problem.history.len(), decide, counts)?;
+        rounds += found["rounds"].as_u64().unwrap();
+        end = found.iter().take_while(|x| x.0 != "rounds").map(|(key, x)| (key.clone(), x.clone())).collect();
+        let mut line = Map::from_iter([("steps".to_string(), J::from(steps)), ("digest".to_string(), J::from(digests[steps].as_str()))]);
+        line.extend(size(belief));
+        line.extend(found);
+        lines.push(J::Object(line));
+        if end["proven"] == false {
+            break;
+        }
+    }
+    let mut row = Map::new();
+    row.insert("game".into(), J::Array(lines));
+    row.extend(end);
+    row.insert("rounds".into(), J::from(rounds));
+    row.extend(all_counted(engine));
+    Ok(row)
+}
+
+/// One decision: its verdict, its counts, its clock and its trace. `truth`: the exact values in the file are those at its belief.
+fn outcome<F, C>(engine: &mut Engine, problem: &Problem, how: How, truth: bool, decide: F, counts: C) -> Result<Map<String, J>, String>
+where
+    F: FnOnce(&mut Engine, Option<&mut Vec<J>>) -> Found,
+    C: FnOnce(&Engine) -> Map<String, J>,
+{
     let (mut row, mut lines) = (Map::new(), Vec::new());
     let started = how.clock.then(cpu_seconds);
-    let (end, q, rounds) = if how.from_start {
-        engine.decide_since(&build(&problem.physics, problem.level), &problem.history, how.trace.then_some(&mut lines))
-    } else {
-        engine.decide(model, how.trace.then_some(&mut lines))
-    };
+    let (end, q, rounds) = decide(engine, how.trace.then_some(&mut lines));
     let taken = (!q.is_empty()).then(|| leader(&q));
     let seconds = started.map(|started| cpu_seconds() - started);
     let name = |a: usize| problem.physics.action_name(0, a).to_string();
@@ -193,7 +299,7 @@ fn outcome(engine: &mut Engine, problem: &Problem, model: &Rc<Model>, how: How) 
         row.insert("leader".into(), J::from(name(leader)));
         row.insert("may_be_best".into(), J::Array((0..q.len()).filter(|&a| plausible[a]).map(|a| J::from(name(a))).collect()));
         row.insert("bounds".into(), J::Object(q.iter().enumerate().map(|(a, b)| (name(a), json!([b.0, b.1]))).collect()));
-        if let Some(truth) = &problem.q {
+        if let Some(truth) = problem.q.as_ref().filter(|_| truth) {
             let value = |a: usize| truth.iter().find(|x| x.0 == name(a)).unwrap().1;
             let best = truth.iter().map(|x| x.1).fold(f64::NEG_INFINITY, max);
             row.insert("loss".into(), J::from(best - value(leader)));
@@ -205,20 +311,7 @@ fn outcome(engine: &mut Engine, problem: &Problem, model: &Rc<Model>, how: How) 
     row.insert("proven".into(), J::Bool(stopped.is_none()));
     row.insert("stopped_by".into(), stopped.map_or(J::Null, J::from));
     row.insert("rounds".into(), J::from(rounds));
-    let ([rows, looks, bookkeeping, scaled, equal], levels) = work_json(&engine.work, engine.one.is_some());
-    row.insert("rows".into(), J::from(rows));
-    row.insert("vector_rows".into(), J::from(0));
-    row.insert("lookups".into(), J::from(looks));
-    row.insert("table_making".into(), J::from(engine.table_making()));
-    row.insert("bookkeeping".into(), J::from(bookkeeping));
-    row.insert("scaled".into(), J::from(scaled));
-    row.insert("equal".into(), J::from(equal));
-    row.insert("levels".into(), levels);
-    if let Some(one) = &engine.one {
-        let [making, reading] = one.counts.json(&engine.one_before);
-        row.insert("level_one".into(), reading);
-        row.insert("level_one_making".into(), making);
-    }
+    row.extend(counts(engine));
     if let Some(seconds) = seconds {
         row.insert("cpu_seconds".into(), J::from(seconds));
     }

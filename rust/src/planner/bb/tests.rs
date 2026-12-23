@@ -14,6 +14,7 @@ use crate::belief::Groups;
 use crate::domains::Joint;
 use crate::exact::{build, Exact};
 use crate::rng::PyRandom;
+use crate::run::{Args, Problem};
 
 const LADDER: [&str; 9] = ["bb", "s1", "s1r", "s2", "s3", "s4", "s5", "planner-timed", "planner"];
 const OTHERS: [&str; 14] = [
@@ -63,7 +64,7 @@ fn known() -> Option<made::Known> {
     std::env::var("KNOWN_BELIEFS").ok().map(|path| made::Known::load(std::path::Path::new(&path)).unwrap())
 }
 
-/// The first `want` different beliefs after `steps` steps. A listed belief stops the test: none of these physics is the study's.
+/// The first `want` different beliefs after `steps` steps that are not listed.
 fn cases(name: &str, physics: &Rc<dyn Physics>, level: usize, horizon: usize, steps: usize, want: usize) -> Vec<Case> {
     let known = known();
     let mut bank = Exact::new(physics.clone(), horizon, GAMMA, REFERENCE_BRANCHES, 200_000);
@@ -79,10 +80,8 @@ fn cases(name: &str, physics: &Rc<dyn Physics>, level: usize, horizon: usize, st
             Err(Error::Unsupported(_)) if level > 2 => continue,
             m => m.unwrap(),
         };
-        if met.insert(m.cid) {
-            if let Some(known) = &known {
-                known.refuse(&belief::digest_of(m.belief.as_ref().unwrap())).unwrap();
-            }
+        let listed = known.as_ref().is_some_and(|known| known.refuse(&belief::digest_of(m.belief.as_ref().unwrap())).is_err());
+        if met.insert(m.cid) && !listed {
             let name = format!("{name} level {level} horizon {horizon} steps {steps} seed {seed}");
             out.push(Case { name, physics: physics.clone(), level, horizon, history, model: m });
         }
@@ -210,6 +209,12 @@ impl Engine {
         let near = |x: f64, y: f64| (x - y).abs() <= 1e-13 * max(1.0, x.abs());
         assert!(bounds.iter().zip(&right).all(|(x, y)| near(x.0, y.0) && x.1.to_bits() == y.1.to_bits()), "other bounds than those of all sequences: {bounds:?}, {right:?}");
         self.lists.used[3] += 1;
+    }
+
+    /// i's model after its history.
+    fn replayed(&mut self, start: &Rc<Model>, history: &[(usize, u32)]) -> Rc<Model> {
+        let path = self.replay(start, history).unwrap();
+        self.model(path[history.len()], &mut FxHashMap::default())
     }
 
     /// How many sequences are left for a list of states, by the definition, and how many of them have to be compared: not one that is alone.
@@ -396,7 +401,7 @@ impl Engine {
 /// i's history played again: the belief at its end is the exact filter's.
 fn engine(case: &Case, method: &str) -> (Engine, Rc<Model>) {
     let mut e = Engine::new(case.physics.clone(), case.level, case.horizon, Rules::named(method).unwrap(), u64::MAX);
-    let m = e.replay(&build(&case.physics, case.level), &case.history).unwrap();
+    let m = e.replayed(&build(&case.physics, case.level), &case.history);
     let digest = |m: &Rc<Model>| belief::digest_of(m.belief.as_ref().unwrap());
     assert_eq!(digest(&m), digest(&case.model), "{} {method}: the replay ends in another belief", case.name);
     e.restart(Forget::Everything);
@@ -2733,6 +2738,130 @@ fn listed_beliefs_are_refused() {
     std::fs::remove_dir_all(&folder).unwrap();
 }
 
+/// The sum of two rows of counts, number by number.
+fn added(x: &J, y: &J) -> J {
+    match (x, y) {
+        (J::Array(x), J::Array(y)) => x.iter().zip(y).map(|(x, y)| added(x, y)).collect(),
+        (J::Object(x), J::Object(y)) => y.iter().map(|(key, y)| (key.clone(), if key == "level" { y.clone() } else { added(&x[key], y) })).collect(),
+        _ => J::from(x.as_u64().unwrap() + y.as_u64().unwrap()),
+    }
+}
+
+/// Counts without the longest search of each level.
+fn additive(x: &J) -> J {
+    match x {
+        J::Array(x) => x.iter().map(additive).collect(),
+        J::Object(x) => x.iter().filter(|x| x.0 != "longest_search").map(|(key, x)| (key.clone(), additive(x))).collect(),
+        _ => x.clone(),
+    }
+}
+
+/// A whole game by its command. The first decision has the numbers of the decision alone at the start; every one proves an action that is best by
+/// enumeration, as the decision alone at its belief does; the parts add up to the whole; no model is solved a second time; and the last decision once more
+/// takes nothing at all. A game with a listed belief on its way is refused, and a limit ends it where it is reached.
+#[test]
+fn a_game_keeps_what_has_been_solved() {
+    let folder = std::env::temp_dir().join(format!("bb-2017-game-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let words = |text: String| Args::parse(&text.split(' ').map(str::to_string).collect::<Vec<_>>());
+    let listed = |digest: &str| {
+        std::fs::write(folder.join("list"), format!("uav\t2\t3\t{digest}\tstudy\n")).unwrap();
+        made::Known::load(&folder.join("list")).unwrap()
+    };
+    let free = listed(&"0".repeat(64));
+    let (mut cheaper, mut decisions, mut limited) = (0, 0, 0);
+    for (domain, level, horizon, steps) in [("tiger-joint-v1", 2, 3, 4), ("uav-v2", 2, 3, 2), ("pe-r5-v1", 2, 4, 3), ("tiger-joint-v3", 3, 2, 2), ("uav-v1", 3, 2, 2)] {
+        let case = &cases(domain, &variants::physics(domain).unwrap(), level, horizon, steps, 1)[0];
+        let start = build(&case.physics, level);
+        // The problem after so many steps of the game. All of them share the physics: which of several states stands for the others hangs on the order in which
+        // they were met, and the tables on that.
+        let problem = |steps: usize| {
+            let model = engine(case, "bb-early").0.replayed(&start, &case.history[..steps]);
+            let json = json!({"domain": domain, "steps": steps, "digest": belief::digest_of(model.belief.as_ref().unwrap()).to_string()});
+            Problem { json: json.as_object().unwrap().clone(), physics: case.physics.clone(), level, horizon, q: None, history: case.history[..steps].to_vec() }
+        };
+        let row = |problem: &Problem, method: &str, more: &str, known: &made::Known| {
+            let args = words(format!("x{more}"));
+            let how = command::How { limit: args.int("limit", i64::MAX) as u64, memory: u64::MAX, trace: false, again: false, from_start: false, game: args.has("game"), clock: false };
+            belief::reset();
+            command::decision(problem, method, Rules::named(method).unwrap(), how, known).map(J::Object)
+        };
+        let problems: Vec<Problem> = (0..=steps).map(problem).collect();
+        let truth: Vec<J> = problems.iter().map(|x| row(x, "exact", "", &free).unwrap()["bounds"].clone()).collect();
+        for method in ["bb", "bb-early", "bb-early-last1", "hsvi-early-last2", "s3-early-last1", "s3-early"] {
+            let what = format!("{} {method}", case.name);
+            let whole = row(&problems[steps], method, " --game", &free).unwrap();
+            let game = whole["game"].as_array().unwrap();
+            assert_eq!((game.len(), &whole["proven"]), (steps + 1, &J::Bool(true)), "{what}");
+            let counts = |x: &J| J::Object(game[0]["so_far"].as_object().unwrap().keys().map(|key| (key.clone(), x[key].clone())).collect());
+            assert_eq!(game[steps]["so_far"], counts(&whole), "{what}: the whole");
+            assert_eq!(whole["rounds"], game.iter().map(|x| x["rounds"].as_u64().unwrap()).sum::<u64>(), "{what}: the rounds");
+            let mut sum = additive(&game[0]["decision"]);
+            for (t, line) in game.iter().enumerate() {
+                let alone = row(&problems[t], method, "", &free).unwrap();
+                assert_eq!((&line["steps"], &line["digest"], &line["support"], &line["models"]), (&J::from(t), &alone["digest"], &alone["support"], &alone["models"]), "{what}");
+                if t == 0 {
+                    let keys: Vec<&String> = line["decision"].as_object().unwrap().keys().filter(|&key| key != "everything").collect();
+                    keys.iter().for_each(|&key| assert_eq!(line["decision"][key], additive(&alone[key]), "{what}: the first decision, {key}"));
+                    assert!(["leader", "may_be_best", "bounds", "end", "proven", "rounds"].iter().all(|&key| line[key] == alone[key]), "{what}: the first verdict");
+                } else {
+                    sum = added(&sum, &line["decision"]);
+                }
+                assert_eq!(sum, additive(&line["so_far"]), "{what}: the first {} parts", t + 1);
+                let columns = ["rows", "vector_rows", "lookups", "table_making", "bookkeeping", "scaled", "equal"];
+                let everything = |x: &J| columns.iter().map(|&key| x[key].as_u64().unwrap()).sum::<u64>();
+                assert_eq!(line["decision"]["everything"], everything(&line["decision"]), "{what}: all columns");
+                let value = |a: &J| truth[t][a.as_str().unwrap()][0].as_f64().unwrap();
+                let best = truth[t].as_object().unwrap().values().map(|x| x[0].as_f64().unwrap()).fold(f64::NEG_INFINITY, max);
+                for x in [line, &alone] {
+                    assert!(x["proven"] == true && best - value(&x["leader"]) < 1e-9, "{what}: after {t} steps {} is not best", x["leader"]);
+                    assert!(x["bounds"].as_object().unwrap().iter().all(|(a, x)| inside(value(&J::from(a.as_str())), (x[0].as_f64().unwrap(), x[1].as_f64().unwrap()))), "{what}: bounds after {t} steps");
+                }
+                decisions += (t > 0) as u64;
+                cheaper += (t > 0 && everything(&line["decision"]) < everything(&alone)) as u64;
+            }
+            // The same game without the command: equal counts, and every model whose actions are known has been solved once.
+            let (mut e, _) = engine(case, method);
+            let mut at = e.enter(&start, &mut FxHashMap::default()).map(|x| x.0);
+            for t in 0..=steps {
+                at = if t == 0 { at } else { e.after(at.unwrap(), case.history[t - 1]) };
+                e.decide_at(Ok(*at.as_ref().unwrap()), None).0.unwrap();
+                assert_eq!(game[t]["so_far"], J::Object(command::all_counted(&e)), "{what}: the game by hand, {t} steps");
+            }
+            for level in 1..level {
+                let line = &whole["levels"][whole["levels"].as_array().unwrap().len() - level];
+                let solved: u64 = ["models_by_tables", "models_searched", "models_by_module"].iter().filter_map(|&key| line.get(key)).map(|x| x.as_u64().unwrap()).sum();
+                assert_eq!(solved, e.levels[level].minds.iter().filter(|x| x.law != 0).count() as u64, "{what}: models of level {level}");
+            }
+            let before = (work_json(&e.work, true).0, e.table_making());
+            let (end, _, rounds) = e.decide_at(at, None);
+            assert!(end.is_ok() && rounds == 0 && (work_json(&e.work, true).0, e.table_making()) == before, "{what}: the last decision once more");
+            // One product less than the game takes, and as many as its first decision takes.
+            let taken = |x: &J| ["rows", "lookups", "table_making"].iter().map(|&key| x[key].as_u64().unwrap()).sum::<u64>();
+            for (limit, last) in [(taken(&whole) - 1, steps), (taken(&game[0]["decision"]), 1)] {
+                let short = row(&problems[steps], method, &format!(" --game --limit {limit}"), &free).unwrap();
+                let Some(lines) = short["game"].as_array() else {
+                    assert_eq!(short["end"], "unfinished in the replay");
+                    continue;
+                };
+                limited += 1;
+                // Where the last decision takes no product the one before it is the last that can be stopped.
+                assert!(lines.len() <= last + 1 && short["proven"] == false && short["stopped_by"] == "products", "{what}: a limit of {limit}");
+                assert!(lines[..lines.len() - 1].iter().zip(game).all(|(x, y)| x == y) && lines[lines.len() - 1]["proven"] == false, "{what}: a limit of {limit}");
+            }
+        }
+        for t in 0..=steps {
+            let digest = problems[t].json["digest"].as_str().unwrap().to_string();
+            let told = row(&problems[steps], "bb-early", " --game", &listed(&digest)).unwrap_err();
+            assert!(told.contains("KNOWN") && told.contains(&digest), "{told}");
+        }
+        belief::reset();
+    }
+    println!("later decisions of a game: {decisions}, {cheaper} of them take less than the same decision alone; games that a limit ends: {limited}");
+    assert!(4 * cheaper > 3 * decisions && limited > 10);
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
 /// A row tells under each name what its engine has counted, by level and all together. The later decision in it does the same, but for the work at the
 /// lowest level that the layouts of the first one save it, and no limit stops it: the first one was made within them.
 #[test]
@@ -2759,7 +2888,7 @@ fn rows_tell_what_was_counted() {
                 belief::reset();
                 let problem = variants::load(&file).unwrap();
                 let mut e = Engine::new(problem.physics.clone(), problem.level, problem.horizon, Rules::named(method).unwrap(), u64::MAX);
-                let m = e.replay(&build(&problem.physics, problem.level), &problem.history).unwrap();
+                let m = e.replayed(&build(&problem.physics, problem.level), &problem.history);
                 e.restart(Forget::Everything);
                 let what = format!("{domain} {method}");
                 for (part, level_by_level) in [("", &row["levels"]), ("again", &row["again"]["levels"])] {
@@ -2854,7 +2983,7 @@ fn histories_are_those_of_reference() {
                 continue;
             }
             let flags = format!("--domain {name} --level 2 --horizon {horizon} --steps {steps} --seed {seed}");
-            let row = crate::exact::reference_command(&crate::run::Args::parse(&flags.split(' ').map(str::to_string).collect::<Vec<_>>())).unwrap();
+            let row = crate::exact::reference_command(&Args::parse(&flags.split(' ').map(str::to_string).collect::<Vec<_>>())).unwrap();
             let mine: Vec<J> = history.iter().map(|&(a, o)| json!([physics.action_name(0, a), physics.obs_value(o).to_json()])).collect();
             assert_eq!((&row["history"], row["digest"].as_str().unwrap()), (&J::Array(mine), &digest[..]), "{flags}");
             let q = bank.q_values(&m, horizon).unwrap();
