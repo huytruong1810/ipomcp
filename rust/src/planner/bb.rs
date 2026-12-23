@@ -1912,17 +1912,25 @@ impl Engine {
             let alike = self.alike.iter().map(|x| x.made).sum::<u64>();
             return self.averaging + self.side.iter().map(|x| x.table_products()).sum::<u64>() + sequences + one + alike;
         }
-        let mut products = 0;
+        let mut made = 0;
         for (agent, f) in self.base.frontier.iter().enumerate() {
             let n = self.plans[agent].n;
             let each = |state: u32, known: bool, size: &dyn Fn(&super::Kernel) -> usize| -> u64 {
                 let laws = f.laws(&*self.physics, known);
                 (0..n).flat_map(|a| laws.iter().map(move |&b| (state, a, b))).map(|k| size(&f.kernels[&k]) as u64).sum()
             };
-            products += f.qbar.keys().map(|&(_, s, known)| each(s, known, &|k| n * k.rows.len())).sum::<u64>();
-            products += f.alpha.keys().map(|&(_, s, known)| each(s, known, &|k| k.alive.len())).sum::<u64>();
+            // Added up with the products of an entry: its reward and, above, the best behind every observation. Nothing if every move ends the game.
+            let entry = |products: usize, more: usize| if products > 0 { products + more } else { 0 };
+            made += f.qbar.keys().map(|&(_, s, known)| each(s, known, &|k| entry(n * k.rows.len(), 1 + k.observations.len()))).sum::<u64>();
+            made += f.alpha.keys().map(|&(_, s, known)| each(s, known, &|k| entry(k.alive.len(), 1))).sum::<u64>();
+            // A kernel: the expected reward, and a product for every observation at every next state; under the law of level 0 that of each action once more
+            // times its share.
+            made += f.kernels.iter().map(|(&(state, a, b), kernel)| match b {
+                LEVEL0 => f.level0.iter().flat_map(|law| law.iter()).map(|x| &f.kernels[&(state, a, x.0)]).map(|k| 1 + k.alive.len() + k.rows.len()).sum::<usize>(),
+                _ => 1 + kernel.rows.len(),
+            } as u64).sum::<u64>();
         }
-        products
+        made
     }
 
     /// Begins a new count: of a cold decision, or of a later one.

@@ -1245,6 +1245,47 @@ fn products_counted_twice() {
     }
 }
 
+/// The tables that our planner keeps for itself, counted a second time from the transitions and observations behind every entry.
+#[test]
+fn tables_of_our_planner_counted_a_second_time() {
+    for (name, level, horizon, steps) in [("tiger-joint-v3", 2, 3, 1), ("uav-v4", 2, 2, 1), ("rc-cap4-v2", 2, 6, 1), ("pe-r5-v1", 2, 4, 2)] {
+        let physics = variants::physics(name).unwrap();
+        for case in cases(name, &physics, level, horizon, steps, 2) {
+            let (mut e, m) = engine(&case, "planner-timed");
+            e.decide(&m, None).0.unwrap();
+            let mut again = 0;
+            for (agent, f) in e.base.frontier.iter().enumerate() {
+                let (n, others) = (physics.n_actions(agent), physics.n_actions(1 - agent));
+                // The next states, the observations and both together after one own action and some of the other agent.
+                let behind = |s: u32, a: usize, by: std::ops::Range<usize>| {
+                    let mut sets = (FxHashSet::default(), FxHashSet::default(), FxHashSet::default());
+                    for joint in by.map(|b| joint(agent, a, b)) {
+                        for t in physics.transition(s, joint).iter().filter(|t| !physics.terminal(t.to)) {
+                            sets.0.insert(t.to);
+                            physics.observe(t.to, joint, agent).iter().for_each(|x| {
+                                sets.1.insert(x.0);
+                                sets.2.insert((x.0, t.to));
+                            });
+                        }
+                    }
+                    [sets.0.len(), sets.1.len(), sets.2.len()]
+                };
+                // Under a law that is known one entry stands for all actions of the other agent, else each has its own.
+                let laws = |known: bool| -> Vec<std::ops::Range<usize>> { if known { vec![0..others] } else { (0..others).map(|b| b..b + 1).collect() } };
+                let each = |s: u32, known: bool| (0..n).flat_map(|a| laws(known).into_iter().map(move |by| (a, by))).map(|(a, by)| behind(s, a, by)).filter(|x| x[0] > 0).collect::<Vec<_>>();
+                again += f.qbar.keys().flat_map(|x| each(x.1, x.2)).map(|[_, seen, both]| n * both + seen + 1).sum::<usize>();
+                again += f.alpha.keys().flat_map(|x| each(x.1, x.2)).map(|[next, ..]| next + 1).sum::<usize>();
+                again += f.kernels.keys().map(|&(s, a, b)| match b {
+                    LEVEL0 => (0..others).map(|b| behind(s, a, b..b + 1)).map(|[next, _, both]| 1 + next + both).sum::<usize>(),
+                    _ => 1 + behind(s, a, b..b + 1)[2],
+                }).sum::<usize>();
+            }
+            assert!(again > 0 && e.table_making() == again as u64, "{}: {} for the tables, {again} by their entries", case.name, e.table_making());
+        }
+        belief::reset();
+    }
+}
+
 /// Probabilities added up first change neither the search nor what it finds, up to rounding, and save more products than they add numbers.
 #[test]
 fn observations_that_lead_to_the_same_model_are_one() {
