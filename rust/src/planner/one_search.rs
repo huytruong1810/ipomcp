@@ -261,6 +261,31 @@ impl Counts {
     pub fn all(&self) -> u64 {
         self.work() + self.reads.iter().chain(&self.scaled).chain(&self.equal).sum::<u64>()
     }
+
+    /// What has been counted since `before`.
+    pub fn since(&self, before: &Counts) -> Counts {
+        let less = |now: &[u64; LEVELS], then: &[u64; LEVELS]| std::array::from_fn(|k| now[k] - then[k]);
+        Counts {
+            rows: less(&self.rows, &before.rows),
+            updates: less(&self.updates, &before.updates),
+            vectors: less(&self.vectors, &before.vectors),
+            lookups: less(&self.lookups, &before.lookups),
+            plans: less(&self.plans, &before.plans),
+            asked: less(&self.asked, &before.asked),
+            reads: less(&self.reads, &before.reads),
+            scaled: less(&self.scaled, &before.scaled),
+            equal: less(&self.equal, &before.equal),
+            opened: less(&self.opened, &before.opened),
+            nodes: less(&self.nodes, &before.nodes),
+            rounds: less(&self.rounds, &before.rounds),
+            met: less(&self.met, &before.met),
+            looked: less(&self.looked, &before.looked),
+            by_tables: less(&self.by_tables, &before.by_tables),
+            worked: less(&self.worked, &before.worked),
+            settled: less(&self.settled, &before.settled),
+            by_others: less(&self.by_others, &before.by_others),
+        }
+    }
 }
 
 /// Where a decision is given up, anywhere inside a search: the work and the making of the tables together, and the memory of the process.

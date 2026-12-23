@@ -1360,13 +1360,18 @@ fn a_cap_leaves_what_is_proven() {
 
 /// The row of the command for a made problem, which stands in a file for that time.
 fn row_of(json: &serde_json::Map<String, serde_json::Value>, flags: &str) -> serde_json::Map<String, serde_json::Value> {
+    tried(json, flags).unwrap()
+}
+
+/// The same, or why there is none.
+fn tried(json: &serde_json::Map<String, serde_json::Value>, flags: &str) -> Result<serde_json::Map<String, serde_json::Value>, String> {
     belief::reset();
     let path = std::env::temp_dir().join(format!("one_search_{}_{:?}.json", std::process::id(), std::thread::current().id()));
     std::fs::write(&path, serde_json::Value::Object(json.clone()).to_string()).unwrap();
     let problem = variants::load(&path).unwrap();
     std::fs::remove_file(&path).unwrap();
     let words: Vec<String> = flags.split_whitespace().map(String::from).collect();
-    super::command::decide(&problem, &crate::run::Args::parse(&words)).unwrap()
+    super::command::decide(&problem, &crate::run::Args::parse(&words))
 }
 
 /// The problem of a played history as `row_of` takes it.
@@ -1458,6 +1463,150 @@ fn marks_and_a_later_decision() {
     }
     assert!(problems > 10 && reached > 2 * problems, "too few marks reached: {reached} in {problems} problems");
     assert!(stopped > 2 * problems, "too few runs were given up: {stopped} in {problems} problems");
+}
+
+/// A whole game against the exact solver and against single decisions. The first decision has the numbers of a single one. Every belief is the exact one, every
+/// verdict holds for its values and agrees with that of a single decision. Every model has its exact best actions, and none is solved twice.
+#[test]
+fn a_whole_game() {
+    let (mut games, mut solved_before, mut looked, mut same) = (0, 0, 0, 0);
+    let batch = Config { batch: true, ..Config::default() };
+    let forms = [
+        Config { threshold: Some(4), ..batch.clone() },
+        Config { likeliest: true, ..batch.clone() },
+        Config { settle_late: true, ..batch.clone() },
+        Config { settle_first: true, ..batch },
+    ];
+    for (domain, level, horizon, steps, seeds) in
+        [("tiger-joint-v1", 2, 3, 3, 3), ("tiger-joint-v3", 3, 2, 2, 2), ("uav-v2", 2, 3, 2, 2), ("uav-v3", 3, 2, 1, 2), ("pe-r23-v2", 2, 3, 3, 2), ("any-tiger", 2, 3, 4, 3)]
+    {
+        for seed in 0..seeds {
+            belief::reset();
+            let physics = physics_of(domain, seed);
+            let Some(case) = played(&physics, level, horizon, steps, seed) else { continue };
+            games += 1;
+            let mut judge = Judge::new(&physics, horizon);
+            let mut beliefs = vec![build(&physics, level)];
+            for &(a, o) in &case.history {
+                beliefs.push(belief::advance(&mut judge.exact, &beliefs[beliefs.len() - 1], a, o, Some(false)).unwrap());
+            }
+            for (k, form) in forms.iter().enumerate() {
+                let last = [None, Some(0), Some(1), Some(2), Some(3)][(seed as usize + k + steps) % 5];
+                let config = Config { last, ..form.clone() };
+                let what = format!("{domain} level {level} seed {seed} {config:?}");
+                let mut minds = Minds::new(&physics, horizon, GAMMA, config.clone());
+                let mut decided = Vec::new();
+                minds.play(&beliefs[0], &case.history, &mut decided).unwrap();
+                assert_eq!(decided.len(), steps + 1, "{what}");
+                let single = |model: &Model| {
+                    let mut minds = Minds::new(&physics, horizon, GAMMA, config.clone());
+                    let v = minds.decide_in_batches(model, &[]).unwrap();
+                    (v, minds)
+                };
+                let first = single(&beliefs[0]).1;
+                assert!(decided[0].counts == first.counts && decided[0].made == first.made() && decided[0].standing == first.batch.standing, "{what}");
+                // The passes of each decision: one for each of its rounds, and the first look in the forms that have one.
+                let passes: Vec<_> = minds.batch.passes.iter().filter(|x| x.0 == (0, level)).map(|x| x.2.root(x.1).1.to_vec()).collect();
+                let until = |t: usize| decided[t].counts.rounds[level] as usize + if config.settle_late { 0 } else { t + 1 };
+                assert_eq!(until(steps), passes.len(), "{what}");
+                let mut masses = 0;
+                for (t, belief) in beliefs.iter().enumerate() {
+                    let q = judge.exact.q_values(belief, horizon).unwrap();
+                    let best = q[argmax(q.iter().copied()).unwrap()];
+                    let set = (0..q.len()).filter(|&a| q[a] >= best - TIE_TOLERANCE * max(1.0, best.abs())).fold(0u32, |m, a| m | 1 << a);
+                    let (v, alone) = (decided[t].standing.unwrap().verdict, single(belief));
+                    assert!(v.certain != 0 && v.certain & !set == 0 && set & !v.possible == 0, "{what}: after {t} steps {v:?}, and the values are {q:?}");
+                    assert!(v.certain & alone.0.possible != 0 && alone.0.certain & v.possible != 0, "{what}: after {t} steps {v:?}, and alone {:?}", alone.0);
+                    let part = if t == 0 { decided[0].counts.clone() } else { decided[t].counts.since(&decided[t - 1].counts) };
+                    solved_before += (alone.1.counts.settled[1] > part.settled[1]) as u64;
+                    if config.settle_first {
+                        // Agent i's own search is that of a decision with every update before it, which scales the beliefs before this one as well. But models that
+                        // are solved already may prove the action at the first look, without a round.
+                        let mut later = Minds::new(&physics, horizon, GAMMA, config.clone());
+                        later.decide_in_batches(&beliefs[0], &case.history[..t]).unwrap();
+                        let own = |c: &Counts, before: u64| [c.scaled[level] - before, c.rows[level], c.opened[level], c.nodes[level], c.rounds[level]];
+                        let (in_game, else_) = (own(&part, 0), own(&later.counts, 2 * masses));
+                        assert!(in_game == else_ || in_game[4] == 0 && else_[4] > 0 && in_game[0] <= else_[0], "{what}: after {t} steps {in_game:?}, and else {else_:?}");
+                        same += (in_game == else_ && in_game[4] > 0) as u64;
+                        masses += if t == 0 { minds.atoms_of(belief).unwrap().len() } else { passes[until(t - 1)].len() } as u64;
+                    }
+                    let mut atoms = minds.atoms_of(belief).unwrap();
+                    atoms.iter_mut().for_each(|x| x.0 = minds.side[0].first(x.0));
+                    let atoms = by_item(atoms).0;
+                    for pass in &passes[if t == 0 { 0 } else { until(t - 1) }..until(t)] {
+                        assert!(apart(&minds, pass, &atoms) <= 1e-11, "{what}: another belief after {t} steps");
+                        looked += 1;
+                    }
+                }
+                judge.items.clear();
+                judge.seen.clear();
+                judge.learn_items(&minds).unwrap();
+                for (x, item) in minds.items.iter().enumerate() {
+                    assert!(judge.items[x].1 & !item.possible == 0 && (!item.done || judge.items[x].1 == item.possible), "{what}: model {x} holds {:b} and its best actions are {:b}", item.possible, judge.items[x].1);
+                }
+                for l in 1..level {
+                    let done = minds.items.iter().filter(|x| x.level == l && x.done).count() as u64;
+                    assert_eq!(minds.counts.settled[l] + minds.counts.by_tables[l], done, "{what}: a model of level {l} was solved twice");
+                }
+            }
+        }
+    }
+    assert!(games > 8 && solved_before > 20 && looked > 100 && same > 10, "{games} games, {solved_before} decisions with models from before, {looked} passes, {same} equal searches");
+}
+
+/// The row of a whole game: the parts of its decisions add up to it, whether it ends or a limit stops it; the first decision is that of the game's start;
+/// and no game is played that leads through a listed belief.
+#[test]
+fn the_row_of_a_whole_game() {
+    use serde_json::Value;
+    let numbers = |x: &Value| x.as_array().map_or_else(|| vec![x.as_u64().unwrap()], |x| x.iter().map(|x| x.as_u64().unwrap()).collect());
+    let columns = ["work", "products", "bookkeeping", "rows", "updates", "vectors", "lookups", "reads", "scaled", "equal", "opened", "histories", "rounds", "models_met", "models_looked_at", "models_by_tables",
+        "models_worked_on", "models_settled", "models_settled_by_others", "made", "everything"];
+    let (mut stopped, mut before) = (0, 0);
+    for (domain, steps, seed, last) in [("tiger-joint-v1", 3, 0, 2), ("uav-v2", 2, 1, 1)] {
+        belief::reset();
+        let physics = variants::physics(domain).unwrap();
+        let case = played(&physics, 2, 3, steps, seed).unwrap();
+        let json = problem_of(&physics, domain, 3, seed, &case);
+        let start = problem_of(&physics, domain, 3, seed, &Case { model: build(&physics, 2), history: Vec::new(), probability: 1.0 });
+        for form in ["--threshold 4", "--likeliest", "--settle-late", "--settle"] {
+            let form = format!("--registered --replay exact --batch --last {last} {form}");
+            let (whole, first) = (row_of(&json, &format!("{form} --game")), row_of(&start, &form));
+            assert!(whole["proven"] == true && whole["stopped_by"].is_null() && whole["game"].as_array().unwrap().len() == steps + 1);
+            // What a limit is about, from the making alone on.
+            let (work, made) = (whole["work"].as_u64().unwrap(), whole["made"].as_u64().unwrap());
+            for (key, value) in whole["game"][0].as_object().unwrap().iter().filter(|x| !x.0.ends_with("_so_far")) {
+                assert_eq!(&first[key], value, "{domain} {form}: {key} of the first decision");
+            }
+            for limit in [made / 4, made / 2].into_iter().chain((0..12).map(|k| made + k * work / 12)).chain([u64::MAX]) {
+                let row = row_of(&json, &format!("{form} --game --limit {limit}"));
+                let game = row["game"].as_array().unwrap();
+                for column in columns {
+                    let parts = game.iter().map(|x| numbers(&x[column])).reduce(|x, y| x.iter().zip(&y).map(|(x, y)| x + y).collect()).unwrap();
+                    assert_eq!(parts, numbers(&row[column]), "{domain} {form} up to {limit}: {column}");
+                }
+                let end = &game[game.len() - 1];
+                assert!(end["everything_so_far"] == row["everything"] && end["models_settled_so_far"] == row["models_settled"]);
+                assert!(end["proven"] == row["proven"] && game.iter().rev().skip(1).all(|x| x["proven"] == true));
+                if row["proven"] == false {
+                    assert!(row["stopped_by"] == "products" && row["end"].as_str().unwrap().starts_with("unfinished"));
+                    stopped += 1;
+                    before += game.len() - 1;
+                }
+            }
+            // Of the beliefs that the game leads through each one in turn is on the list, and at last another one.
+            let flags = form.replace("--registered ", "") + " --game --known ";
+            for listed in 0..=steps + 1 {
+                let digest = if listed > steps { "0".repeat(64) } else { belief::digest_of(replayed(&physics, 2, 3, GAMMA, &case.history[..listed], Cap::NONE, false).unwrap().0.belief.as_ref().unwrap()).to_string() };
+                let path = std::env::temp_dir().join(format!("one_search_{}_{:?}_known.tsv", std::process::id(), std::thread::current().id()));
+                std::fs::write(&path, format!("{domain}\t2\t3\t{digest}\ta test\n")).unwrap();
+                let row = tried(&json, &(flags.clone() + path.to_str().unwrap()));
+                std::fs::remove_file(&path).unwrap();
+                assert!(if listed > steps { row.is_ok() } else { row.is_err_and(|e| e.starts_with("a known belief must not be run")) }, "{domain} {form}: the belief after {listed} steps is listed");
+            }
+        }
+    }
+    assert!(stopped > 60 && before > 60, "{stopped} games were stopped, after {before} decisions");
 }
 
 /// A budget stops after the first round that reaches it, where the trace of the whole run has the same line.

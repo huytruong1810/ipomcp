@@ -24,7 +24,13 @@
 //!   anywhere inside a round, and what it returns then is the answer of the last pass. `--trace`: one line for the end of every round, with the interval
 //!   of each action's value, the models solved on the way, and how the batch was chosen. `--widths`: the largest width of every model that was open in a
 //!   round.
-//! - `--known FILE`: the beliefs that must not be run; the command refuses them. Only `--registered` lifts this.
+//! - `--game`, with `--batch`: a whole game. Agent i decides at every belief from the start of the recorded history to its end and makes every update of
+//!   its belief itself. The tables are made once, and a model that has been solved stays solved. The row holds the numbers of the whole game, and `game`
+//!   for each decision the same numbers, of this decision and of the update before it alone, and its verdict; only `everything_so_far` and
+//!   `models_settled_so_far` are from the start of the game on.
+//!   `--limit` and `--memory-kib` are for the whole game; the decision that they stop is the last one in `game`, not proven.
+//! - `--known FILE`: the beliefs that must not be run; the command refuses them, and a whole game if any of its beliefs is one. Only `--registered` lifts
+//!   this.
 //! - `--clock`: CPU seconds in the row and in the trace. Without it no clock is read.
 
 use std::collections::HashSet;
@@ -35,7 +41,7 @@ use std::rc::Rc;
 
 use serde_json::{json, Map, Value as J};
 
-use super::batch::Standing;
+use super::batch::{Decided, Standing};
 use super::proof::Own;
 use super::{bits, replayed, Cap, Config, Counts, Minds, Order, Tree, Verdict, LEVELS};
 use crate::belief::{self, Error, Model};
@@ -138,6 +144,12 @@ fn config(args: &Args) -> Result<Config, String> {
     }
     if c.likeliest && c.threshold.is_some() {
         return Err("only one of --likeliest and --threshold".into());
+    }
+    if args.has("game") && !c.batch {
+        return Err("--game needs --batch".into());
+    }
+    if let Some(flag) = ["again", "from-start", "proof", "budget", "marks", "trace", "widths"].iter().find(|flag| args.has("game") && args.has(flag)) {
+        return Err(format!("--{flag} does not go with --game"));
     }
     if c.last.is_some() && (c.shared || !c.share) {
         return Err("--last goes with none of --shared and --no-share".into());
@@ -308,8 +320,13 @@ impl Start {
         }
         if !args.has("registered") {
             let path = args.get("known").ok_or("--known FILE is required: the list of beliefs that must not be run")?;
-            let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
-            refuse_known(&digest, &known_digests(&text)?)?;
+            let known = known_digests(&std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?)?;
+            refuse_known(&digest, &known)?;
+            // A whole game decides at all its beliefs.
+            for steps in 0..if args.has("game") { history.len() } else { 0 } {
+                let before = replayed(physics, level, horizon, GAMMA, &history[..steps], Cap::NONE, true).map_err(failed)?.0;
+                refuse_known(&belief::digest_of(before.belief.as_ref().unwrap()), &known).map_err(|e| format!("{e}, after {steps} steps of the game"))?;
+            }
         }
         Ok(Start { model, replay, work })
     }
@@ -352,6 +369,10 @@ fn search(problem: &Problem, start: &Start, args: &Args) -> Result<Map<String, J
     row.insert("replay_work".into(), J::from(start.work));
     let mut minds = Minds::new(&problem.physics, problem.horizon, GAMMA, config);
     minds.cap = cap(args)?;
+    if args.has("game") {
+        row.extend(game(&mut minds, problem, args.has("clock"))?);
+        return Ok(row);
+    }
     let first = decision(&mut minds, problem, &start.model, args, budget)?;
     if args.has("again") && first["proven"] == true {
         // It has no limits of its own: it does what the first one did within them. As it begins with all that the first one has made, a limit could
@@ -367,6 +388,53 @@ fn search(problem: &Problem, start: &Start, args: &Args) -> Result<Map<String, J
         row.insert("again".into(), J::Object(again));
     }
     row.extend(first);
+    Ok(row)
+}
+
+/// `--game`: the numbers of a whole game, and for each decision what it and the update before it have added to them.
+fn game(minds: &mut Minds, problem: &Problem, clock: bool) -> Result<Map<String, J>, String> {
+    let (physics, level) = (&problem.physics, problem.level);
+    minds.batch.clock = if clock { Some(cpu_seconds) } else { None };
+    let (tables, looked_up) = (minds.table_products(), minds.looked_up());
+    let begun = Decided { standing: None, counts: Counts::default(), made: minds.made(), clock: minds.batch.clock.map(|read| read()) };
+    let mut decided = Vec::new();
+    let stopped = match minds.play(&exact::build(physics, level), &problem.history, &mut decided) {
+        Ok(()) => None,
+        Err(Error::Budget(what)) => Some(what),
+        Err(e) => return Err(e.to_string()),
+    };
+    let between = |before: &Decided, now: &Decided| {
+        let (counted, made) = (now.counts.since(&before.counts), now.made - before.made);
+        let mut line = counts(&counted, level);
+        line.insert("made".into(), J::from(made));
+        line.insert("everything".into(), J::from(counted.all() + made));
+        if let (Some(before), Some(now)) = (before.clock, now.clock) {
+            line.insert("cpu_seconds".into(), J::from(now - before));
+        }
+        line
+    };
+    let names = |set: u32| J::from(bits(set).map(|a| physics.action_name(0, a)).collect::<Vec<_>>());
+    let mut row = between(&begun, decided.last().expect("a decision at the start"));
+    row.insert("proven".into(), J::Bool(stopped.is_none()));
+    row.insert("end".into(), J::from(stopped.as_ref().map_or("game".into(), |what| format!("unfinished: {what}"))));
+    row.insert("stopped_by".into(), J::from(stopped.as_ref().and_then(|what| what.split(',').next())));
+    let now = minds.table_products();
+    row.insert("table_products".into(), J::from([0, 1].map(|k| now[k] - tables[k]).to_vec()));
+    if minds.config.last.is_some() {
+        row.insert("level_one".into(), looked_up_since(&looked_up, &minds.looked_up()));
+    }
+    let lines = decided.iter().enumerate().map(|(t, now)| {
+        let mut line = between(if t == 0 { &begun } else { &decided[t - 1] }, now);
+        let verdict = now.standing.map_or(Verdict { possible: (1 << physics.n_actions(0)) - 1, certain: 0 }, |s| s.verdict);
+        line.insert("proven".into(), J::Bool(stopped.is_none() || t + 1 < decided.len()));
+        line.insert("returned_action".into(), now.standing.map_or(J::Null, |s| J::from(physics.action_name(0, s.leader))));
+        line.insert("best_actions".into(), names(verdict.certain));
+        line.insert("possible_actions".into(), names(verdict.possible));
+        line.insert("models_settled_so_far".into(), J::from(now.counts.settled[1..=level].to_vec()));
+        line.insert("everything_so_far".into(), J::from(now.counts.all() + now.made - begun.made));
+        J::Object(line)
+    });
+    row.insert("game".into(), lines.collect());
     Ok(row)
 }
 

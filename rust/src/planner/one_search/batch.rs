@@ -144,6 +144,15 @@ pub struct Mark {
     pub clock: Option<f64>,
 }
 
+/// A decision of a whole game: its answer, and what had been counted and made when it ended, since the start of the game.
+pub struct Decided {
+    pub standing: Option<Standing>,
+    pub counts: Counts,
+    /// `Minds::made`.
+    pub made: u64,
+    pub clock: Option<f64>,
+}
+
 /// The end of a round.
 pub struct Round {
     pub counts: Counts,
@@ -219,6 +228,7 @@ impl Minds {
         self.batch.top = who.1;
         let mut atoms = self.atoms_of(model)?;
         for &(a, o) in history {
+            self.counts.scaled[who.1] += 2 * atoms.len() as u64;
             atoms = self.belief_after(who, atoms, a, o)?;
         }
         self.batch.past = (self.counts.products(), self.counts.work());
@@ -227,10 +237,31 @@ impl Minds {
         Ok(verdict)
     }
 
+    /// A whole game of agent i from its belief `model` on: a decision at every belief that `history` leads through, (own action, own observation) for each
+    /// step. The tables are made once, and a model that has been solved, for a decision or for an update, stays solved. Every decision goes to `decided`
+    /// when it ends; one that is given up goes there with what was known by then.
+    pub fn play(&mut self, model: &Model, history: &[(usize, u32)], decided: &mut Vec<Decided>) -> Result<(), Error> {
+        let who = (model.frame.agent, model.frame.level);
+        self.batch.top = who.1;
+        let mut atoms = self.atoms_of(model)?;
+        for t in 0..=history.len() {
+            self.batch.standing = None;
+            let ended = match t.checked_sub(1).map(|before| history[before]) {
+                None => Ok(()),
+                // The decision before has scaled this belief, and it is not scaled again.
+                Some((a, o)) => self.belief_after(who, std::mem::take(&mut atoms), a, o).map(|after| atoms = after),
+            };
+            let ended = ended.and_then(|_| self.in_rounds(who, atoms.clone(), !self.config.set));
+            let clock = self.batch.clock.map(|read| read());
+            decided.push(Decided { standing: self.batch.standing, counts: self.counts.clone(), made: self.made(), clock });
+            ended?;
+        }
+        Ok(())
+    }
+
     /// The belief of an agent after its action `a` and its observation `o`. Every model in the belief before is solved.
     fn belief_after(&mut self, (agent, level): (usize, usize), atoms: Vec<Atom>, a: usize, o: u32) -> Result<Vec<Atom>, Error> {
         let mut after = Onward::default();
-        self.counts.scaled[level] += 2 * atoms.len() as u64;
         for (item, states) in by_item(atoms).1 {
             self.solve(item)?;
             let law = self.items[item as usize].possible;
