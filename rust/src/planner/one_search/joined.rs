@@ -74,6 +74,12 @@ struct Played {
     after: Vec<(u64, Mix)>,
 }
 
+impl Played {
+    fn times(&self, by: f64) -> Played {
+        Played { action: self.action, weight: self.weight * by, after: self.after.iter().map(|(seen, mix)| (*seen, mix.times(by))).collect() }
+    }
+}
+
 /// Adds to the entry of this name.
 fn add_to(sorted: &mut Vec<(u32, f64)>, name: u32, weight: f64) {
     match sorted.binary_search_by_key(&name, |x| x.0) {
@@ -97,8 +103,7 @@ impl Mix {
     }
 
     fn times(&self, by: f64) -> Mix {
-        let played = |x: &Played| Played { action: x.action, weight: x.weight * by, after: x.after.iter().map(|(seen, mix)| (*seen, mix.times(by))).collect() };
-        Mix { open: scaled(&self.open, by), going: scaled(&self.going, by), acts: self.acts.iter().map(played).collect() }
+        Mix { open: scaled(&self.open, by), going: scaled(&self.going, by), acts: self.acts.iter().map(|x| x.times(by)).collect() }
     }
 
     fn add(&mut self, other: &Mix, by: f64) {
@@ -117,8 +122,7 @@ impl Mix {
                     }
                 }
                 Err(k) => {
-                    let mut one = Mix { acts: vec![x.clone()], ..Mix::default() }.times(by);
-                    self.acts.insert(k, one.acts.pop().unwrap());
+                    self.acts.insert(k, x.times(by));
                 }
             }
         }
@@ -275,7 +279,7 @@ pub struct Joined {
     numbers: FxHashMap<u32, u32>,
     nodes: Vec<Node>,
     index: FxHashMap<Vec<u64>, u32>,
-    opened: FxHashSet<(Path, usize)>,
+    opened: FxHashMap<Path, u32>,
     /// By (item, steps to go): what its models do, as it was known at the last layout; with `Rule::Met` as it was known after so many `news`.
     known: FxHashMap<(u32, usize), (usize, Rc<Mix>)>,
     /// `Rule::Met`: the items that were solved, or whose successors were made, since the last layout: the number of the last time, and how many times in all.
@@ -344,7 +348,7 @@ impl Joined {
             numbers: FxHashMap::default(),
             nodes: Vec::new(),
             index: FxHashMap::default(),
-            opened: FxHashSet::default(),
+            opened: FxHashMap::default(),
             known: FxHashMap::default(),
             news: FxHashMap::default(),
             now_at: 0,
@@ -685,9 +689,9 @@ impl Joined {
         self.node(minds, minds.horizon, Vec::new(), mass.into_iter().collect());
         let mut todo = vec![0];
         while let Some(n) = todo.pop() {
-            for a in 0..self.own {
-                let node = &self.nodes[n as usize];
-                if !node.acts[a].opened && node.paths.iter().any(|path| self.opened.contains(&(path.clone(), a))) {
+            let opened = self.nodes[n as usize].paths.iter().filter_map(|path| self.opened.get(path)).fold(0, |all, set| all | set);
+            for a in bits(opened) {
+                if !self.nodes[n as usize].acts[a].opened {
                     todo.extend(self.open(minds, n, a)?);
                 }
             }
@@ -1358,7 +1362,7 @@ impl Joined {
             self.book(minds, from, 6);
             if !spots.is_empty() {
                 for (n, a, _) in spots {
-                    self.opened.insert((self.nodes[n as usize].paths[0].clone(), a));
+                    *self.opened.entry(self.nodes[n as usize].paths[0].clone()).or_default() |= 1 << a;
                     self.open(minds, n, a)?;
                 }
                 self.bring_up(minds);

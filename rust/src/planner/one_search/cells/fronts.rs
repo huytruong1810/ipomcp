@@ -440,10 +440,10 @@ impl Minds {
             && r <= self.config.vectors
             && let Some(found) = self.read_vectors(agent, belief, r, aims)
         {
-            let mut best = useful(found.clone(), slack, &mut work);
+            let by_action: Vec<Plan> = if all_steps { (0..self.side[agent].n).flat_map(|a| useful(found.iter().filter(|x| x.0 == a).cloned().collect(), slack, &mut work)).collect() } else { Vec::new() };
+            let mut best = useful(found, slack, &mut work);
             if all_steps {
                 let near = self.near(agent);
-                let by_action = (0..self.side[agent].n).flat_map(|a| useful(found.iter().filter(|x| x.0 == a).cloned().collect(), slack, &mut work)).collect::<Vec<Plan>>();
                 best = by_action.into_iter().filter(|x| ahead(&x.1, &best, -near, &mut work)).collect();
             }
             self.counts.reads[LEFT_OUT] += work;
