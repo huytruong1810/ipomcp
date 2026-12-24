@@ -35,7 +35,12 @@ fn every_method() -> impl Iterator<Item = &'static str> {
 /// Problems on which an early end needed more products than the late one.
 static LONGER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// Histories that wait for models which are solved by now, and were not asked before others were solved: `Engine::nothing_is_new`.
+static UNASKED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 thread_local! {
+    /// The problem and the method that `check` is at.
+    static AT: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
     static DOUBT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// What `best_sequence` was asked for and has to take, by its definition: masses, values that are read, sums that are compared.
     static SEARCHED: std::cell::Cell<[u64; 3]> = const { std::cell::Cell::new([0; 3]) };
@@ -215,7 +220,8 @@ impl Engine {
 
     /// `Rules::again`: as models are solved, no history of the plan has anything new to say, and every child in it has a belief. The plan: the best action
     /// of the root, that of every history behind it, and so on. What it takes to ask all of it once more: one number for each history that waits, both ends
-    /// of every branch.
+    /// of every branch. One case is left out: a branch without a belief gets one while the plan is asked, and it is that of a history which was there on
+    /// another way. That history is asked only the next time.
     pub(super) fn nothing_is_new(&self, t: &Tree) -> u64 {
         let (mut open, mut seen, mut read) = (vec![t.root], FxHashSet::default(), 0);
         while let Some(k) = open.pop() {
@@ -228,7 +234,9 @@ impl Engine {
             let known = |a: usize| h.dropped >> a & 1 == 1 || k == t.root && h.q[a].1 - h.q[a].0 <= plan.epsilon;
             assert!(!h.moved && (0..plan.n).all(|a| known(a) || h.q[a].1 <= h.q[h.choice as usize].1), "another action is the best: {:?}", &h.q[..plan.n]);
             if let Some(x) = t.waits.get(&(k as u32)).filter(|x| !x.open.is_empty()) {
-                assert!(x.open.iter().all(|&other| self.levels[h.model.level - 1].minds[other as usize].law == 0), "a history waits for models that are solved");
+                let unasked = x.open.iter().any(|&other| self.levels[h.model.level - 1].minds[other as usize].law != 0);
+                assert!(!unasked || t.ways[h.above as usize].2 != NONE, "{}: a history waits for models that are solved", AT.with_borrow(|at| at.clone()));
+                UNASKED.fetch_add(unasked as usize, std::sync::atomic::Ordering::Relaxed);
                 read += 1;
             } else if h.opened >> h.choice & 1 == 1 && h.r > 1 {
                 assert!(h.stale >> h.choice & 1 == 0, "a child has moved");
@@ -570,8 +578,10 @@ fn check(case: &Case, methods: &[&str], deep: bool) -> bool {
     };
     let (best, updates) = (best_of(&q), exact.filter.sizes().0);
     let mut rows: FxHashMap<&str, u64> = FxHashMap::default();
+    let mut updated: FxHashMap<&str, u64> = FxHashMap::default();
     for &method in methods {
         let what = format!("{} {method}", case.name);
+        AT.set(what.clone());
         let (mut e, start) = engine(case, method);
         if method == "exact" {
             let (end, bounds, _) = e.decide(&start, None);
@@ -594,6 +604,7 @@ fn check(case: &Case, methods: &[&str], deep: bool) -> bool {
             }
         });
         rows.insert(method, e.spent);
+        updated.insert(method, e.work.iter().map(|w| w.rows[MODEL]).sum());
         assert_eq!(e.spent, e.work.iter().flat_map(|w| w.rows).sum::<u64>());
         let root = &t.nodes[t.root];
         let (certain, plausible) = plausible_sets(&root.q[..q.len()], TIE_TOLERANCE, e.plans[0].rounding).unwrap();
@@ -628,11 +639,11 @@ fn check(case: &Case, methods: &[&str], deep: bool) -> bool {
         assert!(x <= y, "{}: the timed program needs {x} products, the one before {y}", case.name);
     }
     // An early end cuts a search short, so it saves products if each search stands alone: i's own at level 1, those of models that are solved exactly,
-    // and all of them if they are kept apart. Searches that share their histories go on from what the one before has left, so they may take other ways
-    // and need more.
+    // and all of them if they are kept apart, but for the beliefs that models have later: those which a longer search has formed on its way are formed here
+    // for the history above. Searches that share their histories go on from what the one before has left, so they may take other ways and need more.
     for (early, late, alone) in [("bb-early", "bb-repeat", false), ("bb-early-sequences", "bb", false), ("bb-early-apart", "bb-repeat-apart", true), ("hsvi-early", "hsvi", true)] {
         if let (Some(x), Some(y)) = (rows.get(early), rows.get(late)) {
-            assert!(x <= y || !alone && case.level > 1, "{}: {early} needs {x} products, {late} {y}", case.name);
+            assert!(*x <= y + updated[early] || !alone && case.level > 1, "{}: {early} needs {x} products, {late} {y}", case.name);
             LONGER.fetch_add((x > y) as usize, std::sync::atomic::Ordering::Relaxed);
         }
     }
@@ -1092,7 +1103,7 @@ fn two_thousand_problems() {
             }
         }
     }
-    println!("part {part}: problems checked by domain and level {checked:?}, in all {}; no exact answer {left_out:?}; an early end needed more products on {LONGER:?}", checked.values().sum::<i32>());
+    println!("part {part}: problems checked by domain and level {checked:?}, in all {}; no exact answer {left_out:?}; an early end needed more products on {LONGER:?}; not asked {UNASKED:?}", checked.values().sum::<i32>());
 }
 
 /// A history of i with three steps to go and these bounds on its actions.
