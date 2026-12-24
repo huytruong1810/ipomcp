@@ -144,7 +144,14 @@ fn check(exact: &mut Exact, agent: usize, horizon: usize, most: usize, minds: &[
                     assert!(near_to(*lo, tables.0) && (near_to(*up, tables.1) || !fresh && *up < tables.1), "{what}: [{lo}, {up}] is not {tables:?}");
                 }
                 let x = one.solve(mind).unwrap();
-                assert_eq!((x.possible, x.certain), (set_of(q), set_of(q)), "{what}: another set of best moves, {:?} and {q:?}", x.values);
+                // Only a move that is worse by the tolerance itself, up to rounding, may be left open.
+                let (right, tie) = (set_of(q), TIE_TOLERANCE * max(1.0, best.abs()));
+                let edge = (0..n).filter(|&a| (best - q[a] - tie).abs() <= 1.1 * one.rounding).fold(0, |set, a| set | 1 << a);
+                assert!(x.certain & !right == 0 && right & !x.possible == 0, "{what}: another set of best moves, {:?} and {q:?}", x.values);
+                assert!((x.possible ^ x.certain) & !edge == 0, "{what}: a set is left open, {:?} and {q:?}", x.values);
+                if x.possible != x.certain {
+                    println!("{what}: left open, the best move is better by {:e}", (0..n).filter(|&a| edge >> a & 1 == 1).map(|a| best - q[a]).fold(0.0, max));
+                }
                 for a in 0..n {
                     if x.exact >> a & 1 == 1 {
                         assert!(near_to(x.values[a], q[a]), "{what}: the value of move {a} is {}, not {}", x.values[a], q[a]);
