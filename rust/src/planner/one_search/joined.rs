@@ -25,7 +25,8 @@
 //! `Rule::Met`: every model is solved as soon as its mass arrives anywhere, so no open mass is ever bounded. Which of the places that wait go on in a round is
 //! chosen by what has to be solved for it (`Opening`).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use std::rc::Rc;
 
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -198,15 +199,54 @@ pub enum Opening {
     Cheapest,
 }
 
+/// A solved model that is to be followed. The largest one is followed first: the likeliest, of equally likely ones the one with the smallest number, and of the
+/// entries of one model the one that was found last.
+struct Waiting {
+    q: f64,
+    item: u32,
+    /// How many were found before it.
+    found: u32,
+    places: Places,
+}
+
+impl Ord for Waiting {
+    fn cmp(&self, y: &Self) -> Ordering {
+        self.q.total_cmp(&y.q).then(y.item.cmp(&self.item)).then(self.found.cmp(&y.found))
+    }
+}
+
+impl PartialOrd for Waiting {
+    fn partial_cmp(&self, y: &Self) -> Option<Ordering> {
+        Some(self.cmp(y))
+    }
+}
+
+impl PartialEq for Waiting {
+    fn eq(&self, y: &Self) -> bool {
+        self.cmp(y).is_eq()
+    }
+}
+
+impl Eq for Waiting {}
+
 /// The models on their way along the plan of the upper values that begins with this own action.
 struct Walk {
     first: usize,
-    /// Solved models that are to be followed: (probability, item, places).
-    ahead: Vec<(f64, u32, Places)>,
+    /// Solved models that are to be followed.
+    ahead: BinaryHeap<Waiting>,
+    /// How many of them were found so far.
+    found: u32,
     /// The probability with which open models were met, where something depends on what they do, and the most steps to go.
     met: BTreeMap<u32, (f64, usize)>,
     /// The largest of these probabilities. None of them ever falls.
     most: f64,
+}
+
+impl Walk {
+    fn add(&mut self, item: u32, places: Places) {
+        self.ahead.push(Waiting { q: places.iter().map(|x| x.2).sum(), item, found: self.found, places });
+        self.found += 1;
+    }
 }
 
 /// What came of a look at the open models.
@@ -1124,23 +1164,17 @@ impl Joined {
 
     /// The solved models of the belief at the start of a plan.
     fn walk(&self, minds: &mut Minds, first: usize) -> Walk {
-        let mut walk = Walk { first, ahead: Vec::new(), met: BTreeMap::new(), most: 0.0 };
+        let mut walk = Walk { first, ahead: BinaryHeap::new(), found: 0, met: BTreeMap::new(), most: 0.0 };
         for (&x, mass) in self.now.iter().filter(|x| minds.items[*x.0 as usize].done) {
-            walk.ahead.push((mass.iter().map(|x| x.1).sum(), x, mass.iter().map(|&(s, w)| (0, s, w)).collect()));
+            minds.counts.added[TOP] += in_a_sum(mass);
+            walk.add(x, mass.iter().map(|&(s, w)| (0, s, w)).collect());
         }
-        minds.counts.added[TOP] += walk.ahead.iter().map(|x| in_a_sum(&x.2)).sum::<u64>();
-        self.sort(&mut walk);
         walk
-    }
-
-    /// The likeliest last.
-    fn sort(&self, walk: &mut Walk) {
-        walk.ahead.sort_by(|x, y| x.0.total_cmp(&y.0).then(y.1.cmp(&x.1)));
     }
 
     /// Follows the likeliest solved model through the action that the plan has at each of its places.
     fn follow(&mut self, minds: &mut Minds, walk: &mut Walk, every: bool) -> Result<(), Error> {
-        let Some((_, x, at)) = walk.ahead.pop() else { return Ok(()) };
+        let Some(Waiting { item: x, places: at, .. }) = walk.ahead.pop() else { return Ok(()) };
         let possible = minds.items[x as usize].possible;
         let (q, mut new, mut fresh) = (1.0 / possible.count_ones() as f64, 0, BTreeSet::new());
         for b in bits(possible) {
@@ -1187,7 +1221,7 @@ impl Joined {
                         let places: Places = places.into_iter().filter(|y| self.nodes[y.0 as usize].acts[self.planned(y.0, walk.first)].opened).collect();
                         if !places.is_empty() {
                             minds.counts.added[TOP] += in_a_sum(&places);
-                            walk.ahead.push((places.iter().map(|y| y.2).sum(), part, places));
+                            walk.add(part, places);
                             new += 1;
                         }
                     } else if !minds.too_small(part) {
@@ -1213,10 +1247,7 @@ impl Joined {
                 }
             }
         }
-        if new > 0 {
-            self.sort(walk);
-            minds.counts.reads[TOP] += new;
-        }
+        minds.counts.reads[TOP] += new;
         Ok(())
     }
 
@@ -1256,7 +1287,7 @@ impl Joined {
             *both.entry(z).or_default() += self.chance(minds, step, minds.items[z as usize].possible, &mass).1;
         }
         let mut walks = [self.walk(minds, x), self.walk(minds, y)];
-        let top = |walk: &Walk| walk.ahead.last().map_or(0.0, |x| x.0);
+        let top = |walk: &Walk| walk.ahead.peek().map_or(0.0, |x| x.q);
         let waiting = both.values().copied().fold(0.0, max);
         let likeliest = |walks: &[Walk]| walks.iter().map(|x| x.most).fold(waiting, max);
         if walks.iter().all(|x| Self::likely(x, &both, self.cutoff * most * (1.0 - NEAR)).is_empty()) {
