@@ -205,6 +205,8 @@ struct Walk {
     ahead: Vec<(f64, u32, Places)>,
     /// The probability with which open models were met, where something depends on what they do, and the most steps to go.
     met: BTreeMap<u32, (f64, usize)>,
+    /// The largest of these probabilities. None of them ever falls.
+    most: f64,
 }
 
 /// What came of a look at the open models.
@@ -1122,7 +1124,7 @@ impl Joined {
 
     /// The solved models of the belief at the start of a plan.
     fn walk(&self, minds: &mut Minds, first: usize) -> Walk {
-        let mut walk = Walk { first, ahead: Vec::new(), met: BTreeMap::new() };
+        let mut walk = Walk { first, ahead: Vec::new(), met: BTreeMap::new(), most: 0.0 };
         for (&x, mass) in self.now.iter().filter(|x| minds.items[*x.0 as usize].done) {
             walk.ahead.push((mass.iter().map(|x| x.1).sum(), x, mass.iter().map(|&(s, w)| (0, s, w)).collect()));
         }
@@ -1205,6 +1207,7 @@ impl Joined {
                             // Is it the likeliest one now?
                             minds.counts.reads[TOP] += 1;
                             *met = (met.0 + sum.iter().sum::<f64>(), met.1.max(most));
+                            walk.most = max(walk.most, met.0);
                         }
                     }
                 }
@@ -1254,7 +1257,8 @@ impl Joined {
         }
         let mut walks = [self.walk(minds, x), self.walk(minds, y)];
         let top = |walk: &Walk| walk.ahead.last().map_or(0.0, |x| x.0);
-        let likeliest = |walks: &[Walk]| walks.iter().flat_map(|x| x.met.values().map(|x| x.0)).chain(both.values().copied()).fold(0.0, max);
+        let waiting = both.values().copied().fold(0.0, max);
+        let likeliest = |walks: &[Walk]| walks.iter().map(|x| x.most).fold(waiting, max);
         if walks.iter().all(|x| Self::likely(x, &both, self.cutoff * most * (1.0 - NEAR)).is_empty()) {
             // The likeliest open model is known once no model that is still to be followed is likelier.
             while let Some(k) = (0..2).max_by(|&j, &k| top(&walks[j]).total_cmp(&top(&walks[k]))).filter(|&k| top(&walks[k]) > max(likeliest(&walks), 1e-12 * most)) {
