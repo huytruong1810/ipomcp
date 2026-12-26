@@ -15,8 +15,14 @@ fn main() {
         #[cfg(feature = "faults")]
         ["faults"] => std::process::exit((examples::faults() > 0) as i32),
         ["work", problems, id, horizon, folder] => work::work(Path::new(problems), id, horizon.parse().unwrap(), Path::new(folder), work::TERMS),
+        ["work", problems, id, horizon, folder, terms] => work::work(Path::new(problems), id, horizon.parse().unwrap(), Path::new(folder), terms.parse().unwrap()),
+        // how a stop is reported, tried with small limits on a made problem
+        ["try-stop", problems, id, horizon, folder, memory, terms] => {
+            let ended = work::run("made", Path::new(problems), id, horizon.parse().unwrap(), Path::new(folder), "try-stop", 1, (memory.parse().unwrap(), terms.parse().unwrap()));
+            std::process::exit(!ended as i32);
+        }
         ["run", kind, problems, id, horizon, folder, run, attempt] => {
-            let ended = work::run(kind, Path::new(problems), id, horizon.parse().unwrap(), Path::new(folder), run, attempt.parse().unwrap());
+            let ended = work::run(kind, Path::new(problems), id, horizon.parse().unwrap(), Path::new(folder), run, attempt.parse().unwrap(), (work::MEMORY, work::TERMS));
             std::process::exit(!ended as i32);
         }
         ["sizes", problems, id, horizon] => work::sizes(Path::new(problems), id, horizon.parse().unwrap(), work::TERMS),

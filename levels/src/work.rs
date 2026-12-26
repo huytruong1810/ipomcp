@@ -104,14 +104,16 @@ fn save_flags(folder: &Path, id: &str, horizon: usize, variation: bool, flags: &
 
 /// Starts `work` in this control group and writes one line for the attempt at each block into FOLDER/attempts.jsonl.
 /// `run` names the run, `attempt` counts from 1. Returns whether both blocks ended.
-pub fn run(kind: &str, problems: &Path, id: &str, horizon: usize, folder: &Path, run: &str, attempt: u32) -> bool {
+/// MEMORY and TERMS are the limits of the rules, except when a stop is tried on a made problem.
+pub fn run(kind: &str, problems: &Path, id: &str, horizon: usize, folder: &Path, run: &str, attempt: u32, limits: (u64, u64)) -> bool {
+    assert!(kind == "made" || (["pilot", "final"].contains(&kind) && limits == (MEMORY, TERMS)), "other limits than those of the rules");
     let most = group("memory.max").and_then(|t| t.parse::<u64>().ok()).unwrap_or(u64::MAX);
-    assert!(most <= MEMORY && most > MEMORY - 4096, "the control group does not have the limit of memory of the rules, but {most}");
+    assert!(most <= limits.0 && most > limits.0 - 4096, "the control group does not have the limit of memory of the rules, but {most}");
     assert_eq!(group("memory.swap.max").as_deref(), Some("0"), "the control group may swap");
     fs::create_dir_all(folder).unwrap();
     let note = folder.join(format!("{id}.now"));
     let _ = fs::remove_file(&note);
-    let status = Command::new(std::env::current_exe().unwrap()).args(["work", problems.to_str().unwrap(), id, &horizon.to_string(), folder.to_str().unwrap()]).status().unwrap();
+    let status = Command::new(std::env::current_exe().unwrap()).args(["work", problems.to_str().unwrap(), id, &horizon.to_string(), folder.to_str().unwrap(), &limits.1.to_string()]).status().unwrap();
     let killed = group("memory.events").is_some_and(|t| t.lines().any(|l| l.strip_prefix("oom_kill ").is_some_and(|n| n != "0")));
     let said: J = fs::read_to_string(&note).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(json!({"block": "base", "key": J::Null, "ended": []}));
     let limit = if status.success() { J::Null } else if status.code() == Some(STOPPED_BY_TERMS) { json!("terms") } else if killed { json!("memory") } else { J::Null };
