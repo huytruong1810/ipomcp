@@ -14,6 +14,7 @@ Exact returns of six planners of agent 0 when j's level is drawn from several, b
 | `after/drive.py` | runs a domain, the trial's search for the horizon included |
 | `after/compare.py` | holds the blocks of the two programs against each other |
 | `after/paper_numbers.py`, `after/same_numbers.py` | the numbers of annex 3, section 5; those of two authors compared |
+| `after/tables.py` | tables, sentences and the figure (needs matplotlib); `after/try_tables.py` shows them with invented lines |
 
 **How terms are counted.** What can follow a pair (state, model of the other agent) and an own action is worked out once and kept as a row. A term is counted for each summand when a row and an expected reward are worked out, and again each time a row's entry is used in a sum, in plans and in the evaluation. Entries of the same next pair are joined in a row, and observations that tell the same are joined, so fewer summands are added than annex 2 writes down; those really added are counted. The terms of one step are counted together. If they would pass the limit, the program stops there, no result of the step is used, and the record holds the number before this step.
 
