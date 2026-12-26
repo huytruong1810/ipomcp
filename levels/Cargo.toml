@@ -1,0 +1,19 @@
+[package]
+name = "levels"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+# The planted faults of annex 3, section 6. The program of the experiment is built without them and holds none.
+faults = []
+
+[dependencies]
+# The games and the exact solver of commit 1c44295, unchanged.
+ipomcp = { path = "../rust" }
+serde_json = { version = "1.0.154", features = ["float_roundtrip", "preserve_order"] }
+rustc-hash = "2.1.3"
+sha2 = "0.11.1"
+
+[profile.release]
+debug = 1
+overflow-checks = true
