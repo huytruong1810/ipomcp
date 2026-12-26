@@ -63,6 +63,7 @@ pub struct Line {
 
 pub struct Problem {
     pub id: String,
+    pub physics: Rc<dyn ipomcp::physics::Physics>,
     pub game: Rc<Game>,
     pub start: Start,
 }
@@ -96,7 +97,7 @@ pub fn problem(line: &str) -> Problem {
     // a state with weight 0 is left out of every sum
     let some: Vec<(u32, u64)> = states.into_iter().zip(weights).filter(|s| s.1 > 0).collect();
     let (game, start) = tables(&domain, &some);
-    Problem { id: j["id"].as_str().unwrap().to_string(), game, start }
+    Problem { id: j["id"].as_str().unwrap().to_string(), physics: domain.physics, game, start }
 }
 
 /// The tables of a game and the start in their numbers.

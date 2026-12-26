@@ -6,6 +6,7 @@ pub mod block;
 pub mod examples;
 pub mod fault;
 pub mod game;
+pub mod old;
 pub mod play;
 pub mod solve;
 pub mod whole;

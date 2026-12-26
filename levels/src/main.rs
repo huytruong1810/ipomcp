@@ -21,8 +21,17 @@ fn main() {
         }
         ["sizes", problems, id, horizon] => work::sizes(Path::new(problems), id, horizon.parse().unwrap(), work::TERMS),
         ["sizes", problems, id, horizon, limit] => work::sizes(Path::new(problems), id, horizon.parse().unwrap(), limit.parse().unwrap()),
+        ["against-old", problems, id, horizon] => {
+            let (worst, n, left) = levels::old::compare(&levels::block::problem(&work::find(Path::new(problems), id)), horizon.parse().unwrap());
+            println!("{id} H {horizon} | {n} values, largest difference {worst:.1e} | {left} beliefs left out");
+            std::process::exit((worst > 1e-9) as i32);
+        }
+        ["digits", problems, id, horizon, most] => {
+            let (worst, n) = work::digits(Path::new(problems), id, horizon.parse().unwrap(), most.parse().unwrap());
+            println!("{id} H {horizon} | {n} models, doubles against whole numbers off by at most {worst:.1e}");
+        }
         _ => {
-            eprintln!("usage: levels examples | work PROBLEMS ID HORIZON FOLDER | run KIND PROBLEMS ID HORIZON FOLDER RUN ATTEMPT | sizes PROBLEMS ID HORIZON [TERMS]");
+            eprintln!("usage: levels examples | work PROBLEMS ID HORIZON FOLDER | run KIND PROBLEMS ID HORIZON FOLDER RUN ATTEMPT | sizes PROBLEMS ID HORIZON [TERMS] | against-old PROBLEMS ID HORIZON | digits PROBLEMS ID HORIZON MODELS");
             std::process::exit(2);
         }
     }

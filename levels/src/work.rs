@@ -158,3 +158,11 @@ pub fn sizes(problems: &Path, id: &str, horizon: usize, limit: u64) {
 pub fn weights() -> Vec<&'static str> {
     WEIGHTS.iter().map(|w| w.0).collect()
 }
+
+/// The largest difference between values in doubles and in whole numbers, over at most so many of the models of a problem.
+pub fn digits(problems: &Path, id: &str, horizon: usize, most: usize) -> (f64, usize) {
+    let problem = block::problem(&find(problems, id));
+    let mut solver = Solver::new(problem.game.clone(), horizon);
+    lines(&mut solver, &problem.start, false, &[0, 1, 2, 3, 4, 5], |_, _, _| ());
+    solver.doubles_against_whole_numbers(most)
+}
