@@ -477,6 +477,11 @@ impl FilterState {
         (self.updates.len(), self.advances.len(), self.policies.len(), atoms)
     }
 
+    /// The number of cached updates and advances.
+    pub fn cached(&self) -> usize {
+        self.updates.len() + self.advances.len()
+    }
+
     pub fn clear(&mut self) {
         self.losses.borrow_mut().clear();
         self.updates.clear();

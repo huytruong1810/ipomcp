@@ -5,7 +5,7 @@ use ipomcp::rng::PyRandom;
 
 fn main() -> io::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if let Some(command @ ("decide" | "reference")) = args.first().map(String::as_str) {
+    if let Some(command @ ("decide" | "reference" | "made" | "range")) = args.first().map(String::as_str) {
         if let Err(error) = ipomcp::run::main_command(command, &args[1..]) {
             eprintln!("{error}");
             std::process::exit(1);

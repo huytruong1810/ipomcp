@@ -14,19 +14,19 @@ use crate::pyval::V;
 use crate::rng::PyRandom;
 use crate::run::{action_map, cpu_seconds, finish_intmcp, greedy_policy, row_head, Args, Problem, GAMMA};
 
-const RUNNER: usize = 0;
-const CHASER: usize = 1;
+pub const RUNNER: usize = 0;
+pub const CHASER: usize = 1;
 /// `runner_start_locs` and `chaser_start_locs` of the authors' "8by8" grid: only their lengths matter (two draws at construction).
 const RUNNER_START_LOCS: usize = 6;
 const CHASER_START_LOCS: usize = 2;
 /// `list(set(runner_start_locs + runner_goal_locs))[0]`, the initial `_loc` of `PESPPolicy` (CPython's set order).
-const FIRST_END_LOC: i64 = 2;
+pub const FIRST_END_LOC: i64 = 2;
 const R_HI: f64 = 90.0;
 const R_LO: f64 = -138.0;
 const SP_N_INIT: f64 = 10.0;
 
 pub struct PeModel {
-    grid: PursuitEvasion,
+    pub grid: PursuitEvasion,
     runner_start: i64,
     chaser_start: i64,
     goals: Vec<i64>,
@@ -43,12 +43,8 @@ fn unpack(s: u32) -> (i64, i64, usize, usize, i64) {
     (s & 63, s >> 6 & 63, (s >> 12 & 3) as usize, (s >> 14 & 3) as usize, s >> 16 & 63)
 }
 
-fn walls_bits(loc: i64) -> u32 {
+pub fn walls_bits(loc: i64) -> u32 {
     crate::domains::pe_walls(loc).iter().enumerate().fold(0, |bits, (k, &w)| bits | (w as u32) << k)
-}
-
-fn heard(a: i64, b: i64) -> bool {
-    (a / PE_WIDTH - b / PE_WIDTH).abs() + (a % PE_WIDTH - b % PE_WIDTH).abs() <= 2
 }
 
 /// `get_neighbour(loc, dir, include_blocks=False)`
@@ -66,7 +62,11 @@ fn neighbour(loc: i64, dir: usize) -> Option<i64> {
 
 impl PeModel {
     pub fn new(runner_start: i64, chaser_start: i64) -> PeModel {
-        let grid = PursuitEvasion::new(runner_start, chaser_start).expect("a pair of the authors' start cells");
+        PeModel::of(PursuitEvasion::new(runner_start, chaser_start).expect("a pair of the authors' start cells"))
+    }
+
+    pub fn of(grid: PursuitEvasion) -> PeModel {
+        let (runner_start, chaser_start) = (grid.runner_start, grid.chaser_start);
         let goals = grid.goals.clone();
         let dists = (0..PE_HEIGHT * PE_WIDTH).map(bfs).collect();
         PeModel { grid, runner_start, chaser_start, goals, dists }
@@ -80,17 +80,22 @@ impl PeModel {
         grid_move(loc, action, PE_HEIGHT, PE_WIDTH, &PE_BLOCKED)
     }
 
+    /// Steps on the shortest way from a cell to a goal, by the table from which the rollout policy is made.
+    pub fn moves_to(&self, from: i64, goal: i64) -> f64 {
+        self.dists[goal as usize][from as usize]
+    }
+
     pub fn goal_of(&self, runner_obs: u32) -> i64 {
         assert!(runner_obs >> 12 & 1 == 1, "the goal of an observation that is not the runner's");
         (runner_obs >> 6 & 63) as i64
     }
 
-    fn observations(&self, state: u32) -> [u32; 2] {
+    pub fn observations(&self, state: u32) -> [u32; 2] {
         let (runner, chaser, rdir, cdir, goal) = unpack(state);
         let r_seen = self.grid.sees(runner, rdir as u8, chaser);
         let c_seen = self.grid.sees(chaser, cdir as u8, runner);
-        let runner_obs = walls_bits(runner) | (r_seen as u32) << 4 | (heard(runner, chaser) as u32) << 5 | (goal as u32) << 6 | 1 << 12;
-        let chaser_obs = walls_bits(chaser) | (c_seen as u32) << 4 | (heard(chaser, runner) as u32) << 5;
+        let runner_obs = walls_bits(runner) | (r_seen as u32) << 4 | (self.grid.hears(runner, chaser) as u32) << 5 | (goal as u32) << 6 | 1 << 12;
+        let chaser_obs = walls_bits(chaser) | (c_seen as u32) << 4 | (self.grid.hears(chaser, runner) as u32) << 5;
         [runner_obs, chaser_obs]
     }
 
@@ -159,6 +164,12 @@ impl PeModel {
     }
 }
 
+/// The two draws with which the authors' model picks start cells at its construction.
+pub fn starts_drawn(module: &mut PyRandom) {
+    module.choice(RUNNER_START_LOCS);
+    module.choice(CHASER_START_LOCS);
+}
+
 /// Distances from `src` over free neighbours (`dijkstra`, unit steps), infinite where unreachable.
 fn bfs(src: i64) -> Vec<f64> {
     let mut dist = vec![f64::INFINITY; (PE_HEIGHT * PE_WIDTH) as usize];
@@ -178,7 +189,7 @@ fn bfs(src: i64) -> Vec<f64> {
 }
 
 /// The kernels' chaser observation (walls, seen, heard) as the authors' `PEChaserObs`.
-fn chaser_observation(value: &V) -> u32 {
+pub fn chaser_observation(value: &V) -> u32 {
     let V::Seq(items) = value else { panic!("a chaser observation") };
     let V::Seq(walls) = &items[0] else { panic!("walls") };
     let bit = |v: &V| matches!(v, V::Bool(true)) as u32;
@@ -203,8 +214,7 @@ impl PursuitAgent {
             _ => return Err(format!("unimplemented: I-NTMCP on the authors' model for {domain}")),
         };
         let mut module = PyRandom::from_int(seed);
-        module.choice(RUNNER_START_LOCS);
-        module.choice(CHASER_START_LOCS);
+        starts_drawn(&mut module);
         let pe = PeModel::new(runner, chaser);
         let policies = match rollouts {
             "published" => [Rollout::Pesp { hist: 0, loc: FIRST_END_LOC, prev: -1, updates: 0 }, Rollout::Random],

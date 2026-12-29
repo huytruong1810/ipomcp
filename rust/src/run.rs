@@ -1,5 +1,6 @@
 //! The command line of `python -m ipomdp.experiments.reachable_decisions` (`reference`, `decide`), its rows and its CPU clock.
 
+use std::cell::Cell;
 use std::path::Path;
 use std::rc::Rc;
 
@@ -13,10 +14,45 @@ pub const GAMMA: f64 = 0.95;
 
 /// Process CPU seconds (`time.process_time`); in a batch, the thread's.
 pub fn cpu_seconds() -> f64 {
+    #[cfg(test)]
+    {
+        if let Some(work) = TICKS.with(Cell::get) {
+            return work as f64;
+        }
+    }
     let clock = if crate::batch::in_batch() { libc::CLOCK_THREAD_CPUTIME_ID } else { libc::CLOCK_PROCESS_CPUTIME_ID };
     let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
     unsafe { libc::clock_gettime(clock, &mut t) };
     t.tv_sec as f64 + t.tv_nsec as f64 * 1e-9
+}
+
+thread_local!(static ASIDE: Cell<f64> = const { Cell::new(0.0) });
+
+/// Runs what only measures (`nested_run.rs`): `clock` stands still meanwhile.
+pub fn aside<T>(measure: impl FnOnce() -> T) -> T {
+    let before = clock();
+    let out = measure();
+    let spent = clock() - before;
+    if !crate::nested::planted(43) {
+        ASIDE.with(|a| a.set(a.get() + spent));
+    }
+    out
+}
+
+/// `cpu_seconds` without what went into `aside`. The present planners put nothing there.
+pub fn clock() -> f64 {
+    cpu_seconds() - ASIDE.with(Cell::get)
+}
+
+// A clock for tests that counts work, not time: while `TICKS` holds a number, `cpu_seconds` is this number and `tick` adds to it.
+#[cfg(test)]
+thread_local!(pub static TICKS: Cell<Option<u64>> = const { Cell::new(None) });
+
+/// Work of a known size, for the clock of the tests; nothing outside of tests.
+#[inline(always)]
+pub fn tick(_work: u64) {
+    #[cfg(test)]
+    TICKS.with(|t| t.set(t.get().map(|n| n + _work)));
 }
 
 /// The flags of one command: `--name value ...` in the order given, and the words before the first flag.
@@ -58,6 +94,10 @@ impl Args {
     pub fn str_or<'a>(&'a self, name: &str, default: &'a str) -> &'a str {
         self.get(name).unwrap_or(default)
     }
+    /// Every value of every flag of this name, in the order given.
+    pub fn all<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a str> {
+        self.flags.iter().filter(move |flag| flag.0 == name).flat_map(|flag| &flag.1).map(String::as_str)
+    }
     /// Every flag given, for a check that nothing unsupported was asked for.
     pub fn names(&self) -> impl Iterator<Item = &str> {
         self.flags.iter().map(|(n, _)| n.as_str())
@@ -82,6 +122,7 @@ impl Problem {
         Problem::from_json(json)
     }
     pub fn from_json(json: Map<String, J>) -> Result<Problem, String> {
+        tick(1000);
         let physics = make_physics(json["domain"].as_str().unwrap())?;
         let level = json["level"].as_u64().unwrap() as usize;
         let horizon = json["horizon"].as_u64().unwrap() as usize;
@@ -161,6 +202,9 @@ pub fn uct_c(args: &Args, row: &mut Map<String, J>) -> Result<Option<f64>, Strin
 
 /// `decide` with `--planner intmcp`.
 pub fn decide_intmcp(problem: &Problem, args: &Args) -> Result<Map<String, J>, String> {
+    if let Some(words) = crate::nested_run::words(args)? {
+        return crate::nested_run::decide(problem, args, words);
+    }
     let budget = args.int("budget", 0);
     let seed = args.int("seed", 0);
     let variant = args.str_or("intmcp-variant", "published");
@@ -290,14 +334,21 @@ pub fn row_of(command: &str, args: &Args) -> Result<Option<Map<String, J>>, Stri
             if problem.get("ended").is_some_and(|e| !e.is_null() && e != &J::Bool(false) && e != "") {
                 return Ok(None);
             }
-            let started = cpu_seconds();
-            let mut row = decide(Problem::from_json(problem)?, args)?;
-            row.insert("total_cpu_seconds".into(), J::from(cpu_seconds() - started));
-            row
+            whole_decision(problem, args)?
         }
         "reference" => crate::exact::reference_command(args)?,
+        "made" => crate::made::made(args)?,
+        "range" => crate::nested_run::range(args)?,
         _ => return Err(format!("unknown command {command}")),
     }))
+}
+
+/// The row of one decision, with the CPU time of the whole, the reading of the problem included.
+pub fn whole_decision(problem: Map<String, J>, args: &Args) -> Result<Map<String, J>, String> {
+    let started = clock();
+    let mut row = decide(Problem::from_json(problem)?, args)?;
+    row.insert("total_cpu_seconds".into(), J::from(clock() - started));
+    Ok(row)
 }
 
 pub fn decide(problem: Problem, args: &Args) -> Result<Map<String, J>, String> {

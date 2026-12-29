@@ -14,6 +14,8 @@ use crate::domains::{PE_CHASER_STARTS, PE_RUNNER_STARTS};
 use crate::exact::{Exact, TIE_TOLERANCE};
 use crate::intmcp::{Agent, Options};
 use crate::intmcp_pe::PursuitAgent;
+use crate::nested::{planted, Points};
+use crate::nested_run::Live;
 use crate::physics::{make_physics, Physics};
 use crate::rng::PyRandom;
 use crate::planner::Planner;
@@ -35,6 +37,7 @@ fn dumps(value: &J) -> String {
 enum Arm {
     Intmcp(Box<Agent>),
     Pursuit(Box<PursuitAgent>),
+    Nested(Box<Live>),
     Rts { rts: Box<Rts>, model: Rc<Model> },
     Exact { bank: Box<Exact>, model: Rc<Model>, horizon: usize },
     Mcts(Box<Planner>),
@@ -71,6 +74,13 @@ impl Arm {
         let budget = args.int("budget", 0) as usize;
         match args.get("planner") {
             Some("intmcp") => {
+                if let Some(words) = crate::nested_run::words(&args)? {
+                    if args.has("measure") {
+                        return Err("ValueError: An episode arm measures nothing".into());
+                    }
+                    let points = if planted(39) { Points::code() } else { Points::parse(words)? };
+                    return Ok(Arm::Nested(Box::new(Live::new(points, physics.clone(), level, budget, horizon, seed)?)));
+                }
                 if args.str_or("intmcp-variant", "published") != "rejection" {
                     return Err("unimplemented: an I-NTMCP variant other than rejection".into());
                 }
@@ -114,6 +124,7 @@ impl Arm {
         match (self, error) {
             (Arm::Exact { .. }, Error::Budget(_)) => Failure::Ended("Window"),
             (Arm::Rts { .. }, Error::Unsupported(_)) => Failure::Ended("Collapsed"),
+            (Arm::Nested(_), Error::Unsupported(_)) if !planted(52) => Failure::Ended("Collapsed"),
             (_, e) => Failure::Raised(e.to_string()),
         }
     }
@@ -131,6 +142,11 @@ impl Arm {
             Arm::Pursuit(agent) => {
                 let _ = agent.search();
                 values = agent.agent.values.clone();
+                tolerance = 0.0;
+            }
+            Arm::Nested(live) => {
+                let _ = live.search();
+                values = live.values();
                 tolerance = 0.0;
             }
             Arm::Rts { rts, model } => {
@@ -171,6 +187,13 @@ impl Arm {
             }
             Arm::Pursuit(agent) => {
                 agent.update_root(action, observation);
+                Ok(())
+            }
+            Arm::Nested(live) => {
+                live.update(action, observation);
+                if live.lost() {
+                    return Err(self.status(Error::Unsupported(crate::nested_run::LOST.into())));
+                }
                 Ok(())
             }
             Arm::Rts { rts, model } => rts.update(model, action, observation, Some(false)).map(|p| *model = belief::model(&model.frame, Some(p.belief))),
@@ -255,7 +278,7 @@ fn episode_domain(domain: &str, episode: i64) -> String {
 }
 
 /// `run_episode(...)`: the rows.
-fn run_episode(domain: &str, level: usize, horizon: usize, steps: usize, flags: &[String], episode: i64, progress: Option<PathBuf>) -> Result<Vec<J>, String> {
+pub(crate) fn run_episode(domain: &str, level: usize, horizon: usize, steps: usize, flags: &[String], episode: i64, progress: Option<PathBuf>) -> Result<Vec<J>, String> {
     let name = episode_domain(domain, episode);
     let physics = make_physics(&name)?;
     let p = &*physics;
@@ -288,7 +311,7 @@ fn run_episode(domain: &str, level: usize, horizon: usize, steps: usize, flags: 
         Failure::Raised(t) => t,
         Failure::Ended(s) => format!("unexpected end {s}"),
     };
-    if name.starts_with("pe-") {
+    if name.starts_with("pe-") || name.starts_with("pex-") {
         let joint = [0, 0];
         state = transition(p, state, joint, &mut world).0;
         let seen = [sample_law(&p.observe(state, joint, 0), &mut sensor[0]), sample_law(&p.observe(state, joint, 1), &mut sensor[1])];
@@ -342,6 +365,9 @@ fn run_episode(domain: &str, level: usize, horizon: usize, steps: usize, flags: 
         row.insert("cum_reward_i".into(), J::from(total));
         row.insert("decision_cpu_i".into(), J::from(decision_cpu));
         row.insert("policy_i".into(), crate::run::action_map(p, &policy));
+        if planted(47) && matches!(arm, Arm::Nested(_)) {
+            row.insert("forced_share".into(), J::from(0.0));
+        }
         let mut ended = None;
         if !terminal {
             let seen = [sample_law(&p.observe(following, joint, 0), &mut sensor[0]), sample_law(&p.observe(following, joint, 1), &mut sensor[1])];
@@ -404,6 +430,9 @@ pub fn main(argv: &[String]) -> Result<(), String> {
     record.insert("arm".into(), J::from(arm));
     record.insert("rows".into(), J::Array(rows));
     record.insert("total_cpu_seconds".into(), J::from(cpu_seconds() - started));
+    if planted(48) && flags.iter().any(|flag| flag.contains("nested")) {
+        record.insert("intmcp_variant".into(), J::from("nested"));
+    }
     if let Some(parent) = out.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }

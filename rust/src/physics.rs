@@ -235,6 +235,17 @@ impl<D: Native + 'static> Physics for Tables<D> {
     }
 }
 
+/// The two accuracies, in percent, of a made domain such as `tiger-g80-c75`.
+fn percents(domain: &str, words: [&str; 3]) -> Result<[f64; 2], String> {
+    let parts: Vec<&str> = domain.split('-').collect();
+    let number = |p: &str, prefix: &str| p.strip_prefix(prefix).and_then(|n| n.parse::<u32>().ok()).filter(|n| *n <= 100).map(|n| n as f64 / 100.0);
+    match parts[..] {
+        [word, a, b] if word == words[0] => number(a, words[1]).zip(number(b, words[2])).map(|(a, b)| [a, b]),
+        _ => None,
+    }
+    .ok_or_else(|| format!("unknown made domain {domain:?}"))
+}
+
 /// `make_physics(domain)` of reachable_decisions.
 pub fn make_physics(domain: &str) -> Result<Rc<dyn Physics>, String> {
     let physics: Rc<dyn Physics> = match domain {
@@ -242,6 +253,34 @@ pub fn make_physics(domain: &str) -> Result<Rc<dyn Physics>, String> {
         "tiger-joint" => Rc::new(Tables::new(domains::Tiger::joint(40.0), domain)),
         "wumpus3" => Rc::new(Tables::new(domains::Wumpus { width: 3, height: 3, n_pits: 1 }, domain)),
         "wumpus4" => Rc::new(Tables::new(domains::Wumpus { width: 4, height: 4, n_pits: 2 }, domain)),
+        // Made problems: changed sensors, start cells and hearing distance.
+        _ if domain.starts_with("tiger-g") => {
+            let [growl, creak] = percents(domain, ["tiger", "g", "c"])?;
+            let mut tiger = domains::Tiger::joint(40.0);
+            (tiger.growl, tiger.creak) = ([growl; 2], creak);
+            Rc::new(Tables::new(tiger, domain))
+        }
+        _ if domain.starts_with("uav-u") => {
+            let [uav_accuracy, target_accuracy] = percents(domain, ["uav", "u", "t"])?;
+            Rc::new(Tables::new(domains::Uav { uav_accuracy, target_accuracy, ..Default::default() }, domain))
+        }
+        _ if domain.starts_with("pex-") => {
+            let parts: Vec<&str> = domain.split('-').collect();
+            let number = |p: &str, prefix: char| p.strip_prefix(prefix).and_then(|n| n.parse::<i64>().ok());
+            let made = match parts[..] {
+                ["pex", r, c, g, h] => {
+                    let goals: Option<Vec<i64>> = g.strip_prefix('g').map(|g| g.split('+').map(|x| x.parse().unwrap_or(-1)).collect());
+                    number(r, 'r').zip(number(c, 'c')).zip(goals).zip(number(h, 'h'))
+                }
+                _ => None,
+            };
+            let (((runner, chaser), goals), hearing) = made.ok_or_else(|| format!("unknown made domain {domain:?}"))?;
+            let cells = [&goals[..], &[runner, chaser]].concat();
+            if cells.iter().any(|c| !(0..64).contains(c) || domains::PE_BLOCKED.contains(c)) || goals.contains(&runner) || goals.contains(&chaser) {
+                return Err(format!("{domain:?}: a cell that is a wall, or a goal that is a start"));
+            }
+            Rc::new(Tables::new(domains::PursuitEvasion::changed(runner, chaser, goals, hearing), domain))
+        }
         _ if domain.starts_with("pe-") => {
             let parts: Vec<&str> = domain.split('-').collect();
             let number = |p: &str, prefix: char| p.strip_prefix(prefix).and_then(|n| n.parse::<i64>().ok());

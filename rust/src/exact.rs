@@ -458,7 +458,8 @@ pub fn reference_command(args: &Args) -> Result<Map<String, J>, String> {
         bank.forget();
     }
     let started = cpu_seconds();
-    let q = bank.q_values(&agent, horizon).map_err(|e| e.to_string())?;
+    // `--no-values`: which belief it is, without its exact values (made problems).
+    let q = if args.has("no-values") { vec![].into() } else { bank.q_values(&agent, horizon).map_err(|e| e.to_string())? };
     let cpu = cpu_seconds() - started;
     let b = agent.belief.as_ref().unwrap();
     head.insert("steps".into(), J::from(steps));

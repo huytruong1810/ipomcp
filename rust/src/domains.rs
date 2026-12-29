@@ -711,6 +711,8 @@ pub struct PursuitEvasion {
     pub runner_start: i64,
     pub chaser_start: i64,
     pub goals: Vec<i64>,
+    /// How far the agents hear each other (Manhattan distance; 2 in the authors' game).
+    pub hearing: i64,
     /// Field of view per (cell, direction), as a 64-bit mask of cells.
     pub fov: Vec<u64>,
     pub walls: Vec<[bool; 4]>,
@@ -791,16 +793,20 @@ impl PursuitEvasion {
         if !PE_RUNNER_STARTS.contains(&runner_start) || !PE_CHASER_STARTS.contains(&chaser_start) {
             return None;
         }
-        let goals = pe_goals(runner_start).iter().copied().filter(|&g| g != runner_start && g != chaser_start).collect();
+        Some(Self::changed(runner_start, chaser_start, pe_goals(runner_start).to_vec(), 2))
+    }
+    /// The same map with any start cells, goals and hearing distance (made problems).
+    pub fn changed(runner_start: i64, chaser_start: i64, goals: Vec<i64>, hearing: i64) -> Self {
+        let goals = goals.into_iter().filter(|&g| g != runner_start && g != chaser_start).collect();
         let fov = (0..PE_HEIGHT * PE_WIDTH).flat_map(|loc| (0..4).map(move |d| pe_field_of_view(loc, d))).collect();
         let walls = (0..PE_HEIGHT * PE_WIDTH).map(pe_walls).collect();
-        Some(PursuitEvasion { runner_start, chaser_start, goals, fov, walls })
+        PursuitEvasion { runner_start, chaser_start, goals, hearing, fov, walls }
     }
     pub fn sees(&self, loc: i64, d: u8, other: i64) -> bool {
         self.fov[(loc * 4) as usize + d as usize] >> other & 1 == 1
     }
-    fn heard(loc: i64, opponent: i64) -> bool {
-        (loc / PE_WIDTH - opponent / PE_WIDTH).abs() + (loc % PE_WIDTH - opponent % PE_WIDTH).abs() <= 2
+    pub fn hears(&self, loc: i64, opponent: i64) -> bool {
+        (loc / PE_WIDTH - opponent / PE_WIDTH).abs() + (loc % PE_WIDTH - opponent % PE_WIDTH).abs() <= self.hearing
     }
     fn outcome(&self, st: &PeState) -> i32 {
         let (runner, chaser, _, chaser_dir, goal) = *st;
@@ -823,7 +829,7 @@ impl PursuitEvasion {
 impl Native for PursuitEvasion {
     type S = PeState;
     fn identity(&self) -> (&'static str, &'static str, V) {
-        let attrs = dict(vec![
+        let mut attrs = vec![
             ("briefing", V::Bool(true)),
             ("runner_id", s("j")),
             ("chaser_id", s("i")),
@@ -833,8 +839,11 @@ impl Native for PursuitEvasion {
             ("runner_start", V::Int(self.runner_start)),
             ("chaser_start", V::Int(self.chaser_start)),
             ("goals", seq(self.goals.iter().map(|&g| V::Int(g)).collect())),
-        ]);
-        ("ipomdp.domains.pursuit_evasion", "PursuitEvasionModel", attrs)
+        ];
+        if self.hearing != 2 {
+            attrs.push(("hearing", V::Int(self.hearing)));
+        }
+        ("ipomdp.domains.pursuit_evasion", "PursuitEvasionModel", dict(attrs))
     }
     fn actions(&self, _agent: usize) -> &'static [&'static str] {
         GRID_ACTIONS
@@ -858,11 +867,11 @@ impl Native for PursuitEvasion {
         assert!(runner_dir != NO_DIR, "A briefing state is never the result of a step and has no observation");
         if agent == 1 {
             let seen = self.sees(runner, runner_dir, chaser);
-            let o = seq(vec![Self::walls_v(self.walls[runner as usize]), V::Bool(seen), V::Bool(Self::heard(runner, chaser)), V::Int(goal)]);
+            let o = seq(vec![Self::walls_v(self.walls[runner as usize]), V::Bool(seen), V::Bool(self.hears(runner, chaser)), V::Int(goal)]);
             return vec![(o, 1.0)];
         }
         let seen = self.sees(chaser, chaser_dir, runner);
-        vec![(seq(vec![Self::walls_v(self.walls[chaser as usize]), V::Bool(seen), V::Bool(Self::heard(chaser, runner))]), 1.0)]
+        vec![(seq(vec![Self::walls_v(self.walls[chaser as usize]), V::Bool(seen), V::Bool(self.hears(chaser, runner))]), 1.0)]
     }
     fn reward(&self, st: &PeState, _joint: Joint, next: &PeState, agent: usize) -> f64 {
         if st.2 == NO_DIR {

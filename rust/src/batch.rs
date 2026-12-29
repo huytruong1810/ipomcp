@@ -82,7 +82,7 @@ fn task(line: &str) -> Result<Option<Task>, String> {
         (None, line.split_whitespace().map(str::to_string).collect())
     };
     let command = match words.first().map(String::as_str) {
-        Some(c @ ("decide" | "reference")) => {
+        Some(c @ ("decide" | "reference" | "made" | "range")) => {
             let c = c.to_string();
             words.remove(0);
             c
