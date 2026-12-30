@@ -15,12 +15,32 @@ fn later(start: &Problem, history: &[(usize, u32)]) -> Problem {
     Problem { name: start.name.clone(), physics: start.physics.clone(), horizon: start.horizon, families, history: history.to_vec(), unknown: 0.0 }
 }
 
+/// The row of a whole game. None: a guard refused something, and then a search ended without a proof. Every other end without one is an error.
+fn row_of(problem: Problem, args: &Args, points: Option<Points>) -> Result<Option<J>, String> {
+    let found = J::from(row(problem, args, points)?);
+    match found["error"].as_str() {
+        None => Ok(Some(found)),
+        Some(_) if found["until_then"]["guards"]["refused"].as_u64().unwrap() > 0 => {
+            REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(None)
+        }
+        Some(e) => Err(e.to_string()),
+    }
+}
+
 /// One game of at most so many moves; the number of its decisions.
 fn examine(name: &str, corners: usize, horizon: usize, most: usize, seed: u64) -> Result<usize, String> {
     let Some(start) = problem_of(name, corners, horizon, 0, seed) else { return Ok(0) };
     let after = |history: &[(usize, u32)]| later(&start, history);
     let play = || played(&mut after(&[]), most, &mut PyRandom::from_text(&format!("whole/{name}/{seed}")), &config(false), None).map_err(|e| e.to_string());
-    let game = play()?;
+    let game = match play() {
+        // Without aims the guards accept no tie of actions with different laws, and then no action is proven.
+        Err(e) if name == "blind" && e.contains("the tolerance for ties itself") => {
+            REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return Ok(0);
+        }
+        game => game?,
+    };
     if game != play()? {
         return Err("the same seed plays another game".into());
     }
@@ -48,7 +68,7 @@ fn examine(name: &str, corners: usize, horizon: usize, most: usize, seed: u64) -
     let joined = ["--joined", "--joined --threshold 2 --joined-steps 1", "--joined --threshold 1e300 --every --earliest", "--joined --threshold 1e300 --joined-least 1 --leader-first", "--joined --settle", "--joined --settle --joined-open widest"];
     let older = [("", false, None), ("--threshold 4", false, Some(Fall::new(4.0, false))), ("--threshold 1e300 --every", false, Some(Fall::new(1e300, true))), ("--settle", true, None)];
     for (text, settle, fall) in older.into_iter().chain(joined.map(|text| (text, false, None))) {
-        let found = row(after(&game.history), &args(&format!("--game {text}")), None)?;
+        let Some(found) = row_of(after(&game.history), &args(&format!("--game {text}")), None)? else { continue };
         let steps = found["game"].as_array().unwrap();
         if steps.len() != truths.len() {
             return Err(format!("{text}: {} decisions in the place of {}", steps.len(), truths.len()));
@@ -71,7 +91,10 @@ fn examine(name: &str, corners: usize, horizon: usize, most: usize, seed: u64) -
             return Err(format!("{text}: the first decision counts {}, by itself {alone}", steps[0]["everything"]));
         }
     }
+    // With aims single models have a certificate only if all weights are worked out at once.
+    let once = if name.contains('+') { " --at-once --vectors 2" } else { "" };
     for (text, points) in [("--mean", Points::Mean), ("--grid 1", Points::Grid(1)), ("--grid 3", Points::Grid(3)), ("--grid 3 --threshold 4", Points::Grid(3)), ("--mean --joined", Points::Mean), ("--grid 3 --joined", Points::Grid(3)), ("--grid 3 --joined --settle", Points::Grid(3))] {
+        let text = &format!("{text}{once}");
         let mut truth = Vec::new();
         for steps in 0..game.best.len() {
             let problem = after(&game.history[..steps]);
@@ -84,8 +107,9 @@ fn examine(name: &str, corners: usize, horizon: usize, most: usize, seed: u64) -
                 .collect();
             truth.push(exact_values(&problem, &pieces, 0));
         }
-        let found = match row(after(&game.history), &args(&format!("--game --ties {text}")), Some(points)) {
-            Ok(found) => found,
+        let found = match row_of(after(&game.history), &args(&format!("--game --ties {text}")), Some(points)) {
+            Ok(Some(found)) => found,
+            Ok(None) => continue,
             // A tie at the tolerance itself, for the exact solver too.
             Err(e) if e.contains("Unsupported") && truth.iter().any(|x| x.as_ref().is_err_and(|e| e.starts_with(NO_VALUES))) => continue,
             Err(e) => return Err(format!("{text}: {e}")),
@@ -130,8 +154,8 @@ fn what_no_model_explains_is_told() {
             let impossible = |steps: &usize| exact_values(&later(&start, &game.history[..*steps]), &average, 0).is_err_and(|e| e.ends_with(NOT_SEEN));
             let first = (0..game.best.len()).find(impossible);
             for text in ["--game --mean", "--game --mean --settle", "--game --mean --joined", "--game --mean --joined --settle"] {
-                let args = Args::parse(&text.split_whitespace().map(str::to_string).collect::<Vec<_>>());
-                let found = row(later(&start, &game.history), &args, Some(Points::Mean)).unwrap();
+                let args = Args::parse(&format!("{text} --at-once --vectors 2").split_whitespace().map(str::to_string).collect::<Vec<_>>());
+                let found = row_of(later(&start, &game.history), &args, Some(Points::Mean)).unwrap().unwrap();
                 let steps = found["game"].as_array().unwrap();
                 let says = steps.iter().position(|step| step["impossible"] == true);
                 assert_eq!((says, steps.len()), (first, first.map_or(game.best.len(), |k| k + 1)), "{name}, seed {seed}, {text}");
@@ -167,7 +191,8 @@ fn whole_games_with_a_density() {
                     }
                 }
             }
-            println!("{name}: {decisions} decisions so far, {} games wrong", wrong.len());
+            let refused = REFUSED.swap(0, std::sync::atomic::Ordering::Relaxed);
+            println!("{name}: {decisions} decisions so far, {} games wrong, {refused} rows without a proof after a refusal", wrong.len());
         }
         assert!(decisions > 60 && wrong.is_empty(), "{} games are wrong, the first: {}", wrong.len(), wrong.first().map_or("", |x| x));
     };
@@ -208,7 +233,7 @@ fn the_other_agent_as_noise() {
             problem.families.iter().flat_map(|f| f.prior.iter()).for_each(|&(s, w)| *belief.entry(s).or_default() += w);
             let history = problem.history.clone();
             let args = Args::parse(&"--game --noise --ties --threshold 4".split_whitespace().map(str::to_string).collect::<Vec<_>>());
-            let found = row(problem, &args, Some(Points::Noise)).unwrap();
+            let found = row_of(problem, &args, Some(Points::Noise)).unwrap().unwrap();
             let game = found["game"].as_array().unwrap();
             assert!(game.len() == history.len() + 1, "{domain}, seed {seed}: {} decisions", game.len());
             for (t, step) in game.iter().enumerate() {

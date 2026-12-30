@@ -22,6 +22,7 @@ mod command;
 pub mod density;
 mod exits;
 mod floor;
+mod guards;
 mod joined;
 mod proof;
 mod replay;
@@ -34,6 +35,7 @@ pub use command::{decide, main};
 pub use replay::replayed;
 use cells::Cells;
 use floor::Floor;
+use guards::Guards;
 use tree::{Tree, NOW};
 
 /// Levels 0 to 4.
@@ -324,6 +326,8 @@ pub struct Minds {
     side: [Side; 2],
     floor: [Floor; 2],
     cells: [Cells; 2],
+    /// Where things are taken for the same: what was let pass and what was refused.
+    pub guards: Guards,
     pub counts: Counts,
     pub cap: Cap,
     /// Steps since the start, for the looks at the memory and at the tables, which cost something themselves.
@@ -375,6 +379,7 @@ impl Minds {
             side,
             floor: [Floor::new(&config), Floor::new(&config)],
             cells: Default::default(),
+            guards: Guards::default(),
             config,
             counts: Counts::default(),
             cap: Cap::NONE,
@@ -715,7 +720,13 @@ impl Minds {
                 after.into_iter().map(|(o, belief)| (o, self.point_item_at(agent, belief))).collect()
             }
             Kind::Tree(_) => self.kids_of(x, action)?,
-            Kind::Cell(_) => self.cells_after(x, action)?,
+            Kind::Cell(_) => {
+                let after = self.cells_after(x, action)?;
+                if !self.follows(x, action, &after) {
+                    return Err(Error::Unsupported("a guard refuses what follows a cell".into()));
+                }
+                after
+            }
             Kind::Met(_) => unreachable!("a model that acts is settled"),
             Kind::Set => unreachable!("nothing follows the last step"),
         };

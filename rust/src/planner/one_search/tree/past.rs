@@ -98,6 +98,11 @@ impl Past {
         }
     }
 
+    /// What is kept, if it was weighed for another pair than these two actions.
+    pub fn for_another(&self, x: usize, b: usize) -> Option<Past> {
+        (!self.waiting.is_empty() && self.pair != Some((x.min(b), x.max(b)))).then(|| self.clone())
+    }
+
     fn measure(&mut self, k: u32, ends: [f64; 4], width: f64) -> usize {
         let late = self.late[k as usize].as_mut().expect("mass that waits");
         let old = std::mem::replace(&mut late.ends, ends);
@@ -153,6 +158,7 @@ impl Minds {
             self.counts.added[t.level] += (parts.len() * mass.len()) as u64;
             return parts.iter().try_for_each(|&(part, share)| self.arrive_late(t, since, part, scaled(&mass, share)));
         }
+        self.guards.comes(1 + mass.len());
         if since == NOW {
             t.arrived += mass.iter().map(|x| x.1).sum::<f64>();
             self.counts.added[t.level] += mass.len() as u64;
@@ -252,6 +258,7 @@ impl Minds {
         for &next in after.keys() {
             self.meet(next)?;
         }
+        self.guards.adds(after.values().map(Vec::len).max().unwrap_or(0));
         // From here on nothing can fail.
         self.pass(t, k);
         for (next, mass) in after {
@@ -330,6 +337,7 @@ impl Minds {
             for k in which {
                 let Some(mut late) = t.past.late[k as usize].take() else { continue };
                 let mut row = vec![0.0; others];
+                self.guards.adds(late.mass.len());
                 for &(s, w) in &late.mass {
                     let ahead = self.ahead(t, late.since, x, b, s, upper);
                     row.iter_mut().zip(ahead.iter()).for_each(|(v, d)| *v += w * d);

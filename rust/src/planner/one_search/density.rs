@@ -12,8 +12,8 @@
 //!   `--even` they lie evenly, all moved by one draw. `--grid M`: they are the points of a grid with M steps between two corners. `--mean`: the one in
 //!   the middle takes the place of all. `--noise`: no model at all. Agent i is itself of level 1 and holds every action of the other agent for equally
 //!   likely in every step.
-//!   `--values`: how much worse the other actions are, up to `--width` (1e-4) of the largest return. `--map`: what is known about the first
-//!   actions of the other agent, to be drawn.
+//!   `--values`: how much worse the other actions are, up to `--width` (1e-4) of the largest return, from a search of its own with a limit of its own
+//!   (`worse`). `--map`: what is known about the first actions of the other agent, to be drawn.
 //!   `--unknown P`: with probability P the other agent is one of which nothing is known. It may do anything, now and later, whatever its goals
 //!   and however deep it reasons. An action is proven if it is best whatever that agent does. Without a proof the search ends when nothing more
 //!   is to be learned about the other models.
@@ -42,11 +42,12 @@ use serde_json::{json, Map, Value as J};
 
 use super::aims::{self, Aims};
 use super::cells::{vertex, Given, Place};
+use super::guards::{above, times};
 use super::joined::{Joined, Rule, Shape};
 use super::tree::Fall;
 use super::{bits, undecided, Atom, Cap, Config, Item, Kind, Minds, Tree};
 use crate::belief::Error;
-use crate::num::{argmin, max};
+use crate::num::{argmin, max, min};
 use crate::physics::Physics;
 use crate::pyval::V;
 use crate::rng::PyRandom;
@@ -345,18 +346,21 @@ impl Points {
 }
 
 /// The item of all models of a family, or of those in `places` alone, each a simplex whose corners are one.
-fn whole(minds: &mut Minds, family: &Family, places: Option<Vec<Vec<f64>>>) -> Result<u32, Error> {
+pub(super) fn whole(minds: &mut Minds, family: &Family, places: Option<Vec<Vec<f64>>>) -> Result<u32, Error> {
     let (n, k) = (minds.side[1].n, family.corners.len());
     family.corners.iter().for_each(|belief| minds.counts.finished(1, belief.len()));
     let given: Given = family.corners.iter().map(|belief| (minds.floor[1].model(belief.clone(), n), 1.0)).collect();
-    let simplices = match places {
+    let simplices = match &places {
         None => vec![((0..k).map(|c| vertex(k, c)).collect(), 1.0)],
         Some(places) => {
             let part = 1.0 / places.len() as f64;
-            places.into_iter().map(|x| (vec![Place::from(x); k], part)).collect()
+            places.iter().map(|x| (vec![Place::from(x.clone()); k], part)).collect()
         }
     };
-    minds.region(1, given, simplices)
+    let exact = minds.exact_start(1, &family.corners);
+    let item = minds.region(1, given, exact, simplices)?;
+    minds.starts(item, exact, k, places.as_deref());
+    Ok(item)
 }
 
 /// An agent of which nothing is known: every action is possible, now and later, and there is nothing to be worked on.
@@ -368,6 +372,7 @@ fn anybody(minds: &mut Minds, agent: usize) -> u32 {
 
 /// Agent i's belief at the start of the game: by item its mass over the states.
 fn believed(minds: &mut Minds, problem: &Problem, points: Option<Points>) -> Result<Vec<(u32, Support)>, Error> {
+    minds.side[0].inputs.start(problem.families.iter().flat_map(|f| f.prior.iter().map(|x| x.1)));
     let mut atoms: Vec<Atom> = Vec::new();
     for (f, family) in problem.families.iter().enumerate() {
         match points {
@@ -380,7 +385,9 @@ fn believed(minds: &mut Minds, problem: &Problem, points: Option<Points>) -> Res
                 atoms.extend(family.prior.iter().map(|&(s, w)| (s, item, w)));
             }
             Some(points) => {
+                // These models have no certificate. The commands ask for them only where there are no aims.
                 let places = points.places(f, family.corners.len());
+                minds.guards.on_bounds += places.len() as u64;
                 for x in &places {
                     minds.counts.updates[1] += family.corners.iter().map(|belief| belief.len()).sum::<usize>() as u64;
                     let item = minds.point_item(1, mixture(&family.corners, x));
@@ -399,6 +406,7 @@ fn believed(minds: &mut Minds, problem: &Problem, points: Option<Points>) -> Res
         atoms.extend(problem.families.iter().flat_map(|f| f.prior.iter()).map(|&(s, w)| (s, item, w * problem.unknown)));
     }
     minds.counts.updates[2] += if points.is_some() || problem.unknown > 0.0 { atoms.len() as u64 } else { 0 };
+    minds.guards.adds(3 * atoms.len());
     Ok(minds.gathered(2, atoms).1)
 }
 
@@ -427,10 +435,12 @@ pub fn asked(args: &Args) -> Config {
     Config { at_once: config.at_once || args.has("at-once"), vectors: args.int("vectors", config.vectors as i64) as usize, ..config }
 }
 
-/// Works until an action is proven to lose at most `LOSS`, and returns it with what it can lose (see there). `look` sees every round.
-pub fn decide(minds: &mut Minds, t: &mut Tree, mut look: impl FnMut(&mut Minds, &Tree)) -> (usize, f64, Result<(), Error>) {
+/// Works until an action is proven to lose at most `LOSS`, and returns it with what it can lose (see there). Only if the search ends by this test the end is
+/// `Ok`. `look` sees every round.
+pub fn decide(minds: &mut Minds, t: &mut Tree, start: &[(u32, f64)], mut look: impl FnMut(&mut Minds, &Tree)) -> (usize, f64, Result<(), Error>) {
     let mut end = minds.settle(t).map(|_| minds.freshen(t, true));
     loop {
+        let mut refused = false;
         look(minds, t);
         if end.is_err() {
             minds.catch_up(t);
@@ -445,12 +455,46 @@ pub fn decide(minds: &mut Minds, t: &mut Tree, mut look: impl FnMut(&mut Minds, 
         if end.is_err() || loss(minds, t, &t.margin, x) <= LOSS {
             minds.audit(t, x);
             let proven = loss(minds, t, &t.proven, x);
-            if end.is_err() || proven <= LOSS {
+            if end.is_err() {
                 return (x, proven, end);
             }
+            if proven <= LOSS {
+                let sure = surely(minds, t, start, x);
+                if minds.guards.rivals.says(sure <= LOSS, sure, || format!("after {} moves own action {x} can lose {sure:e}, not {proven:e}", t.past.steps.len())) {
+                    t.loss = sure;
+                    return (x, proven, minds.charged(t.past.steps.len()));
+                }
+                refused = true;
+            }
         }
-        end = minds.step(t, true, true, None).map(|_| ());
+        // A search that has found what it looks for has no other step to do.
+        end = minds.step(t, true, true, None).and_then(|finished| if finished && refused { Err(undecided()) } else { Ok(()) });
     }
+}
+
+/// `loss` of own action `x` by the margins that were proven, each less what could be wrong about it then (`Tree::sure`), and with the parts of the density
+/// outside the certified cells, which may do the worst in both plans. An action that is out has to be worse than another one by more than that as well. A margin
+/// that is no number says nothing, and with a value that is none nobody knows which ones were compared.
+fn surely(minds: &mut Minds, t: &Tree, start: &[(u32, f64)], x: usize) -> f64 {
+    minds.guards.rivals.work += (2 * t.nodes.iter().map(|node| node.lo.len()).sum::<usize>() + 2 * minds.side[0].others * t.past.waiting().count()) as u64;
+    if t.nodes.iter().any(|node| node.lo.iter().chain(&node.up).any(|v| v.is_nan())) {
+        return f64::INFINITY;
+    }
+    let (n, lost, moves) = (minds.side[0].n, minds.lost(start, &t.past.steps), t.past.steps.len());
+    let charge = times(4.0 * minds.largest[0], lost);
+    let behind = |b: usize| (0..n).any(|x| x != b && t.sure[x * n + b] > charge);
+    if (0..n).any(|b| t.verdict.possible >> b & 1 == 0 && !behind(b)) {
+        return f64::INFINITY;
+    }
+    let short = bits(t.verdict.possible).filter(|&b| b != x && t.sure[x * n + b] < charge).fold(0.0, |m, b| max(m, (charge - t.sure[x * n + b]).next_up()));
+    minds.losing(short, minds.late_afresh(t, None).0.0, lost, moves)
+}
+
+/// Agent i's belief about the states at the start of the game.
+pub fn states_at_first(problem: &Problem) -> Support {
+    let mut all: Support = problem.families.iter().flat_map(|f| f.prior.iter().copied()).collect();
+    all.sort_by_key(|x| x.0);
+    all
 }
 
 /// What own action `x` can lose at most, by these margins, as a part of the largest return. An action that is out is worse than another one, and nobody works out its margins.
@@ -474,26 +518,30 @@ fn points_of(args: &Args, draw: usize) -> Option<Points> {
     }
 }
 
-/// The decision of the search in `tree.rs`, and what this search alone can tell. The returned action.
-fn searched(minds: &mut Minds, problem: &Problem, args: &Args, points: Option<Points>, out: &mut Map<String, J>) -> Result<usize, String> {
+/// The decision of the search in `tree.rs`, and what this search alone can tell. The returned action if it is proven.
+fn searched(minds: &mut Minds, problem: &Problem, args: &Args, points: Option<Points>, out: &mut Map<String, J>) -> Result<Option<usize>, String> {
     let mut tree = begin(minds, problem, points).map_err(|e| e.to_string())?;
     tree.fall = args.get("threshold").map(|_| Fall::new(args.float("threshold", 0.0), args.has("every")));
-    let (leader, loss, end) = decide(minds, &mut tree, |_, _| {});
+    let (leader, loss, end) = decide(minds, &mut tree, &states_at_first(problem), |_, _| {});
     let action = |a: usize| problem.physics.action_name(0, a);
     let names = |set: u32| J::from(bits(set).map(action).collect::<Vec<_>>());
     let (arrived, n) = (tree.arrived, minds.side[0].n);
-    out.insert("proven".into(), J::from(loss <= LOSS));
+    // What a search says that did not end by its own test is no result.
+    let proven = end.is_ok() && loss <= LOSS;
+    let told = |x: J| if proven { x } else { J::Null };
+    out.insert("proven".into(), J::from(proven));
     let end = match end {
         Ok(()) => "decision".into(),
         Err(e) if problem.unknown > 0.0 && e.to_string() == undecided().to_string() => "nothing more is to be learned about the models".into(),
         Err(e) => e.to_string(),
     };
     out.insert("end".into(), J::from(end));
-    out.insert("returned_action".into(), J::from(action(leader)));
-    out.insert("loss".into(), J::from(loss));
-    out.insert("possible_actions".into(), names(tree.verdict.possible));
+    out.insert("returned_action".into(), told(J::from(action(leader))));
+    out.insert("loss".into(), told(J::from(loss)));
+    out.insert("possible_actions".into(), told(names(tree.verdict.possible)));
     let margin = bits(tree.verdict.possible).filter(|&b| b != leader).map(|b| tree.proven[leader * n + b]).fold(f64::INFINITY, crate::num::min);
-    out.insert("margin".into(), J::from(margin / minds.reach(&tree).1));
+    out.insert("margin".into(), told(J::from(margin / minds.reach(&tree).1)));
+    out.insert("guards".into(), minds.guarded(if proven { tree.loss } else { f64::INFINITY }));
     // The part whose cells or models are still open: of the mass that has come to a history, and of the mass of the past.
     let waits = |item: u32, mass: &[(u32, f64)]| if minds.items[item as usize].done { 0.0 } else { mass.iter().map(|x| x.1).sum() };
     let open = |h: usize| -> f64 { tree.nodes[h].entries.iter().map(|e| waits(e.item, &e.mass)).sum() };
@@ -506,19 +554,90 @@ fn searched(minds: &mut Minds, problem: &Problem, args: &Args, points: Option<Po
     }
     out.insert("open_by_step".into(), J::from(by_step));
     out.insert("histories".into(), J::from(tree.nodes.len()));
-    Ok(leader)
+    Ok(proven.then_some(leader))
+}
+
+/// How much worse the other own actions are than `leader`, from a search of its own that rules none out and has the limit of the row for itself. All numbers are
+/// returns, not parts of the largest one.
+///
+/// `worse_by`: by rival the smallest and the largest difference, as this search says. `values`: how it ended, and with `every difference`
+/// - `charge`: by so much both ends of `worse_by` may be off, with all that can be wrong about them;
+/// - `loss`: for every own action, the leader too, what it loses at least and at most against the best one. If one of these numbers is missing, `complete` is
+///   false, and there are none at all;
+/// - `largest`: the largest return;
+/// - `on_bounds`, and what the guards let pass and refused in this search.
+fn worse(problem: &Problem, args: &Args, points: Option<Points>, leader: usize, cap: Cap) -> Map<String, J> {
+    let mut minds = Minds::new(&problem.physics, problem.horizon, GAMMA, Config { all: true, settle_first: false, ..asked(args) });
+    minds.cap = cap;
+    let (n, moves) = (minds.side[0].n, problem.history.len());
+    let mut found = Vec::new();
+    let mut end = begin(&mut minds, problem, points).and_then(|mut tree| {
+        for b in (0..n).filter(|&b| b != leader) {
+            let ends = minds.difference(&mut tree, leader, b, args.float("width", 1e-4))?;
+            if !(ends.0 <= ends.1) {
+                return Err(Error::Unsupported("a difference that is no number".into()));
+            }
+            found.push((b, ends, minds.both_ends(&mut tree, leader, b)));
+        }
+        minds.charged(moves)
+    });
+    // By own action the difference to the leader, least and most, and by how much this is more than what the search says.
+    let lost = minds.lost(&states_at_first(problem), &problem.history);
+    let (off, fixed) = (above([minds.rounding[0], minds.beyond(), minds.slips(moves)]), times(4.0 * minds.largest[0], lost));
+    let (mut by, mut charge) = (vec![(0.0, 0.0); n], 0.0);
+    for &(b, ends, (over, back, (least, most))) in found.iter().filter(|_| end.is_ok()) {
+        let off = above([times(off, most), fixed]);
+        let seen = (minds.surely_seen(least, lost, moves), min(1.0, above([times(most, 1.0 + 2.0 * minds.part(moves)), lost])));
+        let Some(proven) = divided(((over - off).next_down(), (off - back).next_up()), seen) else {
+            end = Err(Error::Unsupported("a difference has no bound: the part of the density without a certificate is as large as what is left, or a margin is no number".into()));
+            break;
+        };
+        by[b] = proven;
+        charge = max(charge, max((ends.0 - proven.0).next_up(), (proven.1 - ends.1).next_up()));
+    }
+    let complete = end.is_ok() && found.len() + 1 == n;
+    let told = |x: J| if complete { x } else { J::Null };
+    let name = |b: usize| problem.physics.action_name(0, b);
+    let loss = losses(&by).iter().enumerate().map(|(a, (least, most))| json!([name(a), least, most])).collect();
+    let values = json!({"end": end.map_or_else(|e| e.to_string(), |_| "every difference".into()), "complete": complete, "charge": told(J::from(charge)), "loss": told(loss),
+                        "largest": minds.largest[0], "on_bounds": minds.guards.on_bounds, "guards": minds.guarded(f64::INFINITY)});
+    Map::from_iter([("worse_by".to_string(), told(found.iter().map(|&(b, ends, _)| json!([name(b), ends.0, ends.1])).collect())), ("values".to_string(), values)])
+}
+
+/// What each action loses at least and at most against the best one, if one of them returns more than each by something between these two numbers: the largest
+/// difference between it and another one, or 0. That one may lose something itself.
+pub(super) fn losses(by: &[(f64, f64)]) -> Vec<(f64, f64)> {
+    let behind = |a: usize, less: &dyn Fn(usize) -> f64| (0..by.len()).filter(|&b| b != a).map(less).fold(0.0, max);
+    let most = |a: usize, b: usize| if by[a].1 == by[b].0 { 0.0 } else { (by[a].1 - by[b].0).next_up() };
+    (0..by.len()).map(|a| (behind(a, &|b| (by[a].0 - by[b].1).next_down()), behind(a, &|b| most(a, b)))).collect()
+}
+
+/// The least and the most that x / p can be, for x between two numbers and p between two that are above 0. None if there is no bound.
+pub(super) fn divided((low, high): (f64, f64), (least, most): (f64, f64)) -> Option<(f64, f64)> {
+    let ends = ((low / if low < 0.0 { least } else { most }).next_down(), (high / if high < 0.0 { most } else { least }).next_up());
+    (least > 0.0 && least <= most && low <= high && ends.0.is_finite() && ends.1.is_finite()).then_some(ends)
+}
+
+/// Where a search gives up (`--limit`).
+fn capped(args: &Args) -> Result<Cap, String> {
+    args.get("limit").map_or(Ok(Cap::NONE), |limit| Ok(Cap { products: limit.parse().map_err(|_| format!("bad --limit {limit}"))?, ..Cap::NONE }))
+}
+
+/// Single models take the place of a density as its cells do, each with a certificate, and there is none without `Config::at_once`. Where there are no aims
+/// nothing has a certificate, and the row says so (`Guards::on_bounds`).
+fn certified(problem: &Problem, args: &Args, points: Option<Points>) -> Result<(), String> {
+    let models = points.is_some_and(|points| !matches!(points, Points::Noise));
+    if models && aims_of(&*problem.physics).is_some() && !asked(args).at_once { Err("single models have no certificate without --at-once (--points, --grid, --mean)".into()) } else { Ok(()) }
 }
 
 /// One decision and its counts.
-fn row(problem: &Problem, args: &Args, draw: usize) -> Result<Map<String, J>, String> {
+pub(super) fn row(problem: &Problem, args: &Args, draw: usize) -> Result<Map<String, J>, String> {
     let points = points_of(args, draw);
+    certified(problem, args, points)?;
     let mut minds = Minds::new(&problem.physics, problem.horizon, GAMMA, asked(args));
-    if let Some(limit) = args.get("limit") {
-        minds.cap = Cap { products: limit.parse().map_err(|_| format!("bad --limit {limit}"))?, ..Cap::NONE };
-    }
+    minds.cap = capped(args)?;
     let mut out = Map::new();
-    let leader = if args.has("joined") { whole::decision(&mut minds, problem, args, points, &mut out)? } else { searched(&mut minds, problem, args, points, &mut out)? };
-    let (action, n) = (|a: usize| problem.physics.action_name(0, a), minds.side[0].n);
+    let leader: Option<usize> = if args.has("joined") { whole::decision(&mut minds, problem, args, points, &mut out)? } else { searched(&mut minds, problem, args, points, &mut out)? };
     out.insert("solved".into(), J::from(minds.floor[1].solved() as u64 + minds.cells[1].fronts.solved));
     let cells = |done: bool| minds.items.iter().filter(|x| matches!(x.kind, Kind::Cell(_)) && x.parts.is_none() && x.done == done).count();
     out.insert("cells_closed".into(), J::from(cells(true)));
@@ -551,15 +670,8 @@ fn row(problem: &Problem, args: &Args, draw: usize) -> Result<Map<String, J>, St
         out.insert("map".into(), J::from(maps));
     }
     if args.has("values") {
-        // How much worse the other actions are, from a search of its own that rules none out: the smallest and the largest difference.
-        let mut minds = Minds::new(&problem.physics, problem.horizon, GAMMA, Config { all: true, settle_first: false, ..asked(args) });
-        let mut tree = begin(&mut minds, problem, points).map_err(|e| e.to_string())?;
-        let mut worse = Vec::new();
-        for b in (0..n).filter(|&b| b != leader) {
-            let (least, most) = minds.difference(&mut tree, leader, b, args.float("width", 1e-4)).map_err(|e| e.to_string())?;
-            worse.push(json!([action(b), least, most]));
-        }
-        out.insert("worse_by".into(), J::from(worse));
+        // Without a proven action there is nothing to compare the others with.
+        out.extend(leader.map_or_else(|| Map::from_iter([("worse_by".to_string(), J::Null)]), |leader| worse(problem, args, points, leader, minds.cap)));
     }
     Ok(out)
 }

@@ -29,14 +29,20 @@
 //! rounding at another, may still be best near the second one. So a sliver around it is cut off, which stays open.
 
 use std::cell::{Ref, RefCell};
+use std::collections::BTreeSet;
 use std::rc::Rc;
 
 use rustc_hash::FxHashMap;
 
+mod certificate;
+pub(super) mod exact;
 mod fronts;
+mod regions;
 
 use super::floor::normalized;
+use exact::Exact;
 use fronts::{Front, Fronts};
+use regions::Ledger;
 use super::{bits, quantized, undecided, Item, Kind, Minds, Verdict, SAME};
 use crate::belief::Error;
 use crate::num::{argmax, argmin, max, min};
@@ -96,6 +102,8 @@ pub struct Simplex {
     pub volume: f64,
     /// The first actions that may be best somewhere inside.
     pub possible: u32,
+    /// Those that a certificate leaves (`certificate.rs`): `possible` is a proposal until it is this set.
+    pub sure: u32,
     /// The corner with the most room between upper values and plans; None if there is no room at any.
     ask: Option<usize>,
     /// When it was looked at last (`Cells::now`).
@@ -105,12 +113,17 @@ pub struct Simplex {
 struct Cell {
     simplices: Vec<Simplex>,
     given: Given,
+    /// What `given` is in whole numbers (`certificate.rs`), and what the cell was made from, if it is no part of another one (`regions.rs`).
+    exact: Option<u32>,
+    made: Option<Rc<Made>>,
     chart: usize,
     /// When it was judged (`Cells::now`), and the tiles in which its corners lay then.
     judged: u64,
     tiles: Vec<usize>,
-    /// Not to be worked on: all simplices are too small to be cut, or rounding alone keeps it open.
+    /// Not to be worked on: all simplices are too small to be cut, or rounding alone keeps it open, or a certificate that is not given.
     small: bool,
+    /// How often it is the part of a part.
+    deep: usize,
 }
 
 /// A part of the beliefs between given ones: a simplex of a chart.
@@ -185,7 +198,13 @@ pub struct Cells {
     now: u64,
     after: FxHashMap<(u32, usize), After>,
     /// Items by the numbers that make them.
-    index: FxHashMap<Box<[u64]>, Vec<(Vec<f64>, u32)>>,
+    index: FxHashMap<Box<[u64]>, Vec<Rc<Made>>>,
+    /// With the first question for it: the problem in whole numbers.
+    pub exact: Option<Box<Exact>>,
+    /// What the present judgment has done so far.
+    ledger: Ledger,
+    /// The beliefs of single models that stand for all models of a cell.
+    merged: BTreeSet<u32>,
     /// The items that stand for many others where one step is left, by the state of the open ones and the possible actions (`tree/last.rs`).
     pub sets: FxHashMap<(Option<u32>, u32), u32>,
     /// With `Config::at_once`: what was worked out for all weights, and by chart its front and when it was made (`now`).
@@ -194,6 +213,24 @@ pub struct Cells {
     /// Cells that were closed, and simplices that were cut.
     pub closed: u64,
     pub cuts: u64,
+}
+
+/// What a cell was made from: the likelihoods of the given beliefs and the places of its corners, the volumes of its simplices, its belief in whole numbers.
+struct Made {
+    given: Given,
+    numbers: Vec<f64>,
+    volumes: Vec<f64>,
+    exact: Option<u32>,
+    item: u32,
+}
+
+/// What becomes of a simplex.
+#[derive(Clone, Copy, PartialEq)]
+enum Mark {
+    Open,
+    Closed,
+    /// The certificate for what the doubles say about it is not given. It stays open as it was, and nobody works on it any more.
+    Refused,
 }
 
 /// What a simplex needs next.
@@ -468,20 +505,23 @@ impl Minds {
 }
 
 impl Minds {
-    /// The item of all models in these simplices: one model if they all believe the same, else a cell, cut as far as it goes for free.
-    pub fn region(&mut self, agent: usize, given: Given, simplices: Vec<(Vec<Place>, f64)>) -> Result<u32, Error> {
+    /// The item of all models in these simplices: one model if they all believe the same, else a cell, cut as far as it goes for free. `whole`: what they
+    /// believe in whole numbers.
+    pub fn region(&mut self, agent: usize, given: Given, whole: Option<u32>, simplices: Vec<(Vec<Place>, f64)>) -> Result<u32, Error> {
         let mut live = given.iter().filter(|g| g.1 > 0.0).map(|g| g.0);
         let first = live.next().expect("a history that some model of the cell allows");
-        if live.all(|b| b == first) {
+        if live.all(|b| b == first) && self.one_model(agent, first, whole) {
             return Ok(self.point_item_at(agent, first));
         }
         let exact: Vec<f64> = given.iter().map(|g| g.1).chain(simplices.iter().flat_map(|x| x.0.iter().flat_map(|c| c.iter().copied()))).collect();
         self.counts.equal[1] += exact.len() as u64;
         let key: Box<[u64]> = given.iter().map(|g| g.0 as u64).chain(exact.iter().map(|&x| quantized(x))).collect();
-        if let Some(found) = self.cells[agent].index.get(&key)
-            && let Some(at) = found.iter().find(|x| x.0.iter().zip(&exact).map(|(x, y)| (x - y).abs()).sum::<f64>() <= SAME)
-        {
-            return Ok(at.1);
+        let mut new = Made { given: given.clone(), volumes: simplices.iter().map(|x| x.1).collect(), numbers: exact, exact: whole, item: 0 };
+        if let Some(found) = self.cells[agent].index.get(&key) {
+            let same = |x: &&Rc<Made>| x.numbers.iter().zip(&new.numbers).map(|(x, y)| (x - y).abs()).sum::<f64>() <= SAME && self.guards.region(x, &new);
+            if let Some(at) = found.iter().find(same) {
+                return Ok(at.item);
+            }
         }
         let (possible, chart) = ((1 << self.side[agent].n) - 1, self.chart(agent, &given));
         if self.config.at_once && self.config.settle_first && !self.cells[agent].fronted.contains_key(&chart) {
@@ -489,13 +529,16 @@ impl Minds {
         }
         // Simplices with a common corner share what is known there.
         let mut made: FxHashMap<*const f64, Rc<Corner>> = FxHashMap::default();
-        let whole = |(places, volume): (Vec<Place>, f64)| {
+        let simplex = |(places, volume): (Vec<Place>, f64)| {
             let corners = places.iter().map(|place| made.entry(place.as_ptr()).or_insert_with(|| self.corner(agent, &given, place.clone())).clone()).collect();
-            Simplex { corners, volume, possible, ask: None, seen: 0 }
+            Simplex { corners, volume, possible, sure: possible, ask: None, seen: 0 }
         };
-        let simplices: Vec<Simplex> = simplices.into_iter().map(whole).collect();
-        let item = self.cell_item(agent, simplices, given, chart, Verdict { possible, certain: 0 });
-        self.cells[agent].index.entry(key).or_default().push((exact, item));
+        let simplices: Vec<Simplex> = simplices.into_iter().map(simplex).collect();
+        let item = self.cell_item(agent, simplices, (given, whole), chart, Verdict { possible, certain: 0 });
+        new.item = item;
+        let new = Rc::new(new);
+        self.holds(agent, new.clone());
+        self.cells[agent].index.entry(key).or_default().push(new);
         self.judge(item, false);
         Ok(item)
     }
@@ -512,11 +555,11 @@ impl Minds {
         Rc::new(Corner { place, weight, spot: RefCell::new(Spot { position, tile: 0, parts, slip, seen: 0, up, best: 0, reach: f64::NEG_INFINITY, values: Vec::new() }) })
     }
 
-    fn cell_item(&mut self, agent: usize, simplices: Vec<Simplex>, given: Given, chart: usize, v: Verdict) -> u32 {
+    fn cell_item(&mut self, agent: usize, simplices: Vec<Simplex>, (given, exact): (Given, Option<u32>), chart: usize, v: Verdict) -> u32 {
         let (tiles, small) = (self.tiles_of(agent, chart, &simplices), self.all_small(&simplices));
         let cells = &mut self.cells[agent];
         let (id, item, done) = (cells.cells.len() as u32, self.items.len() as u32, v.possible == v.certain);
-        cells.cells.push(Cell { simplices, given, chart, judged: cells.now, tiles, small });
+        cells.cells.push(Cell { simplices, given, exact, made: None, chart, judged: cells.now, tiles, small, deep: 0 });
         cells.closed += done as u64;
         let certain = if self.config.proven { v.certain } else { 0 };
         self.items.push(Item { agent, level: 1, possible: v.possible, certain, done, version: 0, worked: false, after: None, parts: None, kind: Kind::Cell(id), next: FxHashMap::default() });
@@ -594,12 +637,14 @@ impl Minds {
         let corner = match simplices[widest].ask {
             Some(k) => simplices[widest].corners[k].clone(),
             None => {
+                let had = simplices.clone();
                 let whole = simplices.swap_remove(widest);
                 let middle: Vec<f64> = whole.corners.iter().map(|c| (c.weight > 0.0) as u8 as f64).collect();
                 let (corner, pieces) = self.cut(agent, id, &whole, &middle);
                 let cell = &mut self.cells[agent].cells[id];
                 cell.simplices.extend(pieces);
                 cell.judged = 0;
+                self.recut(agent, id, had);
                 corner
             }
         };
@@ -661,19 +706,21 @@ impl Minds {
         assert!(!todo.is_empty(), "This cell has been cut before");
         let whole: f64 = todo.iter().map(|s| s.volume).sum();
         self.counts.added[1] += todo.len() as u64;
-        let mut found: Vec<(bool, Simplex)> = Vec::new();
+        self.cells[agent].ledger.had = todo.clone();
+        let mut found: Vec<(Mark, Simplex)> = Vec::new();
         todo.into_iter().for_each(|simplex| self.sort_out(agent, id, simplex, latest, &mut found));
-        let mut groups: Vec<(bool, u32, Vec<Simplex>)> = Vec::new();
-        for (closed, simplex) in found {
-            match groups.iter_mut().find(|x| (x.0, x.1) == (closed, simplex.possible)) {
+        let mut groups: Vec<(Mark, u32, Vec<Simplex>)> = Vec::new();
+        for (mark, simplex) in found {
+            match groups.iter_mut().find(|x| (x.0, x.1) == (mark, simplex.possible)) {
                 Some(group) => group.2.push(simplex),
-                None => groups.push((closed, simplex.possible, vec![simplex])),
+                None => groups.push((mark, simplex.possible, vec![simplex])),
             }
         }
         let chart = self.cells[agent].cells[id].chart;
         if groups.len() == 1 {
-            let (done, possible, simplices) = groups.pop().unwrap();
-            let (tiles, small) = (self.tiles_of(agent, chart, &simplices), self.cells[agent].cells[id].small || self.all_small(&simplices));
+            let (mark, possible, simplices) = groups.pop().unwrap();
+            let done = mark == Mark::Closed;
+            let (tiles, small) = (self.tiles_of(agent, chart, &simplices), self.cells[agent].cells[id].small || mark == Mark::Refused || self.all_small(&simplices));
             self.cells[agent].closed += done as u64;
             let now = self.cells[agent].now;
             let cell = &mut self.cells[agent].cells[id];
@@ -685,29 +732,38 @@ impl Minds {
                 self.changes.push(x);
             }
             (cell.simplices, cell.judged, cell.tiles, cell.small) = (simplices, now, tiles, small);
-            return;
+            return self.balance(x);
         }
-        let given = self.cells[agent].cells[id].given.clone();
+        let given = (self.cells[agent].cells[id].given.clone(), self.cells[agent].cells[id].exact);
+        let deep = self.cells[agent].cells[id].deep + 1;
+        self.guards.nested = self.guards.nested.max(deep);
         // Their volumes are added up, by part, and each sum is divided by the whole.
         self.counts.scaled[1] += groups.iter().map(|x| x.2.len() + 1).sum::<usize>() as u64;
-        let part = |(done, possible, simplices): (bool, u32, Vec<Simplex>)| {
+        let part = |(mark, possible, simplices): (Mark, u32, Vec<Simplex>)| {
             let share = simplices.iter().map(|s| s.volume).sum::<f64>() / whole;
-            (self.cell_item(agent, simplices, given.clone(), chart, Verdict { possible, certain: if done { possible } else { 0 } }), share)
+            let item = self.cell_item(agent, simplices, given.clone(), chart, Verdict { possible, certain: if mark == Mark::Closed { possible } else { 0 } });
+            let cell = self.cells[agent].cells.last_mut().unwrap();
+            (cell.deep, cell.small) = (deep, cell.small || mark == Mark::Refused);
+            (item, share)
         };
         let parts = groups.into_iter().map(part).collect();
         let item = &mut self.items[x as usize];
         item.parts = Some(parts);
         item.version += 1;
         self.changes.push(x);
+        self.balance(x);
     }
 
     /// The parts of a simplex, and whether they are closed: it is cut as far as it goes for free. Where all parts of a cut are closed with the same
     /// actions, they are one simplex again. (Parts that are all closed at once do have the same actions, but for rounding: they share the new
     /// corner, and an action that is out in one of them is worse there than one that is best in another.)
-    fn sort_out(&mut self, agent: usize, cell: usize, mut x: Simplex, latest: bool, found: &mut Vec<(bool, Simplex)>) {
+    fn sort_out(&mut self, agent: usize, cell: usize, mut x: Simplex, latest: bool, found: &mut Vec<(Mark, Simplex)>) {
         let at = match self.look_inside(agent, cell, &mut x, latest) {
             Next::Cut(at) => at,
-            next => return found.push((matches!(next, Next::Closed), x)),
+            next => {
+                let mark = self.certify(agent, cell, &mut x, matches!(next, Next::Closed));
+                return found.push((mark, x));
+            }
         };
         self.cells[agent].cuts += 1;
         let from = found.len();
@@ -715,9 +771,9 @@ impl Minds {
             self.sort_out(agent, cell, piece, latest, found);
         }
         let possible = found[from].1.possible;
-        if found[from..].iter().all(|(closed, y)| *closed && y.possible == possible) {
+        if found[from..].iter().all(|(mark, y)| *mark == Mark::Closed && y.possible == possible) {
             found.truncate(from);
-            found.push((true, Simplex { possible, ..x }));
+            found.push((Mark::Closed, Simplex { possible, sure: possible, ..x }));
         }
     }
 
@@ -845,7 +901,10 @@ impl Minds {
             piece
         };
         self.counts.asked[1] += pieces.len() as u64;
-        (corner.clone(), pieces.into_iter().map(piece).collect())
+        let pieces: Vec<Simplex> = pieces.into_iter().map(piece).collect();
+        self.guards.cut(x, &corner, &pieces);
+        self.cells[agent].ledger.cuts.push_back((x.clone(), pieces.clone()));
+        (corner.clone(), pieces)
     }
 
     /// What is known at a corner of a cell comes up to date with its tile.
@@ -1157,9 +1216,9 @@ impl Minds {
     /// What a closed cell becomes after its action, by its own observation.
     pub fn cells_after(&mut self, x: u32, action: usize) -> Result<Vec<(u32, u32)>, Error> {
         let (agent, id) = self.cell_of(x);
-        let Cell { simplices, given, .. } = &self.cells[agent].cells[id];
+        let Cell { simplices, given, exact, .. } = &self.cells[agent].cells[id];
         let simplices: Vec<(Vec<Place>, f64)> = simplices.iter().map(|x| (x.corners.iter().map(|c| c.place.clone()).collect(), x.volume)).collect();
-        let given = given.clone();
+        let (given, exact) = (given.clone(), *exact);
         let after: Vec<Option<After>> = if self.config.at_once {
             self.after_with_aims(agent, &given, action)
         } else {
@@ -1175,7 +1234,8 @@ impl Minds {
                 let top = next.iter().fold(0.0, |m, g| max(m, g.1));
                 // The part of each given belief times the probability of the observation there, divided by the largest.
                 (self.counts.asked[1], self.counts.scaled[1]) = (self.counts.asked[1] + next.len() as u64, self.counts.scaled[1] + next.len() as u64);
-                Ok((o, self.region(agent, next.into_iter().map(|g| (g.0, g.1 / top)).collect(), simplices.clone())?))
+                let whole = self.exact_after(agent, exact, action, o);
+                Ok((o, self.region(agent, next.into_iter().map(|g| (g.0, g.1 / top)).collect(), whole, simplices.clone())?))
             })
             .collect()
     }

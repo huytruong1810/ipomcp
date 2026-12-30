@@ -554,3 +554,17 @@ fn work_is_as_it_was() {
     ];
     assert_eq!(found, right, "the work has changed");
 }
+
+/// Beliefs that are the same up to rounding need not go in pairs: two of one list can be like the same one of the other list, and then something else is left there.
+#[test]
+fn beliefs_go_in_pairs() {
+    let (one, near, other) = ([(0u32, 0.25), (1, 0.75)], [(0, 0.25), (1, 0.75 * (1.0 + 2.0 * f64::EPSILON))], [(0, 0.5), (1, 0.5)]);
+    let asked = |x: [[(u32, f64); 2]; 2], y: [[(u32, f64); 2]; 2]| {
+        let (x, y, mut pairs) = (x.concat(), y.concat(), Pairs::default());
+        let of = |shared| Beliefs { alone: &[], shared, ends: &[2, 4] };
+        (of(&x).same(of(&y), &mut More::default()), of(&x).one_for_each(of(&y), &mut pairs), pairs.asked, pairs.refused)
+    };
+    assert_eq!(asked([one, near], [one, other]), (true, false, 1, 1));
+    assert_eq!(asked([one, other], [other, near]), (true, true, 1, 0));
+    assert_eq!(asked([one, near], [near, one]), (true, true, 1, 0));
+}

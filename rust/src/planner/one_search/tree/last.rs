@@ -138,6 +138,7 @@ impl Minds {
             let x = if done { self.stand_in(1 - t.agent, None, possible) } else { x };
             found.entry(x).or_default().extend(mass);
         }
+        self.guards.adds(found.values().map(Vec::len).max().unwrap_or(0));
         Ok(found.into_iter().map(|(x, mass)| (x, merged(mass, Vec::new(), &mut self.counts.added[t.level]))).collect())
     }
 
@@ -154,6 +155,7 @@ impl Minds {
         let mut read = 0;
         for (x, mass) in self.by_actions(t, mass)? {
             let small = self.too_small(x);
+            self.guards.comes(1 + mass.len());
             let item = &self.items[x as usize];
             let &[(s, w)] = &mass[..] else {
                 self.arrive(t, n, x, mass)?;

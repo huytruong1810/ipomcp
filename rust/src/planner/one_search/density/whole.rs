@@ -6,10 +6,12 @@
 //!   likely as the others. A game goes on until the domain ends it or until so many moves are made. The file holds the moves before the last
 //!   decision, whether the domain ended the game, and the best actions of i at every step (`perhaps_best`: the question was given up).
 //! - `ipomcp density FILE.json --game [options of a decision]` decides them again: the counts after every decision include all before it. With
-//!   `--ties` also all best actions against the models that are kept (`--mean`, `--grid N`, `--points N`, `--noise`), from a search of its own. If none of
-//!   these models can explain what was seen, the row ends there (`impossible`).
+//!   `--ties` also all best actions against the models that are kept (`--mean`, `--grid N`, `--points N`, `--noise`), from searches of their own that share one
+//!   store and the limit of the row; where they end without an answer there is no `best`, and `ties_end` says why. If none of these models can explain what
+//!   was seen, the row ends there (`impossible`).
 
 use super::*;
+use crate::planner::one_search::guards::TOO_MUCH;
 use crate::planner::one_search::joined::{Opening, KINDS};
 
 /// Actions whose difference is not told from 0 up to this part of the largest return are equally good.
@@ -48,7 +50,8 @@ fn as_good(problem: &Problem, x: usize, t: &Tree, base: &Config) -> Result<(Vec<
 fn against(minds: &mut Minds, problem: &Problem, points: Points) -> Result<Vec<usize>, Error> {
     let mut tree = begin(minds, problem, Some(points))?;
     while !minds.step(&mut tree, false, true, None)? {}
-    Ok(bits(tree.verdict.certain).collect())
+    minds.charged(problem.history.len())?;
+    if minds.beyond() > 0.0 { Err(Error::Unsupported(TOO_MUCH.into())) } else { Ok(bits(tree.verdict.certain).collect()) }
 }
 
 /// A game of at most so many moves, by the numbers that `rng` draws. How the searches work (`base`) changes nothing in it. It is given up when they
@@ -67,7 +70,7 @@ pub fn played(problem: &mut Problem, most: usize, rng: &mut PyRandom, base: &Con
     loop {
         let mut tree = begin(&mut own, problem, None)?;
         tree.fall = Some(Fall::new(4.0, false));
-        let (leader, _, end) = decide(&mut own, &mut tree, |_, _| {});
+        let (leader, _, end) = decide(&mut own, &mut tree, &states_at_first(problem), |_, _| {});
         end?;
         let mine = as_good(problem, leader, &tree, base)?;
         let a = mine.0[rng.choice(mine.0.len())];
@@ -142,53 +145,62 @@ pub fn shape_of(args: &Args) -> J {
 }
 
 /// What only the search with joined models has to tell: what the action of the last comparison can lose, by how much at least it is better than those that were
-/// left, where agent i's own work went, and how much of its belief is open.
+/// left, where agent i's own work went, and how much of its belief is open; and what the guards let pass and refused.
 fn tell(search: &Joined, minds: &Minds, name: impl Fn(usize) -> String) -> Map<String, J> {
     let (now, past) = search.open_parts(minds);
     let (least, most) = search.last.2;
     let margins: Vec<J> = search.last.1.iter().map(|&(y, m)| json!([name(y), m / if m < 0.0 { least } else { most }])).collect();
     let own: Map<String, J> = KINDS.iter().zip(search.spent).map(|(k, v)| (k.to_string(), J::from(v))).collect();
     let told = json!({"loss": search.loss, "margins": margins, "own": own, "rounds": search.rounds, "layouts": search.layouts, "histories": search.histories(),
-                      "open_now": now / most, "open_in_the_past": past / most});
+                      "open_now": now / most, "open_in_the_past": past / most, "guards": minds.guarded(search.proven)});
     told.as_object().unwrap().clone()
 }
 
-/// One decision of the search with joined models, by agent i that has decided nothing before: `density FILE --joined`. The returned action.
-pub fn decision(minds: &mut Minds, problem: &Problem, args: &Args, points: Option<Points>, out: &mut Map<String, J>) -> Result<usize, String> {
+/// One decision of the search with joined models, by agent i that has decided nothing before: `density FILE --joined`. The returned action if it is proven.
+pub fn decision(minds: &mut Minds, problem: &Problem, args: &Args, points: Option<Points>, out: &mut Map<String, J>) -> Result<Option<usize>, String> {
     if problem.unknown > 0.0 {
         return Err("--joined has no place for an agent of which nothing is known (--unknown)".into());
     }
     let (rule, shape) = joining(args)?;
     let mut search = begin_joined(minds, problem, points, rule, shape).map_err(|e| e.to_string())?;
     let moved = problem.history.iter().try_for_each(|&(a, o)| search.step(minds, a, o));
-    let end = moved.and_then(|_| search.decide(minds, LOSS)).map_or_else(|e| e.to_string(), |_| "decision".into());
+    let end = moved.and_then(|_| search.decide(minds, LOSS));
+    let proven = end.is_ok() && search.loss <= LOSS;
     let name = |a: usize| problem.physics.action_name(0, a).to_string();
     let margin = search.last.1.iter().map(|x| x.1).fold(f64::INFINITY, crate::num::min) / search.last.2.1;
     out.extend(tell(&search, minds, name));
-    out.insert("proven".into(), J::from(search.loss <= LOSS));
-    out.insert("end".into(), J::from(end));
+    out.insert("proven".into(), J::from(proven));
+    out.insert("end".into(), J::from(end.map_or_else(|e| e.to_string(), |_| "decision".into())));
     out.insert("returned_action".into(), J::from(name(search.last.0)));
     out.insert("possible_actions".into(), J::from(bits(search.possible()).map(name).collect::<Vec<_>>()));
     out.insert("margin".into(), J::from(margin));
-    Ok(search.last.0)
+    if !proven {
+        // What a search says that did not end by its own test is no result.
+        for name in ["returned_action", "possible_actions", "margin", "margins", "loss"] {
+            out.insert(name.into(), J::Null);
+        }
+    }
+    Ok(proven.then_some(search.last.0))
 }
 
-/// `density FILE --game`: the whole game with one store.
+/// `density FILE --game`: the whole game with one store. If a decision fails the row has the `error`, and `until_then` the decisions before it, all that was
+/// counted up to the end, whether it was the `limit` that ended it, and what the guards found.
 pub fn row(problem: Problem, args: &Args, points: Option<Points>) -> Result<Map<String, J>, String> {
+    certified(&problem, args, points)?;
     let physics = problem.physics.clone();
     let mut minds = Minds::new(&physics, problem.horizon, GAMMA, asked(args));
-    if let Some(limit) = args.get("limit") {
-        minds.cap = Cap { products: limit.parse().map_err(|_| format!("bad --limit {limit}"))?, ..Cap::NONE };
-    }
     let mut sets = Minds::new(&physics, problem.horizon, GAMMA, Config { settle_first: false, ..asked(args) });
+    (minds.cap, sets.cap) = (capped(args)?, capped(args)?);
     let mut joined = None;
     if args.has("joined") {
         let (rule, shape) = joining(args)?;
         joined = Some(begin_joined(&mut minds, &problem, points, rule, shape).map_err(|e| e.to_string())?);
     }
     let (history, mut now, mut game) = (problem.history.clone(), problem, Vec::new());
+    let start = states_at_first(&now);
     for steps in 0..=history.len() {
         now.history = history[..steps].to_vec();
+        let mut sure = f64::INFINITY;
         let (leader, loss, end) = if let Some(search) = &mut joined {
             // Agent i's belief goes on with every move; the older search works it out again from the start.
             let moved = now.history.last().map_or(Ok(()), |&(a, o)| search.step(&mut minds, a, o));
@@ -197,30 +209,46 @@ pub fn row(problem: Problem, args: &Args, points: Option<Points>) -> Result<Map<
                 Err(e) => (0, f64::INFINITY, Err(e)),
             }
         } else {
-            let mut tree = begin(&mut minds, &now, points).map_err(|e| e.to_string())?;
-            tree.fall = args.get("threshold").map(|_| Fall::new(args.float("threshold", 0.0), args.has("every")));
-            decide(&mut minds, &mut tree, |_, _| {})
+            match begin(&mut minds, &now, points) {
+                Ok(mut tree) => {
+                    tree.fall = args.get("threshold").map(|_| Fall::new(args.float("threshold", 0.0), args.has("every")));
+                    let found = decide(&mut minds, &mut tree, &start, |_, _| {});
+                    sure = if found.2.is_ok() { tree.loss } else { sure };
+                    found
+                }
+                Err(e) => (0, f64::INFINITY, Err(e)),
+            }
         };
         let impossible = matches!(&end, Err(Error::Unsupported(why)) if why == IMPOSSIBLE);
-        if !impossible {
-            end.map_err(|e| format!("after {steps} steps: {e}"))?;
-        }
+        let proven = end.is_ok() && loss <= LOSS;
         let (c, tables) = (&minds.counts, minds.table_counts());
+        let everything = c.all() + tables.iter().sum::<u64>();
+        if let Some(e) = end.err().filter(|_| !impossible) {
+            let until = json!({"game": game, "everything": everything, "limit": matches!(e, Error::Budget(_)), "guards": minds.guarded(f64::INFINITY)});
+            return Ok(Map::from_iter([("error".to_string(), J::from(format!("after {steps} steps: {e}"))), ("until_then".to_string(), until)]));
+        }
         let of = |level: usize| [&c.rows, &c.updates, &c.vectors, &c.lookups, &c.plans, &c.asked, &c.reads, &c.scaled, &c.equal, &c.added].iter().map(|x| x[level]).sum::<u64>();
-        let mut step = json!({"returned_action": physics.action_name(0, leader), "proven": loss <= LOSS, "solved": minds.floor[1].solved() as u64 + minds.cells[1].fronts.solved,
-                              "everything": c.all() + tables.iter().sum::<u64>(), "scaled": c.scaled.iter().sum::<u64>(), "equal": c.equal.iter().sum::<u64>(),
+        let mut step = json!({"returned_action": physics.action_name(0, leader), "proven": proven, "solved": minds.floor[1].solved() as u64 + minds.cells[1].fronts.solved,
+                              "everything": everything, "scaled": c.scaled.iter().sum::<u64>(), "equal": c.equal.iter().sum::<u64>(),
                               "levels": (1..5).map(of).collect::<Vec<u64>>(), "tables": tables.to_vec()});
         if let Some(search) = &joined {
             step.as_object_mut().unwrap().extend(tell(search, &minds, |y| physics.action_name(0, y).to_string()));
+        } else {
+            step["guards"] = minds.guarded(sure);
+        }
+        if !proven {
+            step["returned_action"] = J::Null;
         }
         if impossible {
-            step["returned_action"] = J::Null;
             step["impossible"] = J::from(true);
             game.push(step);
             break;
         }
         if let Some(points) = points.filter(|_| args.has("ties")) {
-            step["best"] = named(&*physics, &against(&mut sets, &now, points).map_err(|e| e.to_string())?);
+            match against(&mut sets, &now, points) {
+                Ok(best) => step["best"] = named(&*physics, &best),
+                Err(e) => (step["best"], step["ties_end"]) = (J::Null, J::from(e.to_string())),
+            }
         }
         game.push(step);
     }

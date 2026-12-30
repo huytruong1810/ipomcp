@@ -280,19 +280,32 @@ impl Minds {
             flat.sort_unstable_by_key(|x| (x.0, x.1, x.2));
             // Observations that tell the same at every belief here are one: their probabilities are in proportion.
             let mut groups: Vec<Vec<(usize, u32, f64)>> = Vec::new();
+            // By group: how far off were the rows that joined it.
+            let mut taken: Vec<f64> = Vec::new();
             for one in flat.chunk_by(|x, y| x.0 == y.0) {
                 let one: Vec<(usize, u32, f64)> = one.iter().map(|x| (x.1, x.2, x.3)).collect();
-                let alike = |group: &&mut Vec<(usize, u32, f64)>| {
+                let mut off = 0.0;
+                let alike = |group: &Vec<(usize, u32, f64)>| {
                     let (p, q) = (group[0].2, one[0].2);
-                    group.len() == one.len() && group.iter().zip(&one).all(|(x, y)| (x.0, x.1) == (y.0, y.1) && (x.2 * q - y.2 * p).abs() <= 1e-14)
+                    // A product that is too small for a double says nothing.
+                    let times = |x: f64, y: f64| if x * y >= f64::MIN_POSITIVE || x == 0.0 || y == 0.0 { x * y } else { f64::NAN };
+                    let pairs = group.iter().zip(&one).map(|(x, y)| (times(x.2, q), times(y.2, p)));
+                    group.len() == one.len()
+                        && group.iter().zip(&one).all(|(x, y)| (x.0, x.1) == (y.0, y.1) && (x.2 * q - y.2 * p).abs() <= 1e-14)
+                        && self.guards.signals.close(pairs, || format!("the rows {group:?} and {one:?} (place, next place, probability) after action {a}")).map(|part| off = part).is_some()
                 };
                 work += one.len() as u64;
-                match groups.iter_mut().find(alike) {
-                    Some(group) => {
+                match groups.iter().position(alike) {
+                    Some(k) => {
                         self.counts.added[MADE] += one.len() as u64;
-                        group.iter_mut().zip(&one).for_each(|(x, y)| x.2 += y.2);
+                        groups[k].iter_mut().zip(&one).for_each(|(x, y)| x.2 += y.2);
+                        taken[k] += off;
+                        self.guards.signals_taken = max(self.guards.signals_taken, taken[k]);
                     }
-                    None => groups.push(one),
+                    None => {
+                        groups.push(one);
+                        taken.push(0.0);
+                    }
                 }
             }
             let mut sums: Vec<Plan> = vec![(a, reward.into())];

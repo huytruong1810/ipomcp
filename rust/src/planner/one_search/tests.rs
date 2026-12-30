@@ -75,7 +75,7 @@ impl Native for Small {
         ("tests", "Small", V::Int(self.seed as i64))
     }
     fn actions(&self, agent: usize) -> &'static [&'static str] {
-        &["a", "b", "c"][..self.actions[agent]]
+        &["a", "b", "c", "d"][..self.actions[agent]]
     }
     fn initial(&self) -> Vec<(u8, f64)> {
         let n = self.states - self.ends as usize;

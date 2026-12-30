@@ -17,8 +17,10 @@
 //! actions that are never needed. The largest and the smallest of a row do not count.
 //! Transitions and observation laws themselves belong to the physics and are not counted.
 //!
-//! Beyond the last step an upper entry is moved up and a lower one down by `PAD` of the largest return, which is more than rounding can move it:
-//! no bound is too tight because the same sum was taken in another order.
+//! Beyond the last step an upper entry is moved up and a lower one down by `PAD` of the largest return, 128 u for u = 2^-53: no bound is too tight because the
+//! same sum was taken in another order. Against the true numbers it may still be: the probabilities of an entry are off by 14 u of themselves, beliefs that are
+//! put together or taken for one another take 36 u and 16 u, next actions that are left out half of the pad and 5 u, products, sums and rewards 13 u. That is 148 u,
+//! so an entry with r steps to go can lack 24 u of the largest return for each of them, and no more. Whoever needs this charges it (`Exact::slack`, `Minds::slips`).
 
 use std::cell::RefCell;
 use std::ops::Range;
@@ -26,13 +28,14 @@ use std::rc::Rc;
 
 use rustc_hash::FxHashMap;
 
+use super::inputs::Inputs;
 use crate::num::{fsum, max, min};
 use crate::physics::{Law, Physics, Trans};
 
 #[cfg(test)]
 pub(super) mod tests;
 
-/// 64 units in the last place, for each step.
+/// 64 units in the last place, for each step (see above).
 const PAD: f64 = 1.0 / (1u64 << 46) as f64;
 
 /// What tables take beside the products.
@@ -41,6 +44,14 @@ pub(super) struct More {
     /// Numbers added up that are no products.
     pub added: u64,
     pub compared: u64,
+}
+
+/// `Beliefs::one_for_each`: how often it was asked, how often there was not one for each, and the numbers that it compared.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Pairs {
+    pub asked: u64,
+    pub refused: u64,
+    pub read: u64,
 }
 
 /// What it counts to add up `n` numbers.
@@ -216,6 +227,10 @@ pub struct Side {
     made: u64,
     more: More,
     paper: Paper,
+    /// For the guards: what was read from the domain, the lists of beliefs that were taken for the same, and the most outcomes that one joint action has.
+    pub inputs: Inputs,
+    pub pairs: Pairs,
+    pub most: u64,
 }
 
 fn slot<T>(table: &mut ByState<T>, k: usize) -> &mut Option<T> {
@@ -282,6 +297,17 @@ impl<'a> Beliefs<'a> {
         self.ends.len() == other.ends.len()
             && same_law(self.alone, other.alone, (1.0, 1.0), more)
             && self.shared().all(|x| other.shared().any(|y| same_law(x, y, (1.0, 1.0), more)))
+    }
+
+    /// For two that are the same by `same`: whether there is one belief for each, so that none stands for two. Counted by itself.
+    fn one_for_each(self, other: Beliefs, pairs: &mut Pairs) -> bool {
+        if self.ends.len() < 2 {
+            return true;
+        }
+        let (mut free, mut read): (Vec<_>, _) = (other.shared().collect(), More::default());
+        let found = self.shared().all(|x| free.iter().position(|y| same_law(x, y, (1.0, 1.0), &mut read)).map(|k| free.swap_remove(k)).is_some());
+        (pairs.asked, pairs.refused, pairs.read) = (pairs.asked + 1, pairs.refused + !found as u64, pairs.read + read.compared);
+        found
     }
 
     /// The best that can be made of them, and the products taken. `value` gives a state's upper bounds by the next own action and the best of them;
@@ -444,8 +470,8 @@ impl Places {
     }
 
     /// The number of these beliefs and of this law among those of the state whose line is being written.
-    fn entry(&mut self, new: &Place, beliefs: Beliefs, law: &[(u32, f64)], more: &mut More) -> (u32, u32) {
-        let known = self.laters[new.laters.start..].iter().position(|x| self.beliefs(x).same(beliefs, more));
+    fn entry(&mut self, new: &Place, beliefs: Beliefs, law: &[(u32, f64)], more: &mut More, pairs: &mut Pairs) -> (u32, u32) {
+        let known = self.laters[new.laters.start..].iter().position(|x| self.beliefs(x).same(beliefs, more) && self.beliefs(x).one_for_each(beliefs, pairs));
         let later = known.unwrap_or_else(|| {
             let (from, end) = (self.pairs.len(), self.ends.len());
             self.pairs.extend(beliefs.alone.iter().chain(beliefs.shared));
@@ -501,11 +527,18 @@ impl Side {
             made: 0,
             more: More::default(),
             paper: Paper::default(),
+            inputs: Inputs::default(),
+            pairs: Pairs::default(),
+            most: 0,
         }
     }
 
     pub fn horizon(&self) -> usize {
         self.pads.len() - 1
+    }
+
+    pub fn physics(&self) -> &Rc<dyn Physics> {
+        &self.physics
     }
 
     /// The products behind all entries made so far.
@@ -552,6 +585,7 @@ impl Side {
             return e.clone();
         }
         let law = self.physics.transition(state, joint);
+        self.inputs.moves(&law, self.agent);
         let reward = fsum(law.iter().map(|t| t.p * t.r[self.agent]));
         let next: Box<[Next]> = law
             .iter()
@@ -561,8 +595,10 @@ impl Side {
             .into_iter()
             .map(|x| Next { to: self.onto(x.to), ..x })
             .collect();
+        next.iter().flat_map(|x| [&x.own, &x.other]).for_each(|law| self.inputs.signals(law));
         let own = 1 + next.iter().map(|x| x.own.len() as u64).sum::<u64>();
         let both = 1 + next.iter().map(|x| (x.own.len() * x.other.len()) as u64).sum::<u64>();
+        self.most = self.most.max(own).max(both);
         let e = Rc::new(Event { reward, next, both, own });
         self.events[state as usize].as_mut().unwrap()[a * others + b] = Some(e.clone());
         e
@@ -597,6 +633,7 @@ impl Side {
         self.paper.laws.clear();
         for b in if known { 0..self.others } else { entry..entry + 1 } {
             let law = self.physics.transition(state, self.joint(a, b));
+            self.inputs.moves(&law, self.agent);
             self.paper.laws.push((b, law));
         }
     }
@@ -609,7 +646,9 @@ impl Side {
             let (joint, share) = (self.joint(a, *b), self.share(known));
             for t in law.iter().filter(|t| t.p > 0.0 && !physics.terminal(t.to)) {
                 let to = self.onto(t.to);
-                rows.extend(physics.observe(t.to, joint, self.agent).iter().map(|&(o, l)| (o, to, share * (t.p * l))));
+                let seen = physics.observe(t.to, joint, self.agent);
+                self.inputs.signals(&seen);
+                rows.extend(seen.iter().map(|&(o, l)| (o, to, share * (t.p * l))));
             }
         }
         (self.paper.rows, self.paper.laws) = (rows, laws);
@@ -640,6 +679,7 @@ impl Side {
         let row = self.rewards[0].add(state);
         for (a, b) in (0..n).flat_map(|a| (0..others).map(move |b| (a, b))) {
             let law = self.physics.transition(state, self.joint(a, b));
+            self.inputs.moves(&law, self.agent);
             self.rewards[0].row_mut(row)[a * others + b] = expected(&law, self.agent);
         }
         row
@@ -682,7 +722,7 @@ impl Side {
                 ends.clear();
             }
             let (places, Paper { alone, shared, ends, to, .. }) = (&mut self.places[known as usize], &self.paper);
-            let entry = places.entry(&new, Beliefs { alone, shared, ends }, to, &mut self.more);
+            let entry = places.entry(&new, Beliefs { alone, shared, ends }, to, &mut self.more, &mut self.pairs);
             places.entries.push(entry);
         }
         let places = &mut self.places[known as usize];

@@ -19,6 +19,7 @@ use super::{bits, in_a_sum, quantized, same, undecided, verdict, Atom, Item, Kin
 use crate::belief::Error;
 use crate::exact::TIE_TOLERANCE;
 use crate::num::{argmax, argmin, max};
+use crate::planner::one_search::guards::{above, apart, below, compound, rescaled, times};
 
 mod alone;
 mod joint;
@@ -87,6 +88,8 @@ pub struct Act {
     pub went: (f64, f64),
     /// The widest open part at one place in the plan that begins here; at the root without the items that wait there.
     wide: Option<(f64, Work)>,
+    /// What was taken for the same among the masses that went on through it, as a part of them.
+    taken: f64,
 }
 
 #[derive(Clone)]
@@ -95,8 +98,8 @@ pub struct Node {
     pub r: usize,
     /// The ways to this history, one for each observation that leads here.
     pub above: Vec<Way>,
-    /// All mass that has come here: its key, its atoms scaled to total 1, and their total.
-    whole: Option<Box<(Key, Vec<Atom>, f64)>>,
+    /// All mass that has come here: its key, its atoms scaled to total 1, their total, and how often these numbers were rounded since the mass came.
+    whole: Option<Box<(Key, Vec<Atom>, f64, usize)>>,
     pub entries: Vec<Entry>,
     /// The entry of an item.
     at: FxHashMap<u32, u32>,
@@ -259,6 +262,10 @@ pub struct Tree {
     pub latest: Vec<f64>,
     pub proven: Vec<f64>,
     audited: Vec<f64>,
+    /// The largest that was worked out afresh less all that could be wrong about it then, but for the parts of the density that have no certificate; and what the
+    /// action that was returned can lose at most, with these too (`density::surely`).
+    pub sure: Vec<f64>,
+    pub loss: f64,
     pub verdict: Verdict,
 }
 
@@ -358,8 +365,12 @@ impl Minds {
             latest: vec![f64::NEG_INFINITY; n * n],
             proven: vec![f64::NEG_INFINITY; n * n],
             audited: vec![f64::NEG_INFINITY; n * n],
+            sure: vec![f64::NEG_INFINITY; n * n],
+            loss: f64::INFINITY,
             verdict: Verdict { possible: (1 << n) - 1, certain: 0 },
         };
+        // Every search adds up its masses from the start.
+        self.guards.came = if agent == 0 { 0 } else { self.guards.came };
         self.new_node(&mut t, self.horizon, Vec::new());
         self.counts.nodes[level] += 1;
         t
@@ -402,6 +413,7 @@ impl Minds {
             self.counts.added[t.level] += (parts.len() * mass.len()) as u64;
             return parts.iter().try_for_each(|&(part, share)| self.arrive(t, n, part, scaled(&mass, share)));
         }
+        self.guards.comes(1 + mass.len());
         let Item { done, version, level, .. } = self.items[item as usize];
         let side = &mut self.side[t.agent];
         let (own, others) = (side.n, side.others);
@@ -538,7 +550,7 @@ impl Minds {
         let own = self.side[t.agent].n;
         // (own observation, item, state, weight)
         let mut flat: Vec<(u32, u32, u32, f64)> = Vec::new();
-        let mut reward = 0.0;
+        let (mut reward, mut paid) = (0.0, 0);
         let mut moved: Vec<usize> = Vec::new();
         let node = &t.nodes[n as usize];
         let ready: Vec<u32> = if self.config.last { node.ready[a].clone() } else { (0..node.entries.len() as u32).collect() };
@@ -559,6 +571,7 @@ impl Minds {
                     let event = self.side[t.agent].event(s, a, b);
                     self.counts.rows[t.level] += if level == 0 { event.own } else { event.both };
                     reward += w * q * event.reward;
+                    paid += 1;
                     self.counts.added[t.level] += (event.reward != 0.0) as u64;
                     for x in event.next.iter() {
                         let x_w = w * q * x.p;
@@ -575,6 +588,8 @@ impl Minds {
             }
             moved.push(e);
         }
+        self.guards.adds(flat.len().max(paid));
+        self.guards.comes(1);
         flat.sort_by_key(|x| (x.0, x.1, x.2));
         for behind in flat.chunk_by(|x, y| (x.0, x.1) == (y.0, y.1)) {
             self.meet(behind[0].1)?;
@@ -624,6 +639,10 @@ impl Minds {
             self.deliver(t, n, a, &observations, arriving)?;
         }
         let node = &mut t.nodes[n as usize];
+        // What was taken for the same this time comes on top of what was before.
+        let new = compound(std::mem::take(&mut self.guards.sign_off), std::mem::take(&mut self.guards.mass_off));
+        node.acts[a].taken = compound(node.acts[a].taken, new);
+        self.guards.masses_taken = max(self.guards.masses_taken, node.acts[a].taken);
         node.acts[a].reward += reward;
         if !std::mem::replace(&mut node.acts[a].opened, true) {
             self.counts.opened[t.level] += 1;
@@ -648,7 +667,11 @@ impl Minds {
             self.counts.scaled[t.level] += (here.len() + there.len()) as u64;
             let total: f64 = there.iter().map(|x| x.2).sum();
             let far: f64 = here.iter().zip(&there).map(|(x, y)| (x.2 - y.2).abs()).sum();
-            if here.len() == there.len() && here.iter().zip(&there).all(|(x, y)| (x.0, x.1) == (y.0, y.1)) && far <= 0.5 * SAME * total {
+            if here.len() == there.len() && here.iter().zip(&there).all(|(x, y)| (x.0, x.1) == (y.0, y.1)) && far <= 0.5 * SAME * total && self.guards.signs.says(true, far / total, String::new) {
+                let (far, total) = (above(here.iter().zip(&there).map(|(x, y)| apart(x.2, y.2))), below(there.iter().map(|x| x.2)));
+                self.guards.sign_off = max(self.guards.sign_off, rescaled(far, total));
+                self.guards.signs.work += 3 * here.len() as u64;
+                self.guards.comes(8);
                 return Some((k, here.iter().zip(&there).map(|(x, y)| x.2 - y.2).sum()));
             }
         }
@@ -680,11 +703,18 @@ impl Minds {
                 atoms.extend(old.iter().flat_map(|&kid| t.nodes[kid as usize].entries.iter()).flat_map(|e| e.mass.iter().map(|&(s, w)| (s, e.item, w))));
             }
             let total: f64 = atoms.iter().map(|x| x.2).sum();
+            // With `Config::last` the list is made from the one before, and else from the masses themselves.
+            let before = old.filter(|_| last).and_then(|kid| t.nodes[kid as usize].whole.as_ref()).map_or(0, |whole| whole.3);
+            let rounded = before + 2 * (atoms.len() + self.guards.nested) + 4;
             let flat = self.gathered(t.level, atoms).0;
             let key: Key = (t.nodes[n as usize].r - 1, flat.iter().map(|&(s, m, w)| (m, s, quantized(w))).collect());
             if let Some(&known) = t.index.get(&key) {
                 let there = t.nodes[known as usize].whole.as_ref().expect("a history in the index");
-                if same(&there.1, &flat) {
+                let off = || there.1.iter().zip(&flat).map(|(x, y)| (x.2 - y.2).abs()).sum::<f64>();
+                if same(&there.1, &flat) && self.guards.masses.says(true, off(), String::new) {
+                    self.guards.mass_off = max(self.guards.mass_off, above(there.1.iter().zip(&flat).map(|(x, y)| apart(x.2, y.2))));
+                    self.guards.masses.work += 2 * flat.len() as u64;
+                    self.guards.comes(2 * (there.3 + rounded) + 8);
                     let there = there.2;
                     for &(o, more) in observations {
                         let kids = &mut t.nodes[n as usize].acts[a].kids;
@@ -716,7 +746,8 @@ impl Minds {
                 let k = place(t, o);
                 t.nodes[n as usize].acts[a].kids[k].2 *= 1.0 + more / total;
             }
-            whole = Some(Box::new((key, flat, total)));
+            self.guards.comes(8);
+            whole = Some(Box::new((key, flat, total, rounded)));
         }
         let kid = match old {
             // The mass comes by some of several ways: these lead to a history of their own from now on.
@@ -1132,6 +1163,7 @@ impl Minds {
             }
             let (possible, mut stays) = (self.items[entry.item as usize].possible, true);
             let mass = std::mem::take(&mut entry.mass);
+            self.guards.adds(mass.len());
             for b in bits(possible & actions) {
                 let mut sum = 0.0;
                 for &(s, w) in &mass {
@@ -1208,9 +1240,12 @@ impl Minds {
     fn prove(&mut self, t: &mut Tree, pairs: &[(usize, usize)]) {
         let n = self.side[t.agent].n;
         let (margins, ends, reach) = self.afresh(t, pairs);
+        // More mass comes later, which is rounded more often: so a margin is charged with what can be wrong about it now.
+        let charge = times(above([self.rounding[t.agent], self.beyond(), self.slips(t.past.steps.len())]), reach.1);
         for (&(x, b), margin) in pairs.iter().zip(margins) {
             t.audited[x * n + b] = t.margin[x * n + b];
             t.proven[x * n + b] = max(t.proven[x * n + b], margin);
+            t.sure[x * n + b] = max(t.sure[x * n + b], (margin - charge).next_down());
         }
         if self.config.all {
             return;
@@ -1279,6 +1314,7 @@ impl Minds {
         let mut went = Vec::new();
         for &n in &order {
             let node = &t.nodes[n as usize];
+            self.guards.adds(node.entries.len() + node.acts.iter().map(|act| act.kids.len()).max().unwrap_or(0) + 2);
             went.clear();
             for act in &node.acts {
                 let mut sum = (act.reward, act.reward);
@@ -1304,6 +1340,7 @@ impl Minds {
         }
         // The root is the last one: `went` is its own.
         let (reach, _) = self.late_afresh(t, None);
+        self.guards.adds(t.nodes[0].entries.len() + t.past.waiting().count() + 2);
         let joint: Vec<Vec<(usize, Vec<f64>)>> =
             (0..own).map(|a| if self.config.joint { self.together(t, 0, a, &|kid| values[kid as usize].1.clone()).0 } else { Vec::new() }).collect();
         let mut margins = Vec::new();
@@ -1327,6 +1364,22 @@ impl Minds {
         self.counts.reads[t.level] += read as u64;
         let root = &values[0];
         (margins, (root.0, largest(&root.1)), reach)
+    }
+
+    /// The margins of own action `x` over `b` and back, and the least and the largest probability of what the agent has seen, worked out from the masses alone.
+    /// What this takes is the work of the guards, and the search goes on as if nobody had asked.
+    pub fn both_ends(&mut self, t: &mut Tree, x: usize, b: usize) -> (f64, f64, (f64, f64)) {
+        let (counts, past) = (self.counts.clone(), t.past.for_another(x, b));
+        if Self::waits(t) {
+            self.weigh(t, x, b);
+        }
+        let (margins, _, reach) = self.afresh(t, &[(x, b), (b, x)]);
+        if let Some(past) = past {
+            t.past = past;
+        }
+        self.guards.rivals.work += self.counts.all() - counts.all();
+        self.counts = counts;
+        (margins[0], margins[1], reach)
     }
 
     /// The bounds of entry `e` under own action `a`, by the item's action, the upper ones from `joint` if they are there.

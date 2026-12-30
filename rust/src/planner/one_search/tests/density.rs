@@ -23,6 +23,9 @@ use super::super::density::{anywhere, begin, begin_joined, config, decide, famil
 use super::super::joined::{Joined, Opening, Rule, Shape};
 use super::*;
 
+mod cases;
+mod exact;
+mod guards;
 mod whole;
 
 /// The horizon-H problem of the other agent, solved exactly at single beliefs.
@@ -377,7 +380,8 @@ fn all_pieces(problem: &Problem) -> Result<(Vec<Pieces>, f64), String> {
 fn whole(minds: &mut Minds, family: &Family) -> Result<u32, String> {
     let (n, k) = (minds.side[1].n, family.corners.len());
     let given: Given = family.corners.iter().map(|b| (minds.floor[1].model(b.clone(), n), 1.0)).collect();
-    minds.region(1, given, vec![((0..k).map(|c| vertex(k, c)).collect(), 1.0)]).map_err(|e| e.to_string())
+    let exact = minds.exact_start(1, &family.corners);
+    minds.region(1, given, exact, vec![((0..k).map(|c| vertex(k, c)).collect(), 1.0)]).map_err(|e| e.to_string())
 }
 
 /// What an agent of which nothing is known may be in truth: 0 acts at random, all others plan with some belief, in a domain with several aims
@@ -425,7 +429,11 @@ fn exact_values(problem: &Problem, pieces: &[Pieces], which: usize) -> Result<(V
     Ok((q.to_vec(), probability))
 }
 
-/// The action that is proven; none if an unknown agent has too much of the belief for a proof.
+/// Searches that ended without a proof after a guard had refused something.
+static REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The action that is proven; none if an unknown agent has too much of the belief for a proof, or if a guard has refused something. Between beliefs that are no aims a guard does not
+/// let several actions pass that are only level up to rounding.
 fn run(
     problem: &Problem,
     points: Option<Points>,
@@ -436,11 +444,15 @@ fn run(
     let mut minds = Minds::new(&problem.physics, problem.horizon, GAMMA, config(settle));
     let mut tree = begin(&mut minds, problem, points).map_err(|e| e.to_string())?;
     tree.fall = fall;
-    let end = decide(&mut minds, &mut tree, look);
+    let end = decide(&mut minds, &mut tree, &super::super::density::states_at_first(problem), look);
     minds.check_corners(1).map_err(|e| format!("settled {settle}: {e}"))?;
     match end {
-        (x, loss, _) if loss <= LOSS => Ok((minds, Some(x))),
+        (x, loss, Ok(())) if loss <= LOSS => Ok((minds, Some(x))),
         (_, loss, Err(_)) if problem.unknown > 0.0 && loss.is_finite() => Ok((minds, None)),
+        (_, _, Err(_)) if minds.refused() > 0 => {
+            REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok((minds, None))
+        }
         (_, loss, Err(e)) => Err(format!("given up at a loss of {loss}: {e}")),
         _ => unreachable!("it ends with a proof or an error"),
     }
@@ -610,6 +622,10 @@ fn examine_joined(problem: &Problem, points: Option<Points>, seed: u64) -> Resul
                 Ok((x, loss)) if loss <= LOSS && best - q[x] <= LOSS * largest + (EPS + 4.0 * left_open) * largest / probability => proven += 1,
                 Ok((x, loss)) => return Err(told(format!("action {x} is returned with a loss of {loss} and loses {}", best - q[x]))),
                 Err(Error::Unsupported(why)) if why == IMPOSSIBLE && *probability < EPS => break,
+                Err(_) if minds.refused() > 0 => {
+                    REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    break;
+                }
                 Err(e) => return Err(told(e.to_string())),
             }
         }
@@ -659,7 +675,8 @@ fn run_lines(lines: &[&str], joined: bool) {
                     Err(text) => wrong.push(format!("{line}, seed {seed}: {text}")),
                 }
             }
-            println!("{line}: {here} problems, models seen in {seen} cells, {rounds} rounds, {proven} proofs, {none} without exact values, {} wrong so far", wrong.len());
+            let refused = REFUSED.swap(0, std::sync::atomic::Ordering::Relaxed);
+            println!("{line}: {here} problems, models seen in {seen} cells, {rounds} rounds, {proven} proofs, {refused} searches without one after a refusal, {none} without exact values, {} wrong so far", wrong.len());
             problems += here - none;
         }
         for text in wrong.iter().take(8) {

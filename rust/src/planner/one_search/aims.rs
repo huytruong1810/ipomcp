@@ -28,6 +28,7 @@ use crate::num::{max, min};
 use crate::physics::{Law, Physics, Tables, Trans};
 use crate::pyval::{s, V};
 
+#[derive(Clone)]
 enum Part {
     Own,
     Gain(f64),
@@ -51,12 +52,17 @@ pub struct Aims {
 
 /// The physics of a problem file: a variant of a domain, or one with several aims.
 pub fn physics(name: &str) -> Result<Rc<dyn Physics>, String> {
-    let mut parts = name.split('+');
-    let domain = parts.next().unwrap();
+    let domain = name.split('+').next().unwrap();
     let inner = match domain.strip_suffix("-exits") {
         Some(domain) => super::exits::physics(domain)?,
         None => super::super::variants::physics(domain)?,
     };
+    over(inner, name)
+}
+
+/// A domain with the aims that stand in the name.
+pub fn over(inner: Rc<dyn Physics>, name: &str) -> Result<Rc<dyn Physics>, String> {
+    let parts = name.split('+').skip(1);
     let aim = |text: &str| text.split(',').map(part).collect::<Result<Vec<Part>, String>>();
     let aims = parts.map(|text| Ok((text.to_string(), aim(text)?))).collect::<Result<Vec<_>, String>>()?;
     if aims.is_empty() {
@@ -244,5 +250,13 @@ impl Physics for Aims {
     }
     fn states_known(&self) -> usize {
         self.inner.states_known() * self.aims.len()
+    }
+    fn again(&self) -> Rc<dyn Physics> {
+        let (name, aims, identity) = (self.name.clone(), self.aims.clone(), self.identity.clone());
+        Rc::new(Aims { inner: self.inner.again(), name, aims, identity, laws: Default::default(), texts: Default::default() })
+    }
+    fn there(&self, state: u32, there: &dyn Physics) -> u32 {
+        let there = there.as_any().downcast_ref::<Aims>().expect("the same laws");
+        there.id(self.inner.there(self.of(state).0, &*there.inner), self.of(state).1)
     }
 }

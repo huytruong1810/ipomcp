@@ -44,6 +44,10 @@ pub trait Physics {
     fn identity(&self) -> &(String, String);
     fn as_any(&self) -> &dyn Any;
     fn states_known(&self) -> usize;
+    /// The same laws in tables of their own: who asks them gives no number to a state or an observation here.
+    fn again(&self) -> Rc<dyn Physics>;
+    /// The number that a state of these tables has in the ones made by `again`.
+    fn there(&self, state: u32, there: &dyn Physics) -> u32;
 }
 
 struct Inner<S> {
@@ -60,7 +64,7 @@ struct Inner<S> {
 }
 
 pub struct Tables<D: Native> {
-    pub native: D,
+    pub native: Rc<D>,
     name: String,
     identity: (String, String),
     joints: usize,
@@ -69,6 +73,10 @@ pub struct Tables<D: Native> {
 
 impl<D: Native> Tables<D> {
     pub fn new(native: D, name: &str) -> Self {
+        Self::around(Rc::new(native), name)
+    }
+
+    fn around(native: Rc<D>, name: &str) -> Self {
         let (module, qual, attrs) = native.identity();
         let identity = |loose: bool| {
             let sep = if loose { ", " } else { "," };
@@ -232,6 +240,12 @@ impl<D: Native + 'static> Physics for Tables<D> {
     }
     fn states_known(&self) -> usize {
         self.inner.borrow().states.len()
+    }
+    fn again(&self) -> Rc<dyn Physics> {
+        Rc::new(Self::around(self.native.clone(), &self.name))
+    }
+    fn there(&self, state: u32, there: &dyn Physics) -> u32 {
+        there.as_any().downcast_ref::<Self>().expect("the same laws").state_id(self.state(state))
     }
 }
 

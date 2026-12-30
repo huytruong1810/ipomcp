@@ -6,6 +6,7 @@ use std::rc::Rc;
 
 use rustc_hash::FxHashMap;
 
+use super::guards::Guard;
 use super::{bits, quantized, undecided, Config, Counts, Order, Side, Verdict, SAME};
 use crate::belief::Error;
 use crate::exact::TIE_TOLERANCE;
@@ -131,12 +132,14 @@ pub struct Floor {
     reuse: bool,
     /// With `Config::shared`.
     shared: Option<Box<Shared>>,
+    /// The guard of the beliefs that take the place of another one.
+    pub same: Guard,
 }
 
 impl Floor {
     pub fn new(config: &Config) -> Floor {
         let (reuse, shared) = (config.share && config.reuse, config.shared.then(Box::default));
-        Floor { beliefs: Vec::new(), index: FxHashMap::default(), points: Vec::new(), at: FxHashMap::default(), reuse, shared }
+        Floor { beliefs: Vec::new(), index: FxHashMap::default(), points: Vec::new(), at: FxHashMap::default(), reuse, shared, same: Guard::default() }
     }
 
     fn fresh(&mut self, support: Vec<(u32, f64)>, n: usize) -> u32 {
@@ -150,7 +153,8 @@ impl Floor {
         if let Some(found) = self.index.get(&key) {
             for &id in found {
                 let known = &self.beliefs[id as usize].support;
-                if known.iter().zip(&support).map(|(x, y)| (x.1 - y.1).abs()).sum::<f64>() <= SAME {
+                let pairs = || known.iter().zip(&support).map(|(x, y)| (x.1, y.1));
+                if pairs().map(|(x, y)| (x - y).abs()).sum::<f64>() <= SAME && self.same.close(pairs(), || format!("the belief {id}, {known:?}, for {support:?}")).is_some() {
                     return id;
                 }
             }
